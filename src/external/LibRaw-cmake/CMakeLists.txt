@@ -213,7 +213,12 @@ if(ENABLE_DNG_SDK)
          "${DNG_SDK_PATH}/source/dng_xmp.cpp"
          "${DNG_SDK_PATH}/source/dng_xmp_sdk.cpp")
     set_source_files_properties(${dng_LIB_SRCS} PROPERTIES COMPILE_FLAGS "-w")
-    add_definitions(-DUSE_DNGSDK -DqLinux=1 -DUNIX_ENV=1
+    if(WIN32)
+        add_definitions(-DqWinOS=1 -DWIN_ENV=1)
+    else()
+        add_definitions(-DqLinux=1 -DUNIX_ENV=1)
+    endif()
+    add_definitions(-DUSE_DNGSDK
                     -DqDNGUseXMP=0 -DqDNGXMPFiles=0 -DqDNGXMPDocOps=0)
     include_directories(SYSTEM "${DNG_SDK_PATH}/source")
     set(DNG_SDK_SUPPORT_CAN_BE_COMPILED true)

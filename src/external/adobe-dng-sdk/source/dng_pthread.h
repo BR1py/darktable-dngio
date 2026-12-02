@@ -19,7 +19,8 @@
 
 /*****************************************************************************/
 
-#if !qWinOS
+// MinGW already supplies the pthread implementation used by its C++ runtime.
+#if !qWinOS || defined(__MINGW32__)
 
 /*****************************************************************************/
 

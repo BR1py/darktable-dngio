@@ -19,7 +19,7 @@
 
 /*****************************************************************************/
 
-#if qWinOS
+#if qWinOS && !defined(__MINGW32__)
 
 #pragma warning(disable : 4786)
 
@@ -50,7 +50,7 @@
 
 /*****************************************************************************/
 
-#if qWinOS
+#if qWinOS && !defined(__MINGW32__)
 
 /*****************************************************************************/
 
@@ -1346,7 +1346,7 @@ int dng_pthread_now (struct timespec *now)
 	if (now == NULL)
 		return -1; // EINVAL
 		
-	#if qWinOS
+	#if qWinOS && !defined(__MINGW32__)
 
 	FILETIME ft;
 	::GetSystemTimeAsFileTime(&ft);
