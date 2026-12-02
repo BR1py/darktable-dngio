@@ -79,6 +79,8 @@ if (WIN32 AND NOT BUILD_MSYS2_INSTALL)
     ${MINGW_PATH}/gspawn-win64-helper.exe
     ${MINGW_PATH}/gspawn-win64-helper-console.exe
     ${MINGW_PATH}/gdbus.exe
+  #SDL2 compatibility builds load SDL3 dynamically.
+    ${MINGW_PATH}/SDL3.dll
   #LZO2
     ${MINGW_PATH}/liblzo*.dll
   #C-ARES
