@@ -1,5 +1,12 @@
 if(WIN32 AND NOT BUILD_MSYS2_INSTALL)
 
+  if(USE_DNGIO)
+    install(FILES "${CMAKE_SOURCE_DIR}/LICENSING.md" "${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+      DESTINATION share/doc/darktable-dngio COMPONENT DTApplication)
+    install(DIRECTORY "${CMAKE_SOURCE_DIR}/licenses/"
+      DESTINATION share/doc/darktable-dngio/licenses COMPONENT DTApplication)
+  endif()
+
   set(plugin_dest_dir lib/darktable/plugins)
   set(APPS "\${CMAKE_INSTALL_PREFIX}/bin/darktable.exe") # paths to executables
   get_filename_component(MINGW_PATH ${CMAKE_CXX_COMPILER} PATH)
