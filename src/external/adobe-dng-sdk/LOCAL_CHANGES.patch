@@ -135,3 +135,44 @@
  		
  		/// Getter for fRawDefaultCropSizeH.
  		
+--- a/source/dng_pthread.cpp
++++ b/source/dng_pthread.cpp
+@@ -19,7 +19,7 @@
+ 
+ /*****************************************************************************/
+ 
+-#if qWinOS
++#if qWinOS && !defined(__MINGW32__)
+ 
+ #pragma warning(disable : 4786)
+ 
+@@ -50,7 +50,7 @@
+ 
+ /*****************************************************************************/
+ 
+-#if qWinOS
++#if qWinOS && !defined(__MINGW32__)
+ 
+ /*****************************************************************************/
+ 
+@@ -1346,7 +1346,7 @@
+ 	if (now == NULL)
+ 		return -1; // EINVAL
+ 		
+-	#if qWinOS
++	#if qWinOS && !defined(__MINGW32__)
+ 
+ 	FILETIME ft;
+ 	::GetSystemTimeAsFileTime(&ft);
+--- a/source/dng_pthread.h
++++ b/source/dng_pthread.h
+@@ -19,7 +19,8 @@
+ 
+ /*****************************************************************************/
+ 
+-#if !qWinOS
++// MinGW already supplies the pthread implementation used by its C++ runtime.
++#if !qWinOS || defined(__MINGW32__)
+ 
+ /*****************************************************************************/
+ 

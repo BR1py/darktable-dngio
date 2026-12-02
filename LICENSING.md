@@ -52,7 +52,7 @@ The fork includes the Adobe DNG SDK sources at
 [src/external/adobe-dng-sdk](src/external/adobe-dng-sdk/README.md), independently
 of Adobe's download pages. The imported version is 1.7.1 build 2724. That
 folder preserves the agreement, source notices, matching JPEG XL sources,
-original archive checksum, source hashes, and a patch recording seven locally
+original archive checksum, source hashes, and a patch recording nine locally
 modified SDK files. Build configuration defaults to this repository copy.
 
 SDK documentation, sample photographs, bundled XMP, and bundled libjpeg are

@@ -413,11 +413,11 @@
   },
   "source/dng_pthread.cpp": {
     "original_sha256": "60b649f9a2e9f1136a5033a5124c1a444535aba9996019746171b09198c25b39",
-    "imported_sha256": "60b649f9a2e9f1136a5033a5124c1a444535aba9996019746171b09198c25b39"
+    "imported_sha256": "7f8855f42bc8bbe04f006b83f179e5bd6d77dbd905375aba77aff5bcbebd49e7"
   },
   "source/dng_pthread.h": {
     "original_sha256": "d7d49a0d3373861c98fd383d9c39f9b23090b09d405aafa73a7bdec4b8ef7a8d",
-    "imported_sha256": "d7d49a0d3373861c98fd383d9c39f9b23090b09d405aafa73a7bdec4b8ef7a8d"
+    "imported_sha256": "62b683f3f09980f5196f68aff6ef3b4c477ba454537afc744e547c767d6063f3"
   },
   "source/dng_rational.cpp": {
     "original_sha256": "928d259c79c4c97df2b5191ac58c90a622042f127356d398277b4532c8762992",

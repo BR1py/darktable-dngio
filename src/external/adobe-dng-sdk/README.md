@@ -10,7 +10,7 @@ unmodified JPEG XL source tree and its bundled dependencies from the archive.
 Adobe SDK documentation, sample photographs, bundled XMP, and bundled libjpeg
 are omitted; this build disables SDK XMP and uses the platform JPEG library.
 
-Seven SDK files differ from the archive. `LOCAL_CHANGES.patch` records those
+Nine SDK files differ from the archive. `LOCAL_CHANGES.patch` records those
 changes; `SOURCE_MANIFEST.json` records original and imported SDK source hashes.
 The libjxl source tree matches the archive. SDK sources retain Adobe's license;
 this import does not relicense them under darktable's GPL.
