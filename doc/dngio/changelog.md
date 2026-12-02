@@ -3,6 +3,28 @@
 Changes to this fork, based on darktable 5.6.2. See the
 [feature overview](features.md) for usage and supported formats.
 
+## 5.6.2-dngio.4 — unreleased
+
+- Added Windows build support for DNGIO with MSYS2 UCRT64. The Adobe DNG SDK
+  now uses Windows platform definitions and MinGW's existing pthread library.
+  Linux keeps its existing platform definitions and threading implementation.
+- Updated the bundled LibRaw revision and matching integration patch to preserve
+  both Bayer green slots when packing pixels after Adobe SDK Stage 2 processing.
+- Added a raw import/export workflow diagram and explanation to the feature
+  overview, with the editable draw.io source.
+- Updated the application version to `5.6.2-dngio.4`.
+
+Validation of the portability changes: Windows builds with DNGIO enabled and
+disabled passed. Using an Olympus raw file, all nine supported DNG target-version
+and compression combinations passed export and re-import; the six uncompressed
+and lossless combinations preserved raw samples exactly. The installed Windows
+CLI also rendered a DNG without MSYS2 on `PATH`. Linux builds passed with DNGIO
+enabled and disabled, including all 14 enabled tests and both disabled tests.
+The standalone SDK Stage 2 bridge check also confirmed that both Bayer green
+planes survive half-size packing of a lossy mosaic JPEG XL DNG.
+Windows GUI and installer testing remain pending. Windows CLI output paths
+containing backslashes need follow-up; use forward slashes (`C:/...`) for now.
+
 ## 5.6.2-dngio.3 — published
 
 - Fixed Apple ProRAW import by routing full-resolution linear RGB DNGs to

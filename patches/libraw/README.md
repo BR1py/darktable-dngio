@@ -9,9 +9,10 @@ The fork is available at [BR1py/LibRaw](https://github.com/BR1py/LibRaw), and
 DT's `.gitmodules` points to it. The local LibRaw `origin` uses this fork;
 `upstream` retains `LibRaw/LibRaw`.
 
-DT's `5.6.2-dngio.3` release pins LibRaw commit
-`9f992f377548359a22067782f9029d6948cb9631`. It includes the integration changes and
-explicit JPEG XL DNG linearization-table handling. The commit is published on
+DT's `5.6.2-dngio.4` version pins LibRaw commit
+`68cc79e105be64e80f9a98cb1e5493e5525cc15f`. It includes the integration changes,
+explicit JPEG XL DNG linearization-table handling, and preservation of both
+Bayer green slots after SDK Stage 2 processing. The commit is published on
 branch [`5.6.2-dngio.3`](https://github.com/BR1py/LibRaw/tree/5.6.2-dngio.3).
 
 The previous published pin was `1b58cd78f3b1ab3cc3cd930650fcc7d2943367c6` on

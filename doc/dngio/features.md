@@ -1,4 +1,4 @@
-# DNG import and export in 5.6.2-dngio.3
+# DNG import and export in 5.6.2-dngio.4
 
 This release extends darktable 5.6.2 with Adobe DNG SDK support for importing
 and exporting DNG files. Every supported DNG export mode can be imported again
@@ -7,6 +7,15 @@ raw images.
 
 These features require a build with `USE_DNGIO=ON`; see the
 [build instructions](build.md). They are additions provided by this fork.
+
+![Camera raw and DNG import paths, XMP sidecars, and rendered RGB exports in darktable](images/DT_RAW_import.png)
+
+The diagram shows how camera raw files and exported DNGs return to darktable
+for further editing. Mosaic DNGs retain the color filter array (CFA) data and
+require demosaicing; linear DNGs already contain demosaiced data. XMP sidecars
+store editing instructions separately, while rendered exports such as JPEG,
+PNG, TIFF, and JPEG XL contain the processed image. The file sizes shown are examples;
+actual sizes depend on the image and compression settings.
 
 ## Import
 
