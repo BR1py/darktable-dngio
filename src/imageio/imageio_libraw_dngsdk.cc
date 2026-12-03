@@ -15,6 +15,7 @@
 #include "dng_tag_values.h"
 
 #include <jxl/encode.h>
+#include <glib/gstdio.h>
 
 #include <algorithm>
 #include <exception>
@@ -154,7 +155,7 @@ static int _dngsdk_transcode(const char *input,
     host.SetLosslessJXL(lossless_jxl);
 
     std::unique_ptr<dng_stream> source(data
-      ? new dng_stream(data, (uint32)length) : new dng_file_stream(input));
+      ? new dng_stream(data, (uint32)length) : new dng_file_stream(g_fopen(input, "rb")));
     dng_info info;
     info.Parse(host, *source);
     info.PostParse(host);
@@ -216,7 +217,7 @@ static int _dngsdk_transcode(const char *input,
       if(requested_edge > thumbnail_edge) append_preview(requested_edge);
     }
 
-    dng_file_stream destination(output, true);
+    dng_file_stream destination(g_fopen(output, "wb"));
     writer.WriteDNG(host, destination, *negative.Get(),
                     previews.Count() ? &previews : nullptr,
                     dng_version, uncompressed);

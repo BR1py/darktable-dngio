@@ -113,6 +113,57 @@ class DngTests(unittest.TestCase):
             self.assertFalse(output.exists(), log)
         return output, log
 
+    def test_cli_output_paths(self):
+        source = self.fixture("TEST6.dng").resolve()
+        cases = [("forward", self.work / "forward" / "output.dng", "file"),
+                 ("native", self.work / "native" / "output.dng", "file"),
+                 ("spaces_unicode", self.work / "photos ä" / "résultat.dng", "file"),
+                 ("relative", Path("relative folder") / "output.dng", "file"),
+                 ("directory", self.work / "directory", "directory"),
+                 ("pattern", self.work / "pattern" / "$(FILE_NAME).dng", "pattern")]
+        unc = os.environ.get("DNGIO_WINDOWS_UNC_DIR")
+        if os.name == "nt" and unc:
+            network = tempfile.TemporaryDirectory(prefix="dt-cli-", dir=unc)
+            self.addCleanup(network.cleanup)
+            cases.append(("unc", Path(network.name) / "output.dng", "file"))
+        if os.name != "nt":
+            cases.append(("literal_backslash", self.work / "literal\\name.dng", "file"))
+
+        for index, (name, path, kind) in enumerate(cases):
+            with self.subTest(path=name):
+                expected = path / "TEST6.dng" if kind == "directory" else path
+                if kind == "pattern":
+                    expected = path.with_name("TEST6.dng")
+                if not expected.is_absolute():
+                    expected = self.work / expected
+                expected.parent.mkdir(parents=True, exist_ok=True)
+                output = path.as_posix()
+                if os.name == "nt" and name != "forward":
+                    output = output.replace("/", "\\")
+                elif name == "literal_backslash":
+                    output = output.replace("\\", "\\\\")
+                if kind == "directory":
+                    output += "\\" if os.name == "nt" else "/"
+                job = self.work / "jobs" / str(index)
+                command = [CLI, source.as_posix(), output, "--out-ext", "dng", "--core",
+                           "--configdir", (job / "config").as_posix(),
+                           "--cachedir", (job / "cache").as_posix(), "--disable-opencl",
+                           "-t", "2", "--conf", "write_sidecar_files=never",
+                           "--conf", "plugins/imageio/format/dng_jxl/compression=0",
+                           "--conf", "plugins/imageio/format/dng_jxl/preview_size=0"]
+                result = subprocess.run(command, cwd=self.work, capture_output=True,
+                                        text=True, timeout=180)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(expected.is_file() and expected.stat().st_size > 0,
+                                f"Missing output at {expected}: {result.stdout}{result.stderr}")
+                if name == "spaces_unicode":
+                    roundtrip = self.work / "unicode-roundtrip.dng"
+                    command[1:3] = [expected.as_posix(), roundtrip.as_posix()]
+                    result = subprocess.run(command, cwd=self.work, capture_output=True,
+                                            text=True, timeout=180)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertTrue(roundtrip.is_file() and roundtrip.stat().st_size > 0)
+
     def test_import_to_catalog(self):
         for enabled, crop, source in ((False, False, "TEST6.dng"),
                                       (True, False, "TEST6.dng"),
