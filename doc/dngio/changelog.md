@@ -3,7 +3,7 @@
 Changes to this fork, based on darktable 5.6.2. See the
 [feature overview](features.md) for usage and supported formats.
 
-## 5.6.2-dngio.4 — unreleased
+## 5.6.2-dngio.4 — published
 
 - Added Windows build support for DNGIO with MSYS2 UCRT64. The Adobe DNG SDK
   now uses Windows platform definitions and MinGW's existing pthread library.
@@ -36,10 +36,13 @@ Uninstall removed the application and registration and preserved exported files.
 Earlier Windows packages also passed the interactive installer/uninstaller wizard
 and normal GUI Quit; those checks have not been repeated on the final package.
 
-Hosted [CI on the earlier release-branch commit](https://github.com/BR1py/darktable-dngio/actions/runs/46976596279)
-passed all 14 enabled and both disabled CTest cases. Run CI again after pushing
-the final fixes. The private Apple JPEG XL brightness fixture is tested locally
-and is not included in hosted CI.
+Hosted [CI on the final release commit](https://github.com/BR1py/darktable-dngio/actions/runs/47069679677)
+passed all 15 enabled and both disabled CTest cases. The private Apple JPEG XL
+brightness fixture is tested locally and is not included in hosted CI.
+
+[Release and binary downloads](https://github.com/BR1py/darktable-dngio/releases/tag/5.6.2-dngio.4).
+Both packages have matching SHA-256 checksum attachments; the published
+downloads were verified.
 
 OpenCL, older Linux distribution compatibility, and Windows UNC output paths
 remain outside final packaged validation.

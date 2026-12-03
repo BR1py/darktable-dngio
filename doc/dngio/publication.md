@@ -1,9 +1,10 @@
-# Publication preparation for 5.6.2-dngio.4
+# Publication record for 5.6.2-dngio.4
 
-The Linux x86-64 AppImage and Windows x86-64 installer have passed local
-validation. Hosted CI passed on release branch `5.6.2-dngio.4` at commit
-`c143ddfd7ee99495379351685fc61919c48178bd`, before the final Windows path fixes.
-The final source still needs a new hosted CI run before tagging and publication.
+[Release 5.6.2-dngio.4](https://github.com/BR1py/darktable-dngio/releases/tag/5.6.2-dngio.4)
+is published with the Linux x86-64 AppImage, Windows x86-64 installer, and both
+SHA-256 checksum files. Public downloads match the validated artifacts.
+Hosted CI passed on tagged commit `dbf2ea6b549ef74b66de04c2118caa71798cb43e`;
+`dngio-main` contains that validated release source.
 
 ## Source and dependency records
 
@@ -43,7 +44,7 @@ match the final artifacts before upload.
 | Earlier Windows installer | Interactive installation, GUI import/export/catalog re-import, normal Quit with exit code 0, and interactive uninstall passed. Those interactive checks have not been repeated on the final package. |
 | Earlier Windows runtime isolation | The packaged CLI rendered a JPEG XL DNG without MSYS2 on `PATH`; the installed GUI validation also ran without MSYS2 on `PATH`. |
 | Bayer bridge regression | The standalone check confirmed that both green planes survive half-size packing after SDK Stage 2 processing of a lossy mosaic JPEG XL DNG. |
-| Hosted Linux CI | [Run 46976596279](https://github.com/BR1py/darktable-dngio/actions/runs/46976596279): enabled 14/14, disabled 2/2 CTest cases passed after recursive source checkout and fixture fetching in Ubuntu 26.04 containers. |
+| Hosted Linux CI | [Run 47069679677](https://github.com/BR1py/darktable-dngio/actions/runs/47069679677): enabled 15/15, disabled 2/2 CTest cases passed on the tagged source after recursive checkout and fixture fetching in Ubuntu 26.04 containers. |
 
 The Linux AppImage checks cover import, all supported export combinations,
 lossless raw-sample round trips, previews, threading, crop/XMP behavior,
@@ -74,19 +75,16 @@ sha256sum --check darktable-5.6.2-dngio.4-x86_64.AppImage.sha256
 sha256sum --check darktable-5.6.2-dngio.4-win64.exe.sha256
 ```
 
-## Remaining publication steps
+## Publication result
 
-1. Push the reviewed release source and documentation, then run the DNGIO
-   workflow on the final commit and require both configurations to pass. Keep
-   generated binaries, private samples, editor backups, and unfinished drafts
-   out of Git.
-2. Repeat the interactive Windows installer/uninstaller wizard and normal GUI
-   Quit check on the final package, or disclose that only earlier packages
-   received those checks.
-3. Tag the validated release source as `5.6.2-dngio.4` and push the tag.
-4. Publish the GitHub release with both binaries and their checksum files. Use
-   the `.4` [changelog entry](changelog.md) for release notes, including the
-   documented limitations. Verify the downloaded asset checksums after publishing.
+- The annotated tag `5.6.2-dngio.4` points to the CI-validated release commit
+  `dbf2ea6b549ef74b66de04c2118caa71798cb43e`.
+- Both binary packages and their checksum files are attached to the published
+  release. All four public downloads passed SHA-256 verification.
+- The release branch was merged into `dngio-main`. The release tag remains the
+  source reference for the published binaries.
+- Remaining platform and interactive Windows checks are recorded in
+  [the TODO list](todo.md); publication does not establish those checks.
 
 The source-license and bundled-dependency considerations in
 [LICENSING.md](../../LICENSING.md) still apply. No raw2dng or raw2pic source,
