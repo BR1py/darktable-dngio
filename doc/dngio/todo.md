@@ -1,8 +1,11 @@
 # DNGIO TODO
 
-- [ ] Validate the Windows GUI and installer. The MSYS2 UCRT64 build and CLI
-  import/export checks have passed.
-- [ ] Investigate Windows CLI output paths containing backslashes. Use forward
-  slashes (`C:/...`) until this is resolved.
-- [ ] Build and validate the `5.6.2-dngio.4` Linux AppImage before publishing
-  release binaries. Test the packaged artifact, including DNG import/export.
+Completed release checks are recorded in [publication preparation](publication.md).
+
+- [ ] Validate GPU/OpenCL processing on supported hardware.
+- [ ] Establish compatibility with older Linux distributions; validation on
+  the build host does not establish a minimum supported distribution.
+- [ ] Repeat the interactive installer/uninstaller wizard and normal GUI Quit
+  check on the final Windows package. Earlier packages passed these checks;
+  the final package passed silent installation/uninstall and GUI regressions.
+- [ ] Validate Windows UNC output paths on the final package.

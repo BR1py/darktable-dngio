@@ -66,9 +66,42 @@ For this release the default artifact name is
 not only its installation directory, before publishing it. Building on a recent
 Linux distribution does not establish compatibility with older systems.
 
+## Build the Windows x86-64 installer
+
+Install the MSYS2 UCRT64 toolchain and dependencies from the
+[Windows build instructions](../../packaging/windows/README.md), then run these
+commands in the UCRT64 terminal from the repository root:
+
+```bash
+cmake -G Ninja -S . -B build-windows-dngio \
+  -DCMAKE_BUILD_TYPE=Release -DBINARY_PACKAGE_BUILD=ON \
+  -DCMAKE_INSTALL_PREFIX="$PWD/install-dngio" \
+  -DUSE_DNGIO=ON -DUSE_LIBRAW=ON -DDONT_USE_INTERNAL_LIBRAW=OFF \
+  -DBUILD_TESTING=OFF
+cmake --build build-windows-dngio --parallel 4
+cmake --install build-windows-dngio
+cpack -G NSIS --config build-windows-dngio/CPackConfig.cmake \
+  -D CPACK_PACKAGE_FILE_NAME=darktable-5.6.2-dngio.4-win64 -B dist
+```
+
+The validated Windows build uses the repository Adobe SDK and bundled LibRaw
+with MSYS2's libjxl 0.13.0. DNGIO requires libjxl 0.11 or later. These manual
+Windows commands use the installed codec libraries; the Linux helper above
+builds the matching repository JPEG XL sources.
+
+The result is `dist/darktable-5.6.2-dngio.4-win64.exe`, containing the x86-64
+application, runtime DLLs, resources, and DNG license records. SDL2 compatibility
+builds require SDL3, which the Windows packaging rules include explicitly.
+Final Windows validation covers CLI and GUI regressions plus silent
+installation/uninstall on Windows 11 x64. Earlier packages also passed an
+interactive install/GUI/uninstall cycle; see [publication preparation](publication.md).
+
 ## Publication remains separate
 
 The dedicated dngio CI workflow builds enabled and disabled configurations and
-runs their configured tests. It takes effect only after the workflow and Git
-LFS objects are pushed. Binary release publication, a fresh remote recursive
-clone check, and the release tag are separate from organizing and local validation.
+runs their configured tests. Release branches such as `5.6.2-dngio.4` are outside
+its push filter; select the branch with **Run workflow** in GitHub Actions.
+The [release-branch CI run](https://github.com/BR1py/darktable-dngio/actions/runs/46976596279)
+passed with 14 enabled and two disabled CTest cases after recursive checkout
+and fixture fetching. Tagging and binary release publication remain separate
+from build validation.

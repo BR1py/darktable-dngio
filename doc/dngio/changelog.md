@@ -8,10 +8,16 @@ Changes to this fork, based on darktable 5.6.2. See the
 - Added Windows build support for DNGIO with MSYS2 UCRT64. The Adobe DNG SDK
   now uses Windows platform definitions and MinGW's existing pthread library.
   Linux keeps its existing platform definitions and threading implementation.
+- Bundled the SDL3 runtime needed by Windows SDL2 compatibility builds, fixing
+  GUI startup when MSYS2 is absent from `PATH`. Windows installers also include
+  the DNG license records and third-party notices.
 - Updated the bundled LibRaw revision and matching integration patch to preserve
   both Bayer green slots when packing pixels after Adobe SDK Stage 2 processing.
 - Added a raw import/export workflow diagram and explanation to the feature
   overview, with the editable draw.io source.
+- Fixed Windows CLI output paths containing native backslashes and DNG
+  transcoding with Unicode input/output filenames. Added output-path regression
+  coverage for filenames, directories, relative paths and export templates.
 - Updated the application version to `5.6.2-dngio.4`.
 
 Validation of the portability changes: Windows builds with DNGIO enabled and
@@ -22,8 +28,21 @@ CLI also rendered a DNG without MSYS2 on `PATH`. Linux builds passed with DNGIO
 enabled and disabled, including all 14 enabled tests and both disabled tests.
 The standalone SDK Stage 2 bridge check also confirmed that both Bayer green
 planes survive half-size packing of a lossy mosaic JPEG XL DNG.
-Windows GUI and installer testing remain pending. Windows CLI output paths
-containing backslashes need follow-up; use forward slashes (`C:/...`) for now.
+Final packaged validation on 2026-12-03: the Linux AppImage passed all 17 CLI
+and GUI checks. The rebuilt Windows installer passed all nine export/re-import
+combinations, six exact raw-sample round trips, native-path and Unicode checks,
+two GUI catalog/filmstrip regressions, and silent installation/uninstall.
+Uninstall removed the application and registration and preserved exported files.
+Earlier Windows packages also passed the interactive installer/uninstaller wizard
+and normal GUI Quit; those checks have not been repeated on the final package.
+
+Hosted [CI on the earlier release-branch commit](https://github.com/BR1py/darktable-dngio/actions/runs/46976596279)
+passed all 14 enabled and both disabled CTest cases. Run CI again after pushing
+the final fixes. The private Apple JPEG XL brightness fixture is tested locally
+and is not included in hosted CI.
+
+OpenCL, older Linux distribution compatibility, and Windows UNC output paths
+remain outside final packaged validation.
 
 ## 5.6.2-dngio.3 — published
 

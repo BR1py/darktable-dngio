@@ -117,11 +117,14 @@ For an installed build:
 darktable-cli input.ARW output.dng
 ```
 
+On Windows, CLI paths accept native backslashes or forward slashes, including
+paths containing spaces and Unicode filenames.
+
 With the local AppImage, run this from the workspace directory containing
 `dist/`:
 
 ```bash
-./dist/darktable-5.6.2-dngio.2-x86_64.AppImage darktable-cli input.ARW output.dng
+./dist/darktable-5.6.2-dngio.4-x86_64.AppImage darktable-cli input.ARW output.dng
 ```
 
 If FUSE is unavailable, prefix the AppImage command with

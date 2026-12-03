@@ -53,6 +53,7 @@ descriptive filenames.
 | CTest case | Assertions |
 | --- | --- |
 | `dngio.cli` | The selected executable starts and reports the release specified by `DNGIO_VERSION`. |
+| `dngio.cli_output_paths` | File, directory, relative and template output paths work with native separators, spaces and Unicode names; Unicode DNG output also survives re-import. Set `DNGIO_WINDOWS_UNC_DIR` to an accessible share to include UNC output. |
 | `dngio.import_to_catalog` | Persistent-library checks verify the default-off behavior, successful DNG transcoding and cropped/camera-raw imports, and no catalog entry after failed export. |
 | `dngio.cloned_xmp_brightness` | Rendered brightness survives cloned-XMP re-import for DNG and camera raw inputs, lossless and both lossy modes, with and without cropping. Custom sensor levels and exposure edits are retained. |
 | `dngio.fixture_privacy` | Approved fixture checksums match and metadata contains no personal names, nonzero serials, or private paths. |

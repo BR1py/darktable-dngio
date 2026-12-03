@@ -23,7 +23,7 @@ See [DNG import and export features](doc/dngio/features.md) for supported format
 
 We cannot guarantee that every manufacturer-specific DNG attribute is applied during import. The rendered image may differ from the manufacturer’s preview.
 
-For build instructions, see [build, test, and AppImage packaging](doc/dngio/build.md). Linux AppImage builds are supported and tested. Experimental Windows builds have passed CLI import/export checks; GUI and installer testing remain pending.
+For build instructions, see [Linux AppImage and Windows builds](doc/dngio/build.md). The Linux x86-64 AppImage and Windows x86-64 installer have passed CLI and GUI validation; Windows installation and uninstall were also tested. See [release validation and remaining limitations](doc/dngio/publication.md).
 
 For scripted conversion, see [DNG export from the command line](doc/dngio/features.md#dng-export-from-the-command-line), including a [whole-folder conversion example for Bash on Linux](doc/dngio/features.md#convert-a-whole-folder-of-raw-files).
 
