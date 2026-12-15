@@ -5,11 +5,15 @@
 #include "dng_area_task.h"
 #include "dng_file_stream.h"
 #include "dng_host.h"
+#include "dng_ifd.h"
 #include "dng_image_writer.h"
 #include "dng_info.h"
+#include "dng_jpeg_image.h"
 #include "dng_jxl.h"
+#include "dng_mosaic_info.h"
 #include "dng_negative.h"
 #include "dng_preview.h"
+#include "dng_read_image.h"
 #include "dng_render.h"
 #include "dng_color_space.h"
 #include "dng_tag_values.h"
@@ -18,6 +22,7 @@
 #include <glib/gstdio.h>
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <memory>
 
@@ -127,6 +132,51 @@ uint32 target_dng_version(const int target_version)
     default: return dngVersion_1_7_1_0;
   }
 }
+
+bool compress_single_mosaic(dt_dng_jxl_host &host, dng_image_writer &writer, dng_negative &negative)
+{
+  const dng_image &raw = negative.RawImage();
+  if(negative.RawImageStage() != dng_negative::rawImageStagePostOpcode2
+     || raw.Planes() != 1 || raw.PixelType() != ttShort || raw.Width() < 2 || raw.Height() < 2)
+    return false;
+
+  const dng_rect bounds = raw.Bounds();
+  real64 black_level[kMaxColorPlanes];
+  AutoPtr<dng_image> companded(EncodeImageForCompression(
+      host, raw, bounds, true, true, negative.RawImageBlackLevel() / 65535.0,
+      black_level, negative.OpcodeList2()));
+  negative.SetActiveArea(bounds);
+  negative.SetBlackLevel(std::round(black_level[0]));
+
+  AutoPtr<dng_image> interleaved(host.Make_dng_image(bounds, 1, ttShort));
+  Interleave2D(host, *companded, *interleaved, 2, 2, true);
+  companded.Reset();
+
+  dng_ifd strip;
+  strip.fCompression = ccJXL;
+  strip.fPhotometricInterpretation = piCFA;
+  strip.fSamplesPerPixel = 1;
+  strip.fBitsPerSample[0] = 16;
+  strip.fImageWidth = strip.fTileWidth = bounds.W();
+  strip.fImageLength = strip.fTileLength = bounds.H();
+  strip.fUsesStrips = true;
+  strip.fRowInterleaveFactor = strip.fColumnInterleaveFactor = 2;
+  std::unique_ptr<dng_jxl_encode_settings> settings(host.MakeJXLEncodeSettings(
+      dng_host::use_case_LossyMosaic, *interleaved, &negative));
+  // Linear grayscale with XYB encoding keeps a single channel in jxl-oxide.
+  settings->SetUseOriginalColorEncoding(false);
+  strip.fJXLEncodeSettings = std::move(settings);
+  auto color = std::make_shared<JxlColorEncoding>();
+  JxlColorEncodingSetToLinearSRGB(color.get(), JXL_TRUE);
+  strip.fJXLColorEncoding = std::move(color);
+
+  AutoPtr<dng_lossy_compressed_image> compressed(new dng_jxl_image);
+  compressed->EncodeTiles(host, writer, *interleaved, strip);
+  negative.SetRawLossyCompressedImage(compressed);
+  negative.ClearRawLossyCompressedImageDigest();
+  negative.ClearRawImageDigest();
+  return true;
+}
 }
 
 static int _dngsdk_transcode(const char *input,
@@ -143,15 +193,16 @@ static int _dngsdk_transcode(const char *input,
   {
     const uint32 dng_version = target_dng_version(target_version);
     const bool lossless_jxl = compression == 1 && target_version == 2;
-    const bool lossy_mosaic = compression == 2;
+    const bool lossy_mosaic_tile = compression == 2;
     const bool lossy_linear = compression == 3;
+    const bool lossy_mosaic_single = compression == 4;
     const bool uncompressed = compression == 0;
     dt_dng_jxl_host host((uint32)std::clamp(quality, 1, 100),
                          (uint32)std::clamp(effort, 1, 9));
     host.SetSaveDNGVersion(dng_version);
     host.SetSaveLinearDNG(false);
     host.SetKeepOriginalFile(false);
-    host.SetLossyMosaicJXL(lossy_mosaic);
+    host.SetLossyMosaicJXL(lossy_mosaic_tile || lossy_mosaic_single);
     host.SetLosslessJXL(lossless_jxl);
 
     std::unique_ptr<dng_stream> source(data
@@ -169,6 +220,16 @@ static int _dngsdk_transcode(const char *input,
     negative->ValidateRawImageDigest(host);
     negative->SynchronizeMetadata();
 
+    if(lossy_mosaic_single)
+    {
+      const auto *mosaic = negative->GetMosaicInfo();
+      if(dng_version < dngVersion_1_7_1_0 || !mosaic || !mosaic->IsColorFilterArray()
+         || mosaic->fCFAPatternSize != dng_point(2, 2))
+        return 2;
+      // Re-encode existing lossy mosaics as a single strip.
+      negative->ClearRawLossyCompressedImage();
+    }
+
     if(negative->Stage1Image()) negative->BuildStage2Image(host);
     // Stage 3 is only needed for rendering or when the SDK must bake stage-3 opcodes.
     if(negative->Stage2Image()
@@ -179,7 +240,11 @@ static int _dngsdk_transcode(const char *input,
     dng_image_writer writer;
     if(lossless_jxl)
       negative->LosslessCompressJXL(host, writer);
-    else if(lossy_mosaic)
+    else if(lossy_mosaic_single)
+    {
+      if(!compress_single_mosaic(host, writer, *negative.Get())) return 2;
+    }
+    else if(lossy_mosaic_tile)
       negative->LossyCompressMosaicJXL(host, writer);
     else if(lossy_linear)
       negative->ConvertToProxy(host, writer, 0, 0);

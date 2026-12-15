@@ -507,6 +507,7 @@ target_compile_definitions(raw PRIVATE LIBRAW_NOTHREADS)
 # Flag to export library symbols
 if (WIN32)
     target_compile_definitions(raw PRIVATE LIBRAW_BUILDLIB)
+    target_compile_options(raw PRIVATE "$<$<COMPILE_LANG_AND_ID:CXX,GNU>:SHELL:-include bits/c++config.h>")
 endif()
 
 # Static builds use LIBRAW_NODLL:
@@ -571,6 +572,7 @@ add_library(libraw::libraw_r ALIAS raw_r)
 # Flag to export library symbols
 if(WIN32)
     target_compile_definitions(raw_r PRIVATE LIBRAW_BUILDLIB)
+    target_compile_options(raw_r PRIVATE "$<$<COMPILE_LANG_AND_ID:CXX,GNU>:SHELL:-include bits/c++config.h>")
 endif()
 
 # Static builds use LIBRAW_NODLL:

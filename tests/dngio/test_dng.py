@@ -1,5 +1,6 @@
 """DNG integration checks run by CTest against the selected darktable build."""
 
+from contextlib import closing
 import json
 import hashlib
 import os
@@ -174,17 +175,18 @@ class DngTests(unittest.TestCase):
                 output, _ = self.export(self.fixture(source), "catalog.dng", library=library,
                                         import_to_catalog=str(enabled).lower(),
                                         consider_crop=str(crop).lower(), clone_xmp="true")
-                with sqlite3.connect(library) as db:
-                    rows = db.execute("SELECT images.filename FROM images JOIN film_rolls "
-                                      "ON images.film_id = film_rolls.id WHERE film_rolls.folder = ?",
-                                      (str(output.parent),)).fetchall()
-                self.assertEqual(rows, [(output.name,)] if enabled else [])
+                with closing(sqlite3.connect(library)) as db:
+                    rows = db.execute("SELECT film_rolls.folder FROM images JOIN film_rolls "
+                                      "ON images.film_id = film_rolls.id WHERE images.filename = ?",
+                                      (output.name,)).fetchall()
+                self.assertEqual([Path(folder) for folder, in rows],
+                                 [output.parent] if enabled else [])
 
         library = self.work / "failed.db"
         output, _ = self.export(self.fixture("TEST6.dng"), "failed.dng", target=0,
                                 compression=2, succeeds=False, library=library,
                                 import_to_catalog="true")
-        with sqlite3.connect(library) as db:
+        with closing(sqlite3.connect(library)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM images WHERE filename = ?",
                                         (output.name,)).fetchone()[0], 0)
 
@@ -199,8 +201,8 @@ class DngTests(unittest.TestCase):
             source = self.fixture(name)
             before, _ = self.export(source, "before.png")
             reference = mean(before)
-            for mode, crop in ((1, False), (2, False), (3, False),
-                               (1, True), (2, True), (3, True)):
+            for mode, crop in ((1, False), (2, False), (3, False), (4, False),
+                               (1, True), (2, True), (3, True), (4, True)):
                 with self.subTest(source=name, mode=mode, crop=crop):
                     output, _ = self.export(source, "edited.dng", compression=mode,
                                             clone_xmp="true", consider_crop=str(crop).lower())
@@ -326,7 +328,7 @@ class DngTests(unittest.TestCase):
         self.assertEqual(previews[0], previews[1], "thread count changed the generated preview")
 
     def test_compression_and_versions(self):
-        for target, modes in ((0, (0, 1)), (1, (0, 1, 3)), (2, (0, 1, 2, 3))):
+        for target, modes in ((0, (0, 1)), (1, (0, 1, 3)), (2, (0, 1, 2, 3, 4))):
             for mode in modes:
                 with self.subTest(target=target, compression=mode):
                     output, _ = self.export(self.fixture("TEST6.dng"), "encoded.dng", target, mode)
@@ -337,6 +339,11 @@ class DngTests(unittest.TestCase):
                     self.assertEqual(info["PhotometricInterpretation"], 34892 if mode == 3 else 32803)
                     expected = 1 if mode == 0 else (52546 if target == 2 else (34892 if mode == 3 else 7))
                     self.assertEqual(info["Compression"], expected)
+                    if mode == 4:
+                        self.assertEqual(info["RowsPerStrip"], info["ImageHeight"])
+                        self.assertNotIn("TileWidth", info)
+                        self.assertEqual(info["RowInterleaveFactor"], 2)
+                        self.assertEqual(info["ColumnInterleaveFactor"], 2)
                     minimum = (1, 7, 0, 0) if expected == 52546 else ((1, 4, 0, 0) if mode == 3 else (1, 1, 0, 0))
                     self.assertGreaterEqual(backward, minimum)
                     self.export(output, "roundtrip.png")
@@ -369,7 +376,7 @@ class DngTests(unittest.TestCase):
 
     def test_reject_invalid_exports(self):
         source = self.fixture("TEST6.dng")
-        for target, mode in ((0, 2), (0, 3), (1, 2)):
+        for target, mode in ((0, 2), (0, 3), (1, 2), (1, 4)):
             with self.subTest(target=target, compression=mode):
                 _, log = self.export(source, "invalid.dng", target, mode, succeeds=False)
                 self.assertIn("could not export", log)

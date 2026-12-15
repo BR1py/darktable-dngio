@@ -36,8 +36,9 @@ typedef enum dt_dng_compression_t
 {
   DT_DNG_UNCOMPRESSED = 0,
   DT_DNG_LOSSLESS = 1,
-  DT_DNG_LOSSY_MOSAIC = 2,
-  DT_DNG_LOSSY_LINEAR = 3
+  DT_DNG_LOSSY_MOSAIC_TILE = 2,
+  DT_DNG_LOSSY_LINEAR = 3,
+  DT_DNG_LOSSY_MOSAIC_SINGLE = 4
 } dt_dng_compression_t;
 
 typedef struct dt_imageio_dng_jxl_t
@@ -155,7 +156,7 @@ static gboolean _compression_supported(const int target_version, const int compr
     return TRUE;
   if(compression == DT_DNG_LOSSY_LINEAR)
     return target_version >= DT_DNG_VERSION_1_4;
-  return compression == DT_DNG_LOSSY_MOSAIC
+  return (compression == DT_DNG_LOSSY_MOSAIC_TILE || compression == DT_DNG_LOSSY_MOSAIC_SINGLE)
          && target_version >= DT_DNG_VERSION_1_7_1;
 }
 
@@ -163,7 +164,8 @@ static void _update_lossy_controls(dt_imageio_dng_jxl_gui_t *g,
                                    const int target_version,
                                    const int compression)
 {
-  const gboolean lossy = compression == DT_DNG_LOSSY_MOSAIC
+  const gboolean lossy = compression == DT_DNG_LOSSY_MOSAIC_TILE
+                         || compression == DT_DNG_LOSSY_MOSAIC_SINGLE
                          || compression == DT_DNG_LOSSY_LINEAR;
   gtk_widget_set_visible(g->quality, lossy);
   gtk_widget_set_visible(g->effort, lossy && target_version == DT_DNG_VERSION_1_7_1);
@@ -186,9 +188,14 @@ static void _populate_compression(dt_imageio_dng_jxl_gui_t *g,
                                DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT,
                                GINT_TO_POINTER(DT_DNG_LOSSLESS), NULL, TRUE);
   if(target_version >= DT_DNG_VERSION_1_7_1)
-    dt_bauhaus_combobox_add_full(g->compression, _("lossy, preserve mosaic"),
+  {
+    dt_bauhaus_combobox_add_full(g->compression, "lossy_mosaic_single",
                                  DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT,
-                                 GINT_TO_POINTER(DT_DNG_LOSSY_MOSAIC), NULL, TRUE);
+                                 GINT_TO_POINTER(DT_DNG_LOSSY_MOSAIC_SINGLE), NULL, TRUE);
+    dt_bauhaus_combobox_add_full(g->compression, "lossy_mosaic_tile",
+                                 DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT,
+                                 GINT_TO_POINTER(DT_DNG_LOSSY_MOSAIC_TILE), NULL, TRUE);
+  }
   if(target_version >= DT_DNG_VERSION_1_4)
     dt_bauhaus_combobox_add_full(g->compression, _("lossy, linear raw"),
                                  DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT,
@@ -301,7 +308,8 @@ static int _write_cloned_xmp(const char *filename, const dt_imgid_t imgid,
 {
   char *xmpfile = g_strconcat(filename, ".xmp", NULL);
   dt_image_t source;
-  const gboolean normalized = compression == DT_DNG_LOSSY_MOSAIC
+  const gboolean normalized = compression == DT_DNG_LOSSY_MOSAIC_TILE
+                              || compression == DT_DNG_LOSSY_MOSAIC_SINGLE
                               || compression == DT_DNG_LOSSY_LINEAR;
   if(normalized)
   {
@@ -332,7 +340,7 @@ int write_image(dt_imageio_module_data_t *data, const char *filename,
   const int target_version = CLAMP(params->target_version,
                                    DT_DNG_VERSION_1_1, DT_DNG_VERSION_1_7_1);
   const int compression = CLAMP(params->compression,
-                                DT_DNG_UNCOMPRESSED, DT_DNG_LOSSY_LINEAR);
+                                DT_DNG_UNCOMPRESSED, DT_DNG_LOSSY_MOSAIC_SINGLE);
   if(!_compression_supported(target_version, compression))
   {
     dt_control_log(_("DNG export: compression is not supported by the selected target version"));

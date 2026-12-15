@@ -469,7 +469,7 @@
   },
   "source/dng_resample.cpp": {
     "original_sha256": "8bf19ca7650e8c10f1f85b985dec41fce022c35ead53ad5deebc05c57a0652da",
-    "imported_sha256": "8bf19ca7650e8c10f1f85b985dec41fce022c35ead53ad5deebc05c57a0652da"
+    "imported_sha256": "a569045a08ff09b59bf5acefb13ea9a8d1548ffb0747136f8c527e10058d89f6"
   },
   "source/dng_resample.h": {
     "original_sha256": "3fa1d2eb5fa45156793da24d7c43f491c4374255b9aef5a39f81e93f3ef6d4f6",

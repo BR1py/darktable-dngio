@@ -16,10 +16,10 @@ sensor mosaic to store in the output DNG.
 
 An existing DNG is handled as a special case when **consider crop** is disabled:
 darktable transcodes it directly instead of rebuilding it from the normalized
-raw buffer. This retains the source DNG's authoritative raw geometry,
-calibration data, private metadata and opcode lists. This special path does not
-limit DNG export to DNG input; supported non-DNG camera raw files are converted
-to DNG through the regular raw export path.
+raw buffer. This path uses the source DNG's raw geometry, calibration, private
+metadata and opcodes. Compression can apply corrections and write a new raw
+layout. Supported camera raw files from other formats use the regular raw
+export path.
 
 > **Warning:** Lossy compression and physical cropping are irreversible. Lossy
 > compression discards sample information, while **consider crop** permanently
@@ -49,11 +49,11 @@ Select the minimum DNG specification required to read the exported file. A
 newer target enables additional compression methods but may reduce compatibility
 with older software.
 
-| target | uncompressed | lossless | lossy, preserve mosaic | lossy, linear raw |
-|---|---:|---:|---:|---:|
-| DNG 1.1 | yes | yes | no | no |
-| DNG 1.4 | yes | yes | no | yes |
-| DNG 1.7.1 | yes | yes, JPEG XL | yes, JPEG XL | yes |
+| target | uncompressed | lossless | `lossy_mosaic_single` | `lossy_mosaic_tile` | lossy, linear raw |
+|---|---:|---:|---:|---:|---:|
+| DNG 1.1 | yes | yes | no | no | no |
+| DNG 1.4 | yes | yes | no | no | yes |
+| DNG 1.7.1 | yes | yes, JPEG XL | yes, JPEG XL | yes, JPEG XL | yes |
 
 Use DNG 1.1 or 1.4 when compatibility is more important than file size. Use
 DNG 1.7.1 only when the applications that will open the file support the newer
@@ -72,12 +72,27 @@ files and offers the broadest, simplest decoding path.
 lossless JPEG XL; older targets use the lossless compression available for
 their selected DNG version.
 
-**lossy, preserve mosaic**
+**lossy_mosaic_single**
 
-: Apply lossy JPEG XL compression while retaining the Bayer or X-Trans mosaic.
-The output remains a mosaic raw file and requires DNG 1.7.1 support. Although
-the mosaic layout is retained, some original sample information is discarded
-and cannot be recovered by later transcoding to lossless or uncompressed DNG.
+: Store a 2×2 Bayer mosaic as one full-height, 16-bit grayscale JPEG XL strip.
+The decoder processes the full JPEG XL frame when it loads the raw data. This
+can require more peak memory, especially for large sensors. The single-strip
+encoding can produce smaller files. RapidRAW 1.7.2 rendered a Sony ILCE-7RM5
+test export from this encoding without visible tile artifacts or a violet cast.
+
+**lossy_mosaic_tile**
+
+: Store the Bayer mosaic in independently compressed JPEG XL tiles. Readers
+that decode tiles on demand can process smaller blocks and limit their JPEG XL
+working memory. Some readers still allocate the complete raw image. RapidRAW
+1.7.2 showed a grid on a Sony ILCE-7RM5 test export from this encoding.
+
+Both mosaic modes require a reader that supports DNG 1.7.1, JPEG XL in a
+mosaic DNG, row and column interleaving, and the DNG opcode that restores the
+sample range. Both retain the mosaic for demosaicing in the editor. File sizes
+and image quality vary with the capture, and the same quality setting can give
+different results in the two modes. Use lossless compression with a DNG 1.1 or
+1.4 target when broad reader compatibility is more important than file size.
 
 **lossy, linear raw**
 
@@ -112,10 +127,10 @@ mapping:
 
 “Visually lossless” is a perceptual target rather than a guarantee that decoded
 sample values are identical. The result also depends on image content and
-encoder effort. In particular, quality 100 only makes the JPEG XL coding stage
-mathematically lossless. It does not make **lossy, linear raw** equivalent to a
-lossless mosaic export, because conversion to LinearRaw has already baked in
-demosaicing.
+encoder effort. Quality 100 makes the JPEG XL coding stage mathematically
+lossless after preparation. The lossy mosaic modes still remap the sample
+range, and **lossy, linear raw** still bakes in demosaicing. Select **lossless**
+to preserve the raw samples.
 
 ### encoding effort
 

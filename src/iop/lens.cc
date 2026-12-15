@@ -50,7 +50,11 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <cmath>
 #include <lensfun.h>
+
+using std::isfinite;
+using std::isnan;
 
 #define MAXKNOTS 16
 #define VIGSPLINES 512

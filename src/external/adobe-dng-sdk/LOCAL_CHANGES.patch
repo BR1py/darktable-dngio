@@ -176,3 +176,22 @@
  
  /*****************************************************************************/
  
+--- a/source/dng_resample.cpp
++++ b/source/dng_resample.cpp
+@@ -19,6 +19,7 @@
+ #include "dng_tag_types.h"
+ #include "dng_utils.h"
+ 
++#include <cmath>
+ /******************************************************************************/
+ 
+ real64 dng_resample_bicubic::Extent () const
+@@ -162,7 +163,7 @@
+ 	
+ 	// Ensure scale is positive and finite.
+ 
+-	if (!isfinite (scale))
++	if (!std::isfinite (scale))
+ 		{
+ 
+ 		ThrowProgramError ("scale not finite");
