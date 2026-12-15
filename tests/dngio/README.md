@@ -55,14 +55,14 @@ descriptive filenames.
 | `dngio.cli` | The selected executable starts and reports the release specified by `DNGIO_VERSION`. |
 | `dngio.cli_output_paths` | File, directory, relative and template output paths work with native separators, spaces and Unicode names; Unicode DNG output also survives re-import. Set `DNGIO_WINDOWS_UNC_DIR` to an accessible share to include UNC output. |
 | `dngio.import_to_catalog` | Persistent-library checks verify the default-off behavior, successful DNG transcoding and cropped/camera-raw imports, and no catalog entry after failed export. |
-| `dngio.cloned_xmp_brightness` | Rendered brightness survives cloned-XMP re-import for DNG and camera raw inputs, lossless and both lossy modes, with and without cropping. Custom sensor levels and exposure edits are retained. |
+| `dngio.cloned_xmp_brightness` | Rendered brightness survives cloned-XMP re-import for lossless and lossy export from DNG and camera raw, with and without cropping. The test also checks custom sensor levels and exposure edits. |
 | `dngio.fixture_privacy` | Approved fixture checksums match and metadata contains no personal names, nonzero serials, or private paths. |
 | `dngio.apple_import` | One licensed fixture per Apple DNG type checks ProRAW and mosaic loader selection. The JPEG XL brightness regression uses an ignored local sample or skips when absent. |
 | `dngio.import_fixtures` | All DNG, ARW, and ORF files in `fixtures/` render into nonempty PNGs of the requested dimensions. This includes the restored lossy mosaic DNG. |
 | `dngio.lossless_roundtrip` | TEST2 and TEST6 survive JPEG XL lossless transcoding with identical decoded 16-bit CFA samples and geometry, retained calibration metadata, and successful re-import. |
 | `dngio.camera_raw_conversion` | Sony ARW and Olympus ORF convert into JPEG XL CFA DNGs with calibration metadata and render after re-import. |
 | `dngio.preview_and_threading` | One- and four-thread exports produce identical decoded raw samples and JPEG previews; previews and exported DNGs can be read. |
-| `dngio.compression_and_versions` | Nine supported target/compression combinations have the expected encoding, CFA or linear representation, compatible backward-version tags, and successful re-import. |
+| `dngio.compression_and_versions` | Ten supported target/compression combinations have the expected encoding, CFA or linear representation, compatible backward-version tags, and successful re-import. The single-strip case also checks the strip height and interleave factors. |
 | `dngio.crop_and_xmp` | A generated XMP applies a central 50% crop, produces CFA-aligned dimensions, clones the sidecar, and allows re-import. |
 | `dngio.reject_invalid_exports` | Unsupported target/compression combinations and rendered RGB input fail without leaving a DNG output. |
 

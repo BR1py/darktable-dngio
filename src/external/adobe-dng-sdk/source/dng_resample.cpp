@@ -19,6 +19,7 @@
 #include "dng_tag_types.h"
 #include "dng_utils.h"
 
+#include <cmath>
 /******************************************************************************/
 
 real64 dng_resample_bicubic::Extent () const
@@ -162,7 +163,7 @@ void dng_resample_weights::Initialize (real64 scale,
 	
 	// Ensure scale is positive and finite.
 
-	if (!isfinite (scale))
+	if (!std::isfinite (scale))
 		{
 
 		ThrowProgramError ("scale not finite");

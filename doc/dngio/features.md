@@ -1,4 +1,4 @@
-# DNG import and export in 5.6.2-dngio.4
+# DNG import and export in 5.6.2-dngio.5
 
 This release extends darktable 5.6.2 with Adobe DNG SDK support for importing
 and exporting DNG files. Every supported DNG export mode can be imported again
@@ -124,7 +124,7 @@ With the local AppImage, run this from the workspace directory containing
 `dist/`:
 
 ```bash
-./dist/darktable-5.6.2-dngio.4-x86_64.AppImage darktable-cli input.ARW output.dng
+./dist/darktable-5.6.2-dngio.5-x86_64-portable.AppImage darktable-cli input.ARW output.dng
 ```
 
 If FUSE is unavailable, prefix the AppImage command with
@@ -223,7 +223,7 @@ after `--core`.
 | Setting | Values | Default |
 | --- | --- | --- |
 | `target_version` | `0`: DNG 1.1; `1`: DNG 1.4; `2`: DNG 1.7.1 | `2` |
-| `compression` | `0`: uncompressed; `1`: lossless; `2`: lossy mosaic; `3`: lossy linear raw | `1` |
+| `compression` | `0`: uncompressed, `1`: lossless, `2`: `lossy_mosaic_tile`, `3`: lossy linear raw, `4`: `lossy_mosaic_single` | `1` |
 | `quality` | `1–100`, for lossy compression | `90` |
 | `effort` | `1–9`, exposed for lossy JPEG XL encoding | `7` |
 | `preview_size` | `0–100` percent; `0` omits embedded previews | `50` |

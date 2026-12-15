@@ -38,4 +38,6 @@ else
   EXECFILE="$HERE/usr/bin/darktable"
 fi
 
+# Bundled dependencies live alongside the darktable-specific library directory.
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$EXECFILE" "$@"

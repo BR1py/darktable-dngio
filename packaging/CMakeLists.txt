@@ -12,7 +12,15 @@ if(WIN32 AND NOT BUILD_MSYS2_INSTALL)
   get_filename_component(MINGW_PATH ${CMAKE_CXX_COMPILER} PATH)
 
   find_program(cygcheck_BIN cygcheck)
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64" OR ${cygcheck_BIN} STREQUAL "cygcheck_BIN-NOTFOUND")
+  if(CMAKE_CROSSCOMPILING AND CMAKE_HOST_UNIX)
+    install(CODE "
+      set(runtime_root \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}\")
+      set(runtime_dir \"${MINGW_PATH}\")
+      set(runtime_compiler \"${CMAKE_C_COMPILER}\")
+      set(CMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND \"${CMAKE_OBJDUMP}\")
+      include(\"${CMAKE_CURRENT_SOURCE_DIR}/windows/BundleCrossRuntime.cmake\")
+      " COMPONENT DTApplication)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64" OR ${cygcheck_BIN} STREQUAL "cygcheck_BIN-NOTFOUND")
 
     # use the slower fixup_bundle
 

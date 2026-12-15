@@ -252,10 +252,17 @@ if (WIN32 AND NOT BUILD_MSYS2_INSTALL)
       COMPONENT DTApplication)
 
   # Add adwaita-icon-theme files
+  set(adwaita_dir "${MINGW_PATH}/../share/icons/Adwaita")
+  if(NOT IS_DIRECTORY "${adwaita_dir}")
+    set(adwaita_dir "${MINGW_PATH}/../share/icons/adwaita")
+  endif()
   install(DIRECTORY
-      "${MINGW_PATH}/../share/icons/adwaita/"
+      "${adwaita_dir}/"
       DESTINATION share/icons/adwaita/
       COMPONENT DTApplication)
+  install(DIRECTORY "${MINGW_PATH}/../share/icons/AdwaitaLegacy"
+      DESTINATION share/icons
+      COMPONENT DTApplication OPTIONAL)
 
   # fixup hicolor theme
   install(FILES

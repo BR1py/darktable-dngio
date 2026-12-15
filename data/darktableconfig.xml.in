@@ -2990,10 +2990,10 @@
   </dtconfig>
   <dtconfig>
     <name>plugins/imageio/format/dng_jxl/compression</name>
-    <type min="0" max="3">int</type>
+    <type min="0" max="4">int</type>
     <default>1</default>
     <shortdescription>DNG raw compression mode</shortdescription>
-    <longdescription>0 uncompressed, 1 lossless, 2 lossy preserving the CFA mosaic, 3 lossy linear raw</longdescription>
+    <longdescription>0 uncompressed, 1 lossless, 2 lossy mosaic tiles, 3 lossy linear raw, 4 lossy mosaic single strip</longdescription>
   </dtconfig>
   <dtconfig>
     <name>plugins/imageio/format/dng_jxl/quality</name>

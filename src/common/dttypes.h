@@ -249,7 +249,11 @@ static inline int dt_is_valid_colormatrix(float matrix)
 
 static inline int dt_is_valid_colormatrix(float matrix)
 {
+#ifdef __cplusplus
+  return __builtin_isfinite(matrix);
+#else
   return isfinite(matrix);
+#endif
 }
 
 #ifdef __GNUC__
