@@ -16,7 +16,7 @@ development version is `5.8.0-dngio.6`. This build uses libdngio 1.0.0.
 BR1py developed the DNGIO extension in collaboration with AI coding assistants.
 
 For export settings, sidecar behavior, and batch conversion examples, see the
-[detailed DNGIO guide for 5.6.2-dngio.5](https://github.com/BR1py/darktable-dngio/blob/5.6.2-dngio.5/doc/dngio/features.md).
+[DNGIO feature guide for 5.8.0-dngio.6](doc/dngio/features.md).
 
 > This product includes DNG technology under license by Adobe.
 
