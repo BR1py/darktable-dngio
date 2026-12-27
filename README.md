@@ -18,7 +18,11 @@ BR1py developed the DNGIO extension in collaboration with AI coding assistants.
 For export settings, sidecar behavior, and batch conversion examples, see the
 [DNGIO feature guide for 5.8.0-dngio.6](doc/dngio/features.md).
 
+### DNG patent notice
+
 > This product includes DNG technology under license by Adobe.
+
+See [Adobe's DNG Specification patent license](https://helpx.adobe.com/camera-raw/desktop/dng-and-file-formats/digital-negative.html#dng-specification-patent-license).
 
 ### Import DNG files
 
