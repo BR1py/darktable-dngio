@@ -7,9 +7,17 @@ fi
 cd "$SRC_DIR"
 suite=src/tests/integration
 # Extend the sparse unit-test checkout on Linux, or fetch these fixtures on Windows.
-fixtures=(/images/mire1-xtrans.raf /images/hlrecovery.arw /0181-external-raster-mask/external-raster-mask.xmp /0181-external-raster-mask/external-raster-mask.dtdata)
+fixtures=(
+  /images/mire1-xtrans.raf
+  /images/hlrecovery.arw
+  /0146-lens-metadata-xtransIV-modversion-7/lens-metadata-xtransIV-modversion-7.xmp
+  /0181-external-raster-mask/external-raster-mask.xmp
+  /0181-external-raster-mask/external-raster-mask.dtdata
+)
 if [ ! -e "$suite/.git" ]; then
-  sparse_update='!f() { git sparse-checkout set --no-cone /images/mire1-xtrans.raf /images/hlrecovery.arw /0181-external-raster-mask/external-raster-mask.xmp /0181-external-raster-mask/external-raster-mask.dtdata && git checkout -f -q "$1"; }; f'
+  DNGIO_SPARSE_PATHS="$(printf '%s\n' "${fixtures[@]}")"
+  export DNGIO_SPARSE_PATHS
+  sparse_update='!f() { printf "%s\n" "$DNGIO_SPARSE_PATHS" | git sparse-checkout set --no-cone --stdin && git checkout -f -q "$1"; }; f'
   git -c "submodule.$suite.update=$sparse_update" submodule update --init --depth 1 --filter=blob:none "$suite"
 else
   git -C "$suite" sparse-checkout add "${fixtures[@]}"

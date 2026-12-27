@@ -3536,7 +3536,7 @@ GBytes *dt_exif_write_blob_to_memory(const void *data, const size_t length,
   try
   {
     auto image = Exiv2::ImageFactory::open((const Exiv2::byte *)data, length);
-    if(!image) return nullptr;
+    if(!image.get()) return nullptr;
     _exif_apply_blob(image.get(), blob, size, 0);
     return g_bytes_new(image->io().mmap(), image->io().size());
   }
