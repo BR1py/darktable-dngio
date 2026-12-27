@@ -5,6 +5,10 @@ on:
     - cron: "0 0 * * *"
   workflow_dispatch:
     inputs:
+      run_macos:
+        description: Run the macOS packaging job
+        type: boolean
+        default: false
       publish_release:
         description: Publish the packages as a GitHub prerelease
         type: boolean
@@ -367,7 +371,7 @@ jobs:
           retention-days: 1
 
   macOS:
-    if: github.repository == 'darktable-org/darktable' || github.event_name == 'workflow_dispatch'
+    if: github.repository == 'darktable-org/darktable' || (github.event_name == 'workflow_dispatch' && inputs.run_macos)
     name: Nightly darktable macOS
     runs-on: ${{ matrix.build.os }}
     strategy:
