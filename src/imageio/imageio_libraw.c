@@ -35,6 +35,10 @@
 #include <stdio.h>
 #include <strings.h>
 
+#ifdef HAVE_DNG_NATIVE
+#include "libdngio_libraw.h"
+#endif
+
 
 typedef struct model_map
 {
@@ -608,6 +612,14 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
   int err = DT_IMAGEIO_LOAD_FAILED;
   int libraw_err = LIBRAW_SUCCESS;
   GMappedFile *mapped = NULL;
+  gboolean native_dng = FALSE;
+  gboolean native_rgb4 = FALSE;
+  uint32_t stage3_width = 0, stage3_height = 0;
+  uint32_t stage3_left = 0, stage3_top = 0;
+#ifdef HAVE_DNG_NATIVE
+  dngio_opcode_plan *stage3 = NULL;
+#endif
+  const char *native_codec = "JPEG XL";
 
   if(!fallback && !_supported_image(filename))
     return DT_IMAGEIO_LOAD_FAILED;
@@ -626,7 +638,34 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
                          g_mapped_file_get_length(mapped))
     : LIBRAW_IO_ERROR;
 
-  if(fallback)
+#ifdef HAVE_DNG_NATIVE
+  if(libraw_err == LIBRAW_SUCCESS && raw->idata.dng_version)
+  {
+    const gboolean linear = !raw->idata.filters && raw->idata.colors == 3;
+    const char *decoder = libraw_unpack_function_name(raw);
+    const gboolean jpeg_xl = !g_strcmp0(decoder, "jxl_dng_load_raw_placeholder()");
+    const gboolean proraw = linear && raw->idata.maker_index == LIBRAW_CAMERAMAKER_Apple;
+    const gboolean lossy_linear = linear && !g_strcmp0(decoder, "lossy_dng_load_raw()");
+    const gboolean specialized_dng = jpeg_xl || proraw || lossy_linear;
+    native_dng = dngio_libraw_supports_dng(raw);
+    native_rgb4 = native_dng && linear && !jpeg_xl && !lossy_linear;
+    if(!native_dng && !linear
+       && dngio_libraw_prepare_mosaic_stage3(raw, &stage3) == DNGIO_OK)
+      native_dng = TRUE;
+    if(native_dng && lossy_linear) native_codec = "lossy JPEG";
+    if(native_dng && !jpeg_xl && !lossy_linear)
+      native_codec = !g_strcmp0(decoder, "packed_dng_load_raw()") ? "uncompressed" : "lossless JPEG";
+    if(specialized_dng && !native_dng)
+    {
+      dt_print(DT_DEBUG_IMAGEIO, "[libraw_open] `%s': unsupported native DNG layout or corrections",
+               img->filename);
+      err = DT_IMAGEIO_UNSUPPORTED_FEATURE;
+      goto error;
+    }
+  }
+#endif
+
+  if(fallback && !native_dng)
   {
     const dt_libraw_fallback_t *f = libraw_err == LIBRAW_SUCCESS
       ? _find_fallback(raw, img, rawspeed_ret)
@@ -646,9 +685,45 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
   if(libraw_err != LIBRAW_SUCCESS)
     goto error;
 
+  const unsigned input_width = raw->sizes.raw_width;
+  const unsigned input_height = raw->sizes.raw_height;
+#if defined(HAVE_DNG_NATIVE) && defined(_OPENMP)
+  const int previous_threads = native_dng ? omp_get_max_threads() : 1;
+  if(native_dng)
+    omp_set_num_threads(MIN(previous_threads, (int)dt_get_num_threads()));
+#endif
   libraw_err = libraw_unpack(raw);
+#if defined(HAVE_DNG_NATIVE) && defined(_OPENMP)
+  if(native_dng) omp_set_num_threads(previous_threads);
+#endif
   if(libraw_err != LIBRAW_SUCCESS)
     goto error;
+#ifdef HAVE_DNG_NATIVE
+  if(stage3)
+  {
+    if(dngio_libraw_render_mosaic_stage3(raw, stage3) != DNGIO_OK)
+    {
+      dt_print(DT_DEBUG_IMAGEIO, "[libraw_open] `%s': failed to render native Stage 3", img->filename);
+      err = DT_IMAGEIO_UNSUPPORTED_FEATURE;
+      goto error;
+    }
+    dngio_opcode_output_bounds(stage3, &stage3_left, &stage3_top, &stage3_width, &stage3_height);
+  }
+#endif
+  if(native_dng)
+  {
+    if(raw->process_warnings & LIBRAW_WARN_DNG_STAGE2_APPLIED)
+      img->dng_applied_opcode_lists |= DT_DNG_OPCODE_LIST_2_APPLIED;
+    if(raw->process_warnings & LIBRAW_WARN_DNG_STAGE3_APPLIED)
+      img->dng_applied_opcode_lists |= DT_DNG_OPCODE_LIST_3_APPLIED;
+    dt_print(DT_DEBUG_IMAGEIO, "[libraw_open] `%s': native %s DNG, OpcodeList2=%d OpcodeList3=%d",
+             img->filename, native_codec, !!(img->dng_applied_opcode_lists & DT_DNG_OPCODE_LIST_2_APPLIED),
+             !!(img->dng_applied_opcode_lists & DT_DNG_OPCODE_LIST_3_APPLIED));
+  }
+
+  const gboolean linear_raw = native_dng
+    && (stage3_width || raw->rawdata.color3_image || raw->rawdata.float3_image
+        || (native_rgb4 && raw->rawdata.color4_image));
 
   // Bad method to detect if camera is fully supported by LibRaw,
   // but seems to be the best available. LibRaw crx decoder can actually
@@ -656,7 +731,7 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
   // are not populated into libraw structure, or image is not of CFA type.
   if(raw->rawdata.color.cam_mul[0] == 0.0f
      || dt_isnan(raw->rawdata.color.cam_mul[0])
-     || !raw->rawdata.raw_image)
+     || (!raw->rawdata.raw_image && !linear_raw))
   {
     dt_print(DT_DEBUG_ALWAYS,
              "[libraw_open] detected unsupported image `%s'", img->filename);
@@ -742,6 +817,28 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
   img->p_width = img->width - img->crop_x - img->crop_right;
   img->p_height = img->height - img->crop_y - img->crop_bottom;
 
+  if(stage3_width)
+  {
+    img->width = img->p_width = stage3_width;
+    img->height = img->p_height = stage3_height;
+    const libraw_raw_inset_crop_t *crop = &raw->rawdata.sizes.raw_inset_crops[0];
+    const int left = (int)crop->cleft - raw->rawdata.sizes.left_margin - (int)stage3_left;
+    const int top = (int)crop->ctop - raw->rawdata.sizes.top_margin - (int)stage3_top;
+    const int right = MIN(img->width, left + crop->cwidth);
+    const int bottom = MIN(img->height, top + crop->cheight);
+    img->crop_x = img->crop_y = img->crop_right = img->crop_bottom = 0;
+    if(crop->cwidth && crop->cheight && right > MAX(0, left) && bottom > MAX(0, top))
+    {
+      img->crop_x = MAX(0, left);
+      img->crop_y = MAX(0, top);
+      img->crop_right = img->width - right;
+      img->crop_bottom = img->height - bottom;
+    }
+    img->raw_white_point = UINT16_MAX;
+    img->raw_black_level = 0;
+    memset(img->raw_black_level_separate, 0, sizeof(img->raw_black_level_separate));
+  }
+
   // Fujifilm and DNG: use the crop stored in the file, like the RawSpeed
   // loader does, so files get the same crop whichever loader opens them.
   // LibRaw provides it in raw_inset_crops[0]: for Fujifilm from
@@ -750,12 +847,17 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
   // own visible area for these files can be slightly larger. LibRaw moves
   // an odd crop origin to the next even row/column (shrinking the size
   // accordingly), so the crop can be one row/column smaller than RawSpeed's.
-  if(raw->rawdata.iparams.maker_index == LIBRAW_CAMERAMAKER_Fujifilm
-     || raw->rawdata.iparams.dng_version)
+  if(!stage3_width
+     && (raw->rawdata.iparams.maker_index == LIBRAW_CAMERAMAKER_Fujifilm
+      || raw->rawdata.iparams.dng_version)
+     && (!native_dng
+         || (input_width == (unsigned)img->width && input_height == (unsigned)img->height)))
     _apply_vendor_crop(img, raw);
   // We can reuse the libraw filters property, it's already well-handled in dt.
   // It contains (for CR3) the Bayer pattern, but we have to undo some LibRaw logic.
-  if(raw->rawdata.iparams.colors == 3)
+  if(linear_raw)
+    img->buf_dsc.filters = 0;
+  else if(raw->rawdata.iparams.colors == 3)
   {
     // Workaround for 3 color filters (ok for CR3) from LibRaw::pre_interpolate()
     img->buf_dsc.filters = raw->rawdata.iparams.filters & ~((raw->rawdata.iparams.filters & 0x55555555U) << 1);
@@ -791,11 +893,9 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
 
   dt_exif_img_check_additional_tags(img, filename);
 
-  // Single channel CFA data (Bayer or X-Trans)
-  img->buf_dsc.channels = 1;
-
-  img->buf_dsc.datatype = TYPE_UINT16;
-  img->buf_dsc.cst = IOP_CS_RAW;
+  img->buf_dsc.channels = linear_raw ? 4 : 1;
+  img->buf_dsc.datatype = linear_raw ? TYPE_FLOAT : TYPE_UINT16;
+  img->buf_dsc.cst = linear_raw ? IOP_CS_RGB : IOP_CS_RAW;
 
   // Taken from the old dt libraw integration
   if(FILTERS_ARE_4BAYER(img->buf_dsc.filters))
@@ -807,7 +907,12 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
     img->flags &= ~DT_IMAGE_4BAYER;
   }
 
-  if(img->buf_dsc.filters)
+  if(linear_raw)
+  {
+    img->flags &= ~(DT_IMAGE_LDR | DT_IMAGE_RAW | DT_IMAGE_HDR);
+    img->flags |= DT_IMAGE_S_RAW;
+  }
+  else if(img->buf_dsc.filters)
   {
     img->flags &= ~DT_IMAGE_LDR;
     img->flags &= ~DT_IMAGE_HDR;
@@ -843,7 +948,42 @@ static dt_imageio_retval_t _open_libraw(dt_image_t *img,
   // Use faster memcpy if buffer sizes are equal
   const size_t bufSize_mipmap = (size_t)img->width * img->height * sizeof(uint16_t);
   const size_t bufSize_libraw = (size_t)raw->rawdata.sizes.raw_pitch * raw->rawdata.sizes.raw_height;
-  if(bufSize_mipmap == bufSize_libraw)
+  if(linear_raw)
+  {
+    const size_t pitch = stage3_width ? stage3_width * sizeof(raw->image[0]) : raw->rawdata.sizes.raw_pitch;
+    DT_OMP_FOR()
+    for(int row = 0; row < img->height; row++)
+    {
+      float *out = (float *)buf + (size_t)4 * row * img->width;
+      if(stage3_width || raw->rawdata.color3_image || native_rgb4)
+      {
+        const unsigned channels = stage3_width || native_rgb4 ? 4 : 3;
+        const void *input = stage3_width ? (const void *)raw->image
+                          : native_rgb4 ? (const void *)raw->rawdata.color4_image
+                                        : (const void *)raw->rawdata.color3_image;
+        const uint16_t *in = (const uint16_t *)
+          ((const char *)input + (size_t)row * pitch);
+        for(int col = 0; col < img->width; col++, in += channels, out += 4)
+        {
+          for(int c = 0; c < 3; c++)
+            out[c] = (float)in[c] / UINT16_MAX;
+          out[3] = 0.0f;
+        }
+      }
+      else
+      {
+        const float *in = (const float *)
+          ((const char *)raw->rawdata.float3_image + (size_t)row * pitch);
+        for(int col = 0; col < img->width; col++, in += 3, out += 4)
+        {
+          for(int c = 0; c < 3; c++)
+            out[c] = in[c];
+          out[3] = 0.0f;
+        }
+      }
+    }
+  }
+  else if(bufSize_mipmap == bufSize_libraw)
   {
     memcpy(buf, raw->rawdata.raw_image, bufSize_mipmap);
   }
@@ -868,7 +1008,7 @@ error:
     switch(libraw_err)
     {
     case LIBRAW_FILE_UNSUPPORTED:
-      err = DT_IMAGEIO_UNSUPPORTED_FORMAT;
+      err = native_dng ? DT_IMAGEIO_UNSUPPORTED_FEATURE : DT_IMAGEIO_UNSUPPORTED_FORMAT;
       break;
     case LIBRAW_NOT_IMPLEMENTED:
       err = DT_IMAGEIO_UNSUPPORTED_FEATURE;
@@ -884,6 +1024,9 @@ error:
       break;
     }
   }
+#ifdef HAVE_DNG_NATIVE
+  dngio_free_opcodes(stage3);
+#endif
   libraw_close(raw);
   if(mapped) g_mapped_file_unref(mapped);
   return err;

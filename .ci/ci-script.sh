@@ -27,6 +27,13 @@
 
 set -ex
 
+test_filter=()
+if [ "${DNGIO_CI:-false}" = true ]; then
+  git -C "$SRC_DIR/src/external/LibRaw" apply "$GITHUB_WORKSPACE/libdngio/patches/libraw.patch"
+  ECO="$ECO -DUSE_DNGIO=ON -DDONT_USE_INTERNAL_LIBRAW=OFF"
+  test_filter=(-LE '^dngio$')
+fi
+
 if [ "$GENERATOR" = "Ninja" ];
 then
   VERBOSE="-v"
@@ -52,7 +59,7 @@ target_build()
 {
   cmake --build "$BUILD_DIR" -- $JOBS "$VERBOSE" "$KEEPGOING"
 
-  ctest --output-on-failure || ctest --rerun-failed -V -VV
+  ctest "${test_filter[@]}" --output-on-failure || ctest --rerun-failed -V -VV
 
   cmake --build "$BUILD_DIR" --target install -- $JOBS "$VERBOSE" "$KEEPGOING"
 }

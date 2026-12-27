@@ -12,3 +12,7 @@ if(WIN32)
 endif(WIN32)
 
 add_subdirectory(unittests)
+
+if(USE_DNGIO OR DNG_NATIVE_SOURCE_DIR)
+  add_subdirectory("${PROJECT_SOURCE_DIR}/tests/dngio" "${CMAKE_CURRENT_BINARY_DIR}/dngio")
+endif()

@@ -26,6 +26,10 @@
 // leave commented out for backward compatibility in case some instances have been missed.
 //#define NO_COLORMATRIX_NAN
 
+#ifdef __cplusplus
+#include <cmath>
+#endif
+
 #include <float.h>
 #include <gmodule.h>
 #include <math.h>
@@ -244,7 +248,11 @@ static inline int dt_is_valid_colormatrix(float matrix)
 
 static inline int dt_is_valid_colormatrix(float matrix)
 {
+#ifdef __cplusplus
+  return std::isfinite(matrix);
+#else
   return isfinite(matrix);
+#endif
 }
 
 #ifdef __GNUC__

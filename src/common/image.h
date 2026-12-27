@@ -267,6 +267,12 @@ struct dt_cache_entry_t;
 
 // TODO: add color labels and such as cacheable
 // __attribute__ ((aligned (128)))
+enum
+{
+  DT_DNG_OPCODE_LIST_2_APPLIED = 1u << 0,
+  DT_DNG_OPCODE_LIST_3_APPLIED = 1u << 1
+};
+
 typedef struct dt_image_t
 {
   // minimal exif data here (all in multiples of 4-byte to interface nicely with c++):
@@ -389,6 +395,9 @@ typedef struct dt_image_t
 
   /* GainMaps from DNG OpcodeList3 exif tag */
   GList *dng_gain_maps_opcode3;
+
+  // Opcode lists already applied to the decoded pixels.
+  uint8_t dng_applied_opcode_lists;
 
   /* convenience pointer back into the image cache, so we can return
    * dt_image_t* there directly. */

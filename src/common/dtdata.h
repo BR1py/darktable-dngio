@@ -124,6 +124,9 @@ int dt_dtdata_entry_kind(const char *entry);
     source is not an error */
 gboolean dt_dtdata_merge(const dt_imgid_t src_imgid, const dt_imgid_t dst_imgid);
 
+/** Copy an image's entries to an explicit sidecar path, including any local copy. */
+gboolean dt_dtdata_merge_to_path(const dt_imgid_t src_imgid, const char *dst_path);
+
 /** a producer's params reader for the sweep: 1 and *entry filled when
     the blob references an entry, 0 when it does not, -1 when the blob
     cannot be read (a version this build does not know). kinds is the

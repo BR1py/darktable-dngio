@@ -226,6 +226,7 @@ jobs:
       CMAKE_BUILD_TYPE: ${{ matrix.btype }}
       TARGET: ${{ matrix.target }}
       GENERATOR: ${{ matrix.generator }}
+      DNGIO_CI: ${{ github.repository == 'BR1py/darktable-dngio' && matrix.msystem == 'UCRT64' }}
     steps:
       - uses: msys2/setup-msys2@v2
         with:
@@ -278,6 +279,7 @@ jobs:
             zlib:p
           update: true
       - name: Build and install the latest compatible version of exiv2
+        if: env.DNGIO_CI != 'true'
         run: |
           git clone --branch v0.27.7 --depth 1 https://github.com/Exiv2/exiv2 src-exiv2
           cd src-exiv2
@@ -307,6 +309,21 @@ jobs:
           git config submodule.src/tests/integration.update none
           git submodule update
           popd
+      - name: Check out libdngio 1.0.0
+        if: env.DNGIO_CI == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: BR1py/libdngio
+          ref: v1.0.0
+          path: libdngio
+          token: ${{ secrets.LIBDNGIO_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Install DNGIO test dependencies
+        if: env.DNGIO_CI == 'true'
+        run: |
+          # libdngio requires Exiv2 0.28 or later.
+          pacboy --noconfirm -S --needed exiv2:p python-pillow:p
+          "$(cygpath -u "$ChocolateyInstall")/bin/choco.exe" install exiftool --yes --no-progress
       - name: Update Lensfun data
         run: |
           lensfun-update-data
@@ -315,6 +332,9 @@ jobs:
           cmake -E make_directory "${BUILD_DIR}"
           cmake -E make_directory "${INSTALL_PREFIX}"
           $(cygpath ${SRC_DIR})/.ci/ci-script.sh
+      - name: Run DNGIO tests
+        if: env.DNGIO_CI == 'true'
+        run: bash "$(cygpath "$SRC_DIR")/.ci/dngio-tests.sh"
       - name: Create multi-resolution icon file
         run: |
           # Create multi-resolution .ico file expected by the .iss script for use as setup file icon.

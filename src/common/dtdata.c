@@ -1002,6 +1002,17 @@ gboolean dt_dtdata_merge(const dt_imgid_t src_imgid, const dt_imgid_t dst_imgid)
   return dt_dtdata_file_merge(src, dst);
 }
 
+gboolean dt_dtdata_merge_to_path(const dt_imgid_t src_imgid, const char *dst_path)
+{
+  if(!dt_is_valid_imgid(src_imgid)) return FALSE;
+  char source[PATH_MAX] = { 0 }, cache[PATH_MAX] = { 0 };
+  dt_dtdata_path(src_imgid, source, sizeof(source));
+  if(!source[0] || !dt_dtdata_file_merge(source, dst_path)) return FALSE;
+
+  _cache_path(src_imgid, cache, sizeof(cache));
+  return !cache[0] || !strcmp(source, cache) || dt_dtdata_file_merge(cache, dst_path);
+}
+
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

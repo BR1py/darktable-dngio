@@ -331,6 +331,9 @@ void dt_dng_opcode_process_opcode_list_3(uint8_t *buf, uint32_t buf_size, dt_ima
 
 const dt_dng_gain_map_t *dt_dng_gain_map_opcode3(const dt_image_t *img)
 {
+  if(img->dng_applied_opcode_lists & DT_DNG_OPCODE_LIST_3_APPLIED)
+    return NULL;
+
   if(g_list_length(img->dng_gain_maps_opcode3) != 1)
   {
     // an empty list is the normal case and not worth reporting
