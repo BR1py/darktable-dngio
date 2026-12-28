@@ -1,13 +1,12 @@
-# DNG import and export in 5.8.0-dngio.6
+# DNG import and export in 5.8.0-dngio.7
 
 Import, convert, and reopen supported DNG files in this darktable 5.8.0 fork.
-The build uses libdngio 1.0.0 with patched LibRaw and has no Adobe DNG SDK
-dependency. [libdngio 1.0.0](https://github.com/BR1py/libdngio/releases/tag/v1.0.0)
+The build uses libdngio 1.1.0 with patched LibRaw and has no Adobe DNG SDK
+dependency. [libdngio 1.1.0](https://github.com/BR1py/libdngio/releases/tag/v1.1.0)
 
-The release provides a Linux x86_64 AppImage tested on Ubuntu, a Windows x64
-installer, and a source archive with SHA-256 checksums. macOS support is
-pending. For a local build, enable `USE_DNGIO=ON`.
-[Release downloads](https://github.com/BR1py/darktable-dngio/releases/tag/5.8.0-dngio.6) ·
+For a local `.7` build, enable `USE_DNGIO=ON`. The published `.6` release
+provides a Linux x86_64 AppImage and a Windows x64 installer.
+[Published releases](https://github.com/BR1py/darktable-dngio/releases) ·
 [Build instructions](../../README.md#build-and-test-dngio)
 
 ## Import
@@ -17,7 +16,8 @@ sensor's color filter array (CFA). LinearRaw DNGs contain demosaiced camera RGB.
 This build can reopen every export mode in the table below for compatible inputs.
 
 - JPEG XL mosaic import covers lossless Bayer and X-Trans as well as tiled
-  and single-strip lossy Bayer.
+  and single-strip lossy Bayer, including Adobe DNG Converter files that
+  use grayscale sRGB tiles with a Stage 2 curve.
 - LinearRaw import includes integer JPEG XL and legacy lossy JPEG.
   Supported Apple ProRAW files include JPEG XL, lossless JPEG, and
   uncompressed 16-bit layouts.
@@ -27,17 +27,17 @@ This build can reopen every export mode in the table below for compatible inputs
   When supported Stage 3 corrections require demosaiced RGB, libdngio can
   demosaic and apply those corrections during import.
 
-The released DNGIO import path runs on the CPU. The standalone library also
+The DNGIO import path runs on the CPU. The standalone library also
 offers optional OpenCL correction APIs. Some manufacturer-specific layouts or
 required opcodes can prevent import, and the rendered image may differ from
 the camera preview.
-[Supported corrections](https://github.com/BR1py/libdngio/blob/v1.0.0/README.md#dng-corrections) ·
-[OpenCL corrections](https://github.com/BR1py/libdngio/blob/v1.0.0/README.md#opencl-corrections)
+[Supported corrections](https://github.com/BR1py/libdngio/blob/v1.1.0/README.md#dng-corrections) ·
+[OpenCL corrections](https://github.com/BR1py/libdngio/blob/v1.1.0/README.md#opencl-corrections)
 
 In the recorded benchmark, libdngio opened and unpacked a 61-megapixel lossy
 tiled JPEG XL DNG in a median of 0.68 s, compared with 5.07 s for the Adobe
 DNG SDK. The measurement used a warm file cache and covered CPU import up to
-unpacking. [Benchmark details](https://github.com/BR1py/libdngio/blob/v1.0.0/README.md#lossy-jpeg-xl-import-benchmark)
+unpacking. [Benchmark details](https://github.com/BR1py/libdngio/blob/v1.1.0/README.md#lossy-jpeg-xl-import-benchmark)
 
 ## Export
 
@@ -60,7 +60,11 @@ Choose a **DNG target version** to see its available compression modes.
 | Lossy mosaic (Bayer) | — | — | Tiled or single-strip JPEG XL |
 | Lossy, linear raw | — | JPEG | JPEG XL |
 
-Lossless compression preserves the samples supplied to the encoder.
+Lossless compression preserves the samples supplied to the encoder. DNG 1.1
+and 1.4 lossless exports store samples in sensor order with lossless JPEG.
+DNG 1.7.1 lossless Bayer exports use tiled JPEG XL and group samples by
+Bayer phase. Tiled JPEG XL export uses up to eight OpenMP workers for both
+lossless and lossy output, subject to darktable's thread limit.
 Lossy mosaic modes retain the Bayer CFA layout. **lossy_mosaic_tile** pads the
 stored dimensions for tile alignment and records the visible area.
 **lossy_mosaic_single** keeps the original stored dimensions and needs a
@@ -105,10 +109,13 @@ preview, and cropping disabled.
 
 The writer uses Exiv2 to transfer supported capture EXIF, GPS, embedded
 XMP and IPTC, and supported MakerNotes. It rebuilds image-dependent fields
-for the output and can retain DNG calibration tags. Manufacturer metadata
+for the output. DNG re-exports retain embedded color and forward matrices,
+illuminants, and camera calibration matrices. Lossless Bayer re-exports
+that preserve the raw layout also retain the noise profile and source black
+and white levels. Manufacturer metadata
 that refers to data elsewhere in the source file may remain unreadable.
 Embedded metadata and cloned darktable XMP sidecars serve separate purposes.
-[Metadata transfer details](https://github.com/BR1py/libdngio/blob/v1.0.0/README.md#transfer-source-metadata)
+[Metadata transfer details](https://github.com/BR1py/libdngio/blob/v1.1.0/README.md#transfer-source-metadata)
 
 ## DNG export from the command line
 
@@ -133,10 +140,10 @@ darktable-cli input.ARW output.dng
 On Windows, CLI paths accept native backslashes or forward slashes, including
 paths containing spaces and Unicode filenames.
 
-Run the release AppImage from its download directory.
+With a DNGIO AppImage, use its actual filename in place of `darktable-dngio.AppImage`.
 
 ```bash
-./darktable-5.8.0-dngio.6-x86_64.AppImage darktable-cli input.ARW output.dng
+./darktable-dngio.AppImage darktable-cli input.ARW output.dng
 ```
 
 If FUSE is unavailable, prefix the AppImage command with
@@ -308,9 +315,9 @@ X-Trans round trips, and XMP mask sidecars on Linux and native Windows x64.
 The integration suite also covers camera fixtures, previews, cropping,
 catalog import, and path handling when the required fixtures are available.
 [Integration tests](../../tests/dngio/) ·
-[Release CI](https://github.com/BR1py/darktable-dngio/actions/runs/52090852355)
+[CI workflow](../../.github/workflows/ci.yml)
 
 > This product includes DNG technology under license by Adobe.
 
 See the [darktable license](../../LICENSE) and
-[libdngio licensing and DNG patent notice](https://github.com/BR1py/libdngio/blob/v1.0.0/README.md#license).
+[libdngio licensing and DNG patent notice](https://github.com/BR1py/libdngio/blob/v1.1.0/README.md#license).

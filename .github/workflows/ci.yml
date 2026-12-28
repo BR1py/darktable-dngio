@@ -235,12 +235,12 @@ jobs:
           git clone --depth 1 https://github.com/darktable-org/darktable-spektrafilm.git \
               "$GITHUB_WORKSPACE/spektrafilm"
           echo "SPEKTRA_PACK_DIR=$GITHUB_WORKSPACE/spektrafilm/packs" >> "$GITHUB_ENV"
-      - name: Check out libdngio 1.0.0
+      - name: Check out libdngio 1.1.0
         if: env.DNGIO_CI == 'true'
         uses: actions/checkout@v7
         with:
           repository: BR1py/libdngio
-          ref: v1.0.0
+          ref: v1.1.0
           path: libdngio
           token: ${{ secrets.LIBDNGIO_READ_TOKEN || github.token }}
           persist-credentials: false
@@ -362,12 +362,12 @@ jobs:
           git config submodule.src/tests/integration.update none
           git submodule update
           cd -
-      - name: Check out libdngio 1.0.0
+      - name: Check out libdngio 1.1.0
         if: env.DNGIO_CI == 'true'
         uses: actions/checkout@v7
         with:
           repository: BR1py/libdngio
-          ref: v1.0.0
+          ref: v1.1.0
           path: libdngio
           token: ${{ secrets.LIBDNGIO_READ_TOKEN || github.token }}
           persist-credentials: false

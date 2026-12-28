@@ -297,6 +297,10 @@ class DngTests(unittest.TestCase):
                 self.assertIn("ColorMatrix1", info)
                 self.assertIn("AsShotNeutral", info)
                 before = self.metadata(self.fixture(name))
+                if before.get("Make") == "SONY":
+                    self.assertEqual(info.get("Make"), "SONY")
+                    if "ShutterCount" in before:
+                        self.assertEqual(info.get("ShutterCount"), before["ShutterCount"])
                 for tag in ("DateTimeOriginal", "ExposureTime", "ISO", "FNumber"):
                     # An unknown aperture recorded as zero may be omitted.
                     if tag == "FNumber" and before.get(tag) == 0:
@@ -313,6 +317,8 @@ class DngTests(unittest.TestCase):
         self.assertEqual(raw_samples(uncompressed), raw_samples(decoded))
         before, after = self.metadata(uncompressed), self.metadata(compressed)
         self.assertEqual(after["CFARepeatPatternDim"], "6 6")
+        self.assertNotIn("RowInterleaveFactor", after)
+        self.assertNotIn("ColumnInterleaveFactor", after)
         for tag in ("CFAPattern2", "ActiveArea", "DefaultCropOrigin", "DefaultCropSize",
                     "ColorMatrix1", "AsShotNeutral", "BlackLevel", "WhiteLevel"):
             self.assertEqual(before[tag], after[tag], tag)
@@ -390,8 +396,11 @@ class DngTests(unittest.TestCase):
                     if mode == 4:
                         self.assertEqual(info["RowsPerStrip"], info["ImageHeight"])
                         self.assertNotIn("TileWidth", info)
-                        self.assertEqual(info["RowInterleaveFactor"], 2)
-                        self.assertEqual(info["ColumnInterleaveFactor"], 2)
+                    for tag in ("RowInterleaveFactor", "ColumnInterleaveFactor"):
+                        if target == 2 and mode in (1, 2, 4):
+                            self.assertEqual(info[tag], 2)
+                        else:
+                            self.assertNotIn(tag, info)
                     minimum = (1, 7, 0, 0) if expected == 52546 else ((1, 4, 0, 0) if mode == 3 else (1, 1, 0, 0))
                     self.assertGreaterEqual(backward, minimum)
                     self.export(output, "roundtrip.png")

@@ -12,11 +12,12 @@ darktable is **not** a free Adobe® Lightroom® replacement.
 ## DNGIO
 
 This fork adds DNG import and export features to darktable 5.8.0. The current
-development version is `5.8.0-dngio.6`. This build uses libdngio 1.0.0.
+development version is `5.8.0-dngio.7`. This build uses libdngio 1.1.0.
 BR1py developed the DNGIO extension in collaboration with AI coding assistants.
 
 For export settings, sidecar behavior, and batch conversion examples, see the
-[DNGIO feature guide for 5.8.0-dngio.6](doc/dngio/features.md).
+[DNGIO feature guide for 5.8.0-dngio.7](doc/dngio/features.md).
+Download published builds from [darktable-dngio releases](https://github.com/BR1py/darktable-dngio/releases).
 
 ### DNG patent notice
 
@@ -73,11 +74,11 @@ darktable-cli input.ARW output.dng
 
 On Linux, fetch the [submodules](#get-submodules), install the
 [build dependencies](#dependencies), and run `tools/build-dngio.sh`.
-The script uses a sibling `libdngio` checkout by default, applies its
-LibRaw patch, and configures `USE_DNGIO=ON`.
-Set the environment variable `DNG_NATIVE_SOURCE_DIR` if libdngio is
-elsewhere. libdngio requires libjxl and libjxl_threads 0.11 or later,
-libjpeg, and Exiv2 for source metadata transfer.
+Place a checkout of [libdngio 1.1.0](https://github.com/BR1py/libdngio/releases/tag/v1.1.0)
+next to darktable. The script applies its LibRaw patch and configures
+`USE_DNGIO=ON`. Set the environment variable `DNG_NATIVE_SOURCE_DIR` if
+the checkout is elsewhere. Install libjxl and libjxl_threads 0.11 or later,
+libjpeg, and Exiv2 0.28 or later for source metadata transfer.
 
 To configure manually, apply `patches/libraw.patch` from libdngio to the
 bundled LibRaw and pass `-DUSE_DNGIO=ON`.
@@ -182,13 +183,8 @@ you can build the software yourself following the instructions [below](#building
 
 ### Latest release
 
-5.6.2 (stable)
-
-* [Download package for Windows](https://github.com/darktable-org/darktable/releases/download/release-5.6.2/darktable-5.6.2-win64.exe)
-* [Download package for Windows on Arm](https://github.com/darktable-org/darktable/releases/download/release-5.6.2/darktable-5.6.2-woa64.exe)
-* [Download disk image for macOS on Apple Silicon](https://github.com/darktable-org/darktable/releases/download/release-5.6.2/darktable-5.6.2-arm64.dmg)
-* [Download AppImage for Linux](https://github.com/darktable-org/darktable/releases/download/release-5.6.2/Darktable-5.6.2-x86_64.AppImage)
-* [Download AppImage for Linux on ARM64](https://github.com/darktable-org/darktable/releases/download/release-5.6.2/Darktable-5.6.2-aarch64.AppImage)
+* [Download the latest published darktable-dngio release](https://github.com/BR1py/darktable-dngio/releases/latest)
+* [Download the latest upstream darktable release](https://github.com/darktable-org/darktable/releases/latest)
 * [Install native packages or add a third-party repository for Linux distros](https://software.opensuse.org/download.html?project=graphics:darktable&package=darktable)
 * [Install Flatpak package for Linux](https://flathub.org/apps/details/org.darktable.Darktable)
 * [More information about installing darktable on any system](https://www.darktable.org/install/)

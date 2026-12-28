@@ -486,12 +486,14 @@ int write_image(dt_imageio_module_data_t *data, const char *filename,
 
   static const uint16_t orientation[] = { 1, 4, 2, 3, 5, 6, 8, 7 };
   const dt_image_orientation_t flip = dt_image_orientation(&image) & 7;
+  const char *make = image.exif_maker[0] && g_str_is_ascii(image.exif_maker)
+    ? image.exif_maker : image.camera_maker;
   dngio_bayer_metadata metadata = {
     .white_level = image.raw_white_point,
     .orientation = orientation[flip],
     .illuminant = 21,
     .unique_camera_model = image.camera_makermodel,
-    .camera_make = image.camera_maker[0] ? image.camera_maker : NULL,
+    .camera_make = make[0] ? make : NULL,
     .camera_model = image.camera_model[0] ? image.camera_model : NULL,
     .original_raw_filename = image.filename,
     .baseline_exposure = isfinite(image.dng_baseline_exposure) ? image.dng_baseline_exposure : 0,
@@ -568,11 +570,18 @@ int write_image(dt_imageio_module_data_t *data, const char *filename,
     ? g_fopen(filename, "wb") : NULL;
   if(output)
   {
+#ifdef _OPENMP
+    const int previous_threads = omp_get_max_threads();
+    omp_set_num_threads(MIN(previous_threads, (int)dt_get_num_threads()));
+#endif
     const dngio_status status = linear
       ? dngio_write_linear_dng(output, linear, 3 * pixels, output_width, output_height,
                               3 * (size_t)output_width, &metadata, &options)
       : dngio_write_bayer_dng_with_options(output, raw, pixels, output_width, output_height,
                                           output_width, &metadata, &options);
+#ifdef _OPENMP
+    omp_set_num_threads(previous_threads);
+#endif
     result = fclose(output) || status != DNGIO_OK;
     if(result) g_unlink(filename);
     dt_print(DT_DEBUG_IMAGEIO, "[dng_jxl] libdngio export status: %d", status);
