@@ -26,17 +26,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04-arm]
+        os: ${{ fromJSON(github.repository == 'BR1py/darktable-dngio' && '["ubuntu-22.04"]' || '["ubuntu-22.04", "ubuntu-24.04-arm"]') }}
         branch:
           - { code: master, label: gitmaster }
-        include:
-          - os: ubuntu-22.04
-            compiler: { compiler: GNU12, CC: gcc-12, CXX: g++-12, packages: gcc-12 g++-12 }
-          - os: ubuntu-24.04-arm
-            compiler: { compiler: GNU14, CC: gcc-14, CXX: g++-14, packages: gcc-14 g++-14 }
     env:
-      CC: ${{ matrix.compiler.CC }}
-      CXX: ${{ matrix.compiler.CXX }}
+      CC: ${{ matrix.os == 'ubuntu-22.04' && 'gcc-12' || 'gcc-14' }}
+      CXX: ${{ matrix.os == 'ubuntu-22.04' && 'g++-12' || 'g++-14' }}
       SRC_DIR: ${{ github.workspace }}/src
       BUILD_DIR: ${{ github.workspace }}/build
       INSTALL_PREFIX: ${{ github.workspace }}/AppDir/usr
@@ -45,12 +40,12 @@ jobs:
       TARGET: ${{ matrix.target }}
       BRANCH: ${{ matrix.branch.code }}
       BUILD_NAME: ${{ matrix.branch.label }}
+      DNGIO_CI: ${{ github.repository == 'BR1py/darktable-dngio' }}
     steps:
-      - name: Install compiler ${{ matrix.compiler.compiler }}
+      - name: Install compiler
         run: |
           sudo apt-get update
-          sudo apt-get -y install \
-            ${{ matrix.compiler.packages }}
+          sudo apt-get -y install "$CC" "$CXX"
       - name: Install Base Dependencies
         run: |
           sudo apt-get -y install \
@@ -171,7 +166,7 @@ jobs:
       - name: Cancel workflow if job fails
         if: ${{ failure() }}
         uses: andymckay/cancel-action@0.5
-      - name: Checkout darktable master branch
+      - name: Check out darktable
         run: |
           # Note that we can't make a shallow clone to reduce clone traffic and time, as we have to
           # fetch the entire history to correctly generate the version for the AppImage filename
@@ -181,11 +176,37 @@ jobs:
           git config submodule.src/tests/integration.update none
           git submodule update
           popd
+      - name: Check out libdngio 1.1.0
+        if: env.DNGIO_CI == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: BR1py/libdngio
+          ref: v1.1.0
+          path: libdngio
+          persist-credentials: false
+      - name: Prepare DNGIO for the AppImage
+        if: env.DNGIO_CI == 'true'
+        run: |
+          git -C src/src/external/LibRaw apply "$GITHUB_WORKSPACE/libdngio/patches/libraw.patch"
+          if ! pkg-config --exists 'libjxl >= 0.11' 'libjxl_threads >= 0.11'; then
+            sudo apt-get -y install libbrotli-dev
+            git clone --branch v0.11.1 --depth 1 --recurse-submodules --shallow-submodules \
+              https://github.com/libjxl/libjxl.git src-libjxl
+            cmake -S src-libjxl -B build-libjxl -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+              -DBUILD_TESTING=OFF -DJPEGXL_ENABLE_TOOLS=OFF -DJPEGXL_ENABLE_JPEGLI=OFF \
+              -DJPEGXL_ENABLE_SJPEG=OFF -DJPEGXL_ENABLE_EXAMPLES=OFF -DJPEGXL_ENABLE_BENCHMARK=OFF \
+              -DJPEGXL_ENABLE_MANPAGES=OFF -DJPEGXL_ENABLE_DOXYGEN=OFF -DJPEGXL_FORCE_SYSTEM_BROTLI=ON
+            cmake --build build-libjxl --parallel 4
+            sudo cmake --install build-libjxl
+            sudo ldconfig
+            echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          fi
       - name: Update Lensfun data
         run: |
           sudo lensfun-update-data
       - name: Set correct AppImage update info for release build
-        if: github.ref_name != 'master' # will be true only for not nightly builds
+        if: github.ref_name != 'master' && env.DNGIO_CI != 'true'
         run: |
           # Set the environment variable for build step. This is only needed
           # for release builds, for nightly builds the build script does the
@@ -195,35 +216,37 @@ jobs:
         run: |
           cd src
           bash tools/appimage-build-script.sh
+      - name: Verify the DNGIO AppImage
+        if: env.DNGIO_CI == 'true'
+        run: |
+          grep -qx 'USE_DNGIO:BOOL=ON' src/build/CMakeCache.txt
+          test -n "$(find src/AppDir/usr/lib -name libdng.so -print -quit)"
+          image=(src/build/Darktable-*.AppImage)
+          test "${#image[@]}" -eq 1
+          APPIMAGE_EXTRACT_AND_RUN=1 "${image[0]}" --version | grep -F "darktable $(cat src/DNGIO_VERSION)"
       - name: Package upload
         uses: actions/upload-artifact@v7
         with:
           path: ${{ github.workspace }}/src/build/Darktable-*.AppImage*
           name: artifact-appimage-${{ runner.arch }}
+          if-no-files-found: error
           retention-days: 1
 
   Windows:
     if: github.repository == 'darktable-org/darktable' || github.event_name == 'workflow_dispatch'
     name: Nightly darktable Windows
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.msystem == 'UCRT64' && 'windows-latest' || 'windows-11-arm' }}
     strategy:
       fail-fast: true
       matrix:
         btype:
           - Release
-        msystem:
-          - UCRT64
-          - CLANGARM64
+        msystem: ${{ fromJSON(github.repository == 'BR1py/darktable-dngio' && '["UCRT64"]' || '["UCRT64", "CLANGARM64"]') }}
         target:
           - skiptest
         generator:
           - Ninja
         eco: [-DBINARY_PACKAGE_BUILD=ON]
-        include:
-          - msystem: UCRT64
-            os: windows-latest
-          - msystem: CLANGARM64
-            os: windows-11-arm
     defaults:
       run:
         shell: msys2 {0}
@@ -368,6 +391,7 @@ jobs:
         with:
           path: ${{ env.BUILD_DIR }}/*.exe
           name: artifact-windows-${{ runner.arch }}
+          if-no-files-found: error
           retention-days: 1
 
   macOS:
