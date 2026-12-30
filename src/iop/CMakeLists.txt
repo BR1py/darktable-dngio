@@ -82,10 +82,6 @@ add_iop(equalizer "equalizer.c")
 add_iop(rgbcurve "rgbcurve.c")
 add_iop(colorbalance "colorbalance.c" DEFAULT_VISIBLE)
 add_iop(colorin "colorin.c" DEFAULT_VISIBLE)
-# The matrix and Lab conversion must round like the OpenCL kernels: the
-# Release -ffast-math contracts them to fma and turns the division in the
-# Lab function into a reciprocal multiply.
-target_compile_options(colorin PRIVATE -fno-fast-math -ffp-contract=off)
 add_iop(colorout "colorout.c")
 add_iop(colorchecker "colorchecker.c")
 add_iop(clipping "clipping.c" DEFAULT_VISIBLE)
@@ -97,18 +93,11 @@ add_iop(monochrome "monochrome.c")
 add_iop(basecurve "basecurve.c" DEFAULT_VISIBLE)
 add_iop(colorzones "colorzones.c")
 add_iop(highlights "highlights.c" DEFAULT_VISIBLE)
-target_compile_options(highlights PRIVATE -fno-fast-math)
 add_iop(overlay "overlay.c")
 add_iop(rawoverexposed "rawoverexposed.c")
 add_iop(velvia "velvia.c")
 add_iop(vignette "vignette.c")
 add_iop(splittoning "splittoning.c")
-add_iop(spektrafilm "spektrafilm.c")
-# same floating-point contract as common/spektra_core.c and spektra_sim.c,
-# see SPEKTRA_FP_CONTRACT_FLAGS in src/CMakeLists.txt
-if(SPEKTRA_FP_CONTRACT_FLAGS)
-  target_compile_options(spektrafilm PRIVATE ${SPEKTRA_FP_CONTRACT_FLAGS})
-endif()
 add_iop(grain "grain.c")
 add_iop(clahe "clahe.c")
 add_iop(bilateral "bilateral.cc")
@@ -119,20 +108,11 @@ add_iop(channelmixer "channelmixer.c")
 add_iop(graduatednd "graduatednd.c")
 add_iop(relight "relight.c")
 add_iop(zonesystem "zonesystem.c")
-
-# Many demosaicers decide by comparing nearly equal floats.
-# Reassociation and fma contraction flip some of those decisions so the CPU
-# code would differ from its OpenCL twin by up to 1e-2 on single photosites.
 add_iop(demosaic "demosaic.c" "demosaicing/amaze.cc" DEFAULT_VISIBLE)
-target_compile_options(demosaic PRIVATE -fno-fast-math -ffp-contract=off)
-
 add_iop(rotatepixels "rotatepixels.c")
 add_iop(scalepixels "scalepixels.c")
 add_iop(atrous "atrous.c")
 add_iop(cacorrect "cacorrect.c")
-# We must avoid phositie flipping both in release build for the CPU
-# and for OpenCL code
-target_compile_options(cacorrect PRIVATE -fno-fast-math -ffp-contract=off)
 add_iop(overexposed "overexposed.c")
 add_iop(hotpixels "hotpixels.c")
 add_iop(lowlight "lowlight.c")
@@ -150,7 +130,6 @@ add_iop(invert "invert.c")
 add_iop(vibrance "vibrance.c")
 add_iop(flip "flip.c" DEFAULT_VISIBLE)
 add_iop(finalscale "finalscale.c")
-add_iop(demosaicscale "demosaicscale.c")
 add_iop(globaltonemap "globaltonemap.c")
 add_iop(bilat "bilat.c" DEFAULT_VISIBLE)
 add_iop(denoiseprofile "denoiseprofile.c" DEFAULT_VISIBLE)
@@ -168,9 +147,6 @@ add_iop(toneequal "toneequal.c" DEFAULT_VISIBLE)
 add_iop(filmicrgb "filmicrgb.c")
 add_iop(negadoctor "negadoctor.c")
 add_iop(channelmixerrgb "channelmixerrgb.c" "../chart/common.c")
-# The OpenCL kernels follow the CPU loop operation by operation, which the
-# Release -ffast-math would reassociate and contract to fma.
-target_compile_options(channelmixerrgb PRIVATE -fno-fast-math -ffp-contract=off)
 add_iop(censorize "censorize.c")
 add_iop(colorbalancergb "colorbalancergb.c")
 add_iop(cacorrectrgb "cacorrectrgb.c")
@@ -180,18 +156,13 @@ add_iop(sigmoid "sigmoid.c")
 add_iop(agx "agx.c")
 add_iop(primaries "primaries.c")
 add_iop(colorequal "colorequal.c")
-add_iop(contrastntexture "contrastntexture.c")
 add_iop(rasterfile "rasterfile.c")
-add_iop(satcurvergb "satcurvergb.c")
 
 if(Rsvg2_FOUND)
   add_iop(watermark "watermark.c")
 endif(Rsvg2_FOUND)
 
 add_iop(lens "lens.cc" DEFAULT_VISIBLE)
-target_compile_options(lens PRIVATE
-  -fno-fast-math
-  -ffp-contract=off)
 
 # fix for Mac when OpenMP is only available in C compiler
 if(APPLE)

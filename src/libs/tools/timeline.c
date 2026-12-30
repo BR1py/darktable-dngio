@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    Copyright (C) 2019-2026 darktable developers.
+    Copyright (C) 2019-2021 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -664,9 +664,8 @@ static int _block_get_at_zoom(dt_lib_module_t *self, int width)
   sqlite3_stmt *stmt;
   // clang-format off
   gchar *query = g_strdup_printf("SELECT db.datetime_taken AS dt,"
-                                 " CASE WHEN db.id IN (SELECT imgid FROM memory.collected_images)"
-                                 " THEN db.id END "
-                                 "FROM main.images AS db "
+                                 " col.imgid FROM main.images AS db "
+                                 "LEFT JOIN memory.collected_images AS col ON db.id=col.imgid "
                                  "WHERE dt > %lld "
                                  "ORDER BY dt ASC",
                                  (long long)_time_format_for_db(strip->time_pos, strip->zoom));
@@ -1073,47 +1072,44 @@ static gboolean _lib_timeline_draw_callback(GtkWidget *widget, cairo_t *wcr, dt_
   return TRUE;
 }
 
-static void _lib_timeline_button_press_callback(GtkGestureSingle *gesture,
-                                                   gint n_press,
-                                                   gdouble x,
-                                                   gdouble y,
-                                                   dt_lib_module_t *self)
+static gboolean _lib_timeline_button_press_callback(GtkWidget *w, GdkEventButton *e, dt_lib_module_t *self)
 {
   dt_lib_timeline_t *strip = self->data;
 
-  const guint button = gtk_gesture_single_get_current_button(gesture);
-
-  if(button == GDK_BUTTON_PRIMARY && n_press == 1)
+  if(e->button == GDK_BUTTON_PRIMARY)
   {
-    if(x - strip->start_x < 2 && x - strip->start_x > -2)
+    if(e->type == GDK_BUTTON_PRESS)
     {
-      strip->start_x = strip->stop_x;
-      strip->start_t = strip->stop_t;
-      strip->stop_x = x;
-      strip->stop_t = _time_get_from_pos(x, strip);
-      strip->move_edge = TRUE;
-    }
-    else if(x - strip->stop_x < 2 && x - strip->stop_x > -2)
-    {
-      strip->stop_x = x;
-      strip->stop_t = _time_get_from_pos(x, strip);
-      strip->move_edge = TRUE;
-    }
-    else
-    {
-      strip->start_x = strip->stop_x = x;
-      dt_datetime_t tt = _time_get_from_pos(x, strip);
-      if(_time_compare(tt, _time_init()) == 0)
-        strip->start_t = strip->stop_t = strip->time_maxi; //we are past the end so selection extends until the end
+      if(e->x - strip->start_x < 2 && e->x - strip->start_x > -2)
+      {
+        strip->start_x = strip->stop_x;
+        strip->start_t = strip->stop_t;
+        strip->stop_x = e->x;
+        strip->stop_t = _time_get_from_pos(e->x, strip);
+        strip->move_edge = TRUE;
+      }
+      else if(e->x - strip->stop_x < 2 && e->x - strip->stop_x > -2)
+      {
+        strip->stop_x = e->x;
+        strip->stop_t = _time_get_from_pos(e->x, strip);
+        strip->move_edge = TRUE;
+      }
       else
-        strip->start_t = strip->stop_t = tt;
-      strip->move_edge = FALSE;
+      {
+        strip->start_x = strip->stop_x = e->x;
+        dt_datetime_t tt = _time_get_from_pos(e->x, strip);
+        if(_time_compare(tt, _time_init()) == 0)
+          strip->start_t = strip->stop_t = strip->time_maxi; //we are past the end so selection extends until the end
+        else
+          strip->start_t = strip->stop_t = tt;
+        strip->move_edge = FALSE;
+      }
+      strip->selecting = TRUE;
+      strip->has_selection = TRUE;
+      gtk_widget_queue_draw(strip->timeline);
     }
-    strip->selecting = TRUE;
-    strip->has_selection = TRUE;
-    gtk_widget_queue_draw(strip->timeline);
   }
-  else if(button == GDK_BUTTON_SECONDARY)
+  else if(e->button == GDK_BUTTON_SECONDARY)
   {
     // we remove the last rule if it's a datetime one
     const int nb_rules = dt_conf_get_int("plugins/lighttable/collect/num_rules");
@@ -1131,20 +1127,18 @@ static void _lib_timeline_button_press_callback(GtkGestureSingle *gesture,
       }
     }
   }
+
+  return FALSE;
 }
 
-static void _lib_timeline_button_release_callback(GtkGestureSingle *gesture,
-                                                     gint n_press,
-                                                     gdouble x,
-                                                     gdouble y,
-                                                     dt_lib_module_t *self)
+static gboolean _lib_timeline_button_release_callback(GtkWidget *w, GdkEventButton *e, dt_lib_module_t *self)
 {
   dt_lib_timeline_t *strip = self->data;
 
   if(strip->selecting)
   {
-    strip->stop_x = x;
-    dt_datetime_t tt = _time_get_from_pos(x, strip);
+    strip->stop_x = e->x;
+    dt_datetime_t tt = _time_get_from_pos(e->x, strip);
     if(_time_compare(tt, _time_init()) == 0)
       strip->stop_t = strip->time_maxi; //we are past the end so selection extends until the end
     else
@@ -1166,14 +1160,14 @@ static void _lib_timeline_button_release_callback(GtkGestureSingle *gesture,
     }
     strip->selecting = FALSE;
 
-    const GdkModifierType state =
-      dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
-    if(!strip->move_edge && dt_modifier_is(state, GDK_SHIFT_MASK))
+    if(!strip->move_edge && dt_modifier_is(e->state, GDK_SHIFT_MASK))
       _selection_collect(strip, DT_LIB_TIMELINE_MODE_RESET);
     else
       _selection_collect(strip, DT_LIB_TIMELINE_MODE_AND);
     gtk_widget_queue_draw(strip->timeline);
   }
+
+  return TRUE;
 }
 
 static void _selection_start(dt_action_t *action)
@@ -1264,18 +1258,14 @@ static gboolean _block_autoscroll(dt_lib_module_t *self)
   return TRUE;
 }
 
-static void _lib_timeline_motion_notify_cb(GtkEventControllerMotion *controller,
-                                              gdouble x,
-                                              gdouble y,
-                                              dt_lib_module_t *self)
+static gboolean _lib_timeline_motion_notify_callback(GtkWidget *w, GdkEventMotion *e, dt_lib_module_t *self)
 {
-  GtkWidget *widget = dt_gui_get_widget(controller);
   dt_lib_timeline_t *strip = self->data;
 
   strip->in = TRUE;
 
   // auto-scroll if cursor is at one end of the panel
-  if((x < 10 || x > strip->panel_width - 10) && !strip->autoscroll)
+  if((e->x < 10 || e->x > strip->panel_width - 10) && !strip->autoscroll)
   {
     // first scroll immediately and then every 400ms until cursor quit the "auto-zone"
     if(_block_autoscroll(self))
@@ -1285,54 +1275,50 @@ static void _lib_timeline_motion_notify_cb(GtkEventControllerMotion *controller,
     }
   }
 
-  strip->current_x = x;
+  strip->current_x = e->x;
 
   if(strip->selecting)
   {
-    strip->stop_x = x;
-    strip->stop_t = _time_get_from_pos(x, strip);
-    dt_gui_cursor_set(widget, NULL, "timeline");
+    strip->stop_x = e->x;
+    strip->stop_t = _time_get_from_pos(e->x, strip);
+    dt_control_change_cursor("default");
   }
   else
   {
     // we change the cursor if we are close enough of a selection limit
-    if(x - strip->start_x < 2 && x - strip->start_x > -2)
+    if(e->x - strip->start_x < 2 && e->x - strip->start_x > -2)
     {
-      dt_gui_cursor_set(widget, "w-resize", "timeline");
+      dt_control_change_cursor("w-resize");
     }
-    else if(x - strip->stop_x < 2 && x - strip->stop_x > -2)
+    else if(e->x - strip->stop_x < 2 && e->x - strip->stop_x > -2)
     {
-      dt_gui_cursor_set(widget, "e-resize", "timeline");
+      dt_control_change_cursor("e-resize");
     }
     else
     {
-      dt_gui_cursor_set(widget, NULL, "timeline");
+      dt_control_change_cursor("default");
     }
   }
   gtk_widget_queue_draw(strip->timeline);
+  return TRUE;
 }
 
-static void _lib_timeline_scroll_cb(GtkEventControllerScroll *controller,
-                                      gdouble dx,
-                                      gdouble dy,
-                                      dt_lib_module_t *self)
+static gboolean _lib_timeline_scroll_callback(GtkWidget *w, GdkEventScroll *e, dt_lib_module_t *self)
 {
   dt_lib_timeline_t *strip = self->data;
 
-  const GdkModifierType state =
-    dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(controller));
-
   // zoom change (with Ctrl key)
-  if(dt_modifier_is(state, GDK_CONTROL_MASK))
+  if(dt_modifier_is(e->state, GDK_CONTROL_MASK))
   {
     int z = strip->zoom;
-    if(dy != 0.0)
+    int delta_y = 0;
+    if(dt_gui_get_scroll_unit_delta(e, &delta_y))
     {
-      if(dy < 0)
+      if(delta_y < 0)
       {
         if(z != DT_LIB_TIMELINE_ZOOM_HOUR) z++;
       }
-      else if(dy > 0)
+      else if(delta_y > 0)
       {
         if(z != DT_LIB_TIMELINE_ZOOM_YEAR) z--;
       }
@@ -1352,33 +1338,36 @@ static void _lib_timeline_scroll_cb(GtkEventControllerScroll *controller,
       strip->surface = NULL;
       gtk_widget_queue_draw(strip->timeline);
     }
-    return;
+    return TRUE;
   }
   else
   {
-    // timeline panning: right==down==forward
-    int move = fabs(dx) > fabs(dy) ? (int)dx : (int)dy;
-    if(dt_modifier_is(state, GDK_SHIFT_MASK)) move *= 2;
+    int delta;
+    if(dt_gui_get_scroll_unit_delta(e, &delta))
+    {
+      int move = delta;
+      if(dt_modifier_is(e->state, GDK_SHIFT_MASK)) move *= 2;
 
-    _time_add(&(strip->time_pos), move, strip->zoom);
-    // we ensure that the fimlstrip stay in the bounds
-    strip->time_pos = _selection_scroll_to(strip->time_pos, strip);
+      _time_add(&(strip->time_pos), move, strip->zoom);
+      // we ensure that the fimlstrip stay in the bounds
+      strip->time_pos = _selection_scroll_to(strip->time_pos, strip);
 
-    cairo_surface_destroy(strip->surface);
-    strip->surface = NULL;
-    gtk_widget_queue_draw(strip->timeline);
+      cairo_surface_destroy(strip->surface);
+      strip->surface = NULL;
+      gtk_widget_queue_draw(strip->timeline);
+    }
   }
+  return FALSE;
 }
 
-static void _lib_timeline_mouse_leave_cb(GtkEventControllerMotion *controller,
-                                           dt_lib_module_t *self)
+static gboolean _lib_timeline_mouse_leave_callback(GtkWidget *w, GdkEventCrossing *e, dt_lib_module_t *self)
 {
   dt_lib_timeline_t *strip = self->data;
 
   strip->in = FALSE;
-  dt_gui_cursor_set(dt_gui_get_widget(controller), NULL, "timeline");
 
   gtk_widget_queue_draw(strip->timeline);
+  return TRUE;
 }
 
 void gui_init(dt_lib_module_t *self)
@@ -1406,14 +1395,20 @@ void gui_init(dt_lib_module_t *self)
   /* creating timeline box*/
   d->timeline = gtk_event_box_new();
 
-  gtk_widget_add_events(d->timeline, 0);
+  gtk_widget_add_events(d->timeline, GDK_POINTER_MOTION_MASK | GDK_BUTTON_PRESS_MASK
+                                         | GDK_BUTTON_RELEASE_MASK | darktable.gui->scroll_mask
+                                         | GDK_LEAVE_NOTIFY_MASK);
 
   g_signal_connect(G_OBJECT(d->timeline), "draw", G_CALLBACK(_lib_timeline_draw_callback), self);
-  dt_gui_connect_click_all(d->timeline, _lib_timeline_button_press_callback, _lib_timeline_button_release_callback, self);
-  dt_gui_connect_motion(d->timeline, _lib_timeline_motion_notify_cb, NULL, _lib_timeline_mouse_leave_cb, self);
-  dt_gui_connect_scroll(d->timeline, GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES
-                                  | GTK_EVENT_CONTROLLER_SCROLL_DISCRETE,
-                        _lib_timeline_scroll_cb, self);
+  g_signal_connect(G_OBJECT(d->timeline), "button-press-event", G_CALLBACK(_lib_timeline_button_press_callback),
+                   self);
+  g_signal_connect(G_OBJECT(d->timeline), "button-release-event",
+                   G_CALLBACK(_lib_timeline_button_release_callback), self);
+  g_signal_connect(G_OBJECT(d->timeline), "scroll-event", G_CALLBACK(_lib_timeline_scroll_callback), self);
+  g_signal_connect(G_OBJECT(d->timeline), "motion-notify-event", G_CALLBACK(_lib_timeline_motion_notify_callback),
+                   self);
+  g_signal_connect(G_OBJECT(d->timeline), "leave-notify-event", G_CALLBACK(_lib_timeline_mouse_leave_callback),
+                   self);
 
   gtk_box_pack_start(GTK_BOX(self->widget), d->timeline, TRUE, TRUE, 0);
 

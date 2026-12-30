@@ -86,7 +86,6 @@ typedef struct dt_iop_diffuse_global_data_t
   int kernel_filmic_bspline_vertical;
   int kernel_filmic_bspline_horizontal;
   int kernel_filmic_wavelets_detail;
-  int kernel_filmic_bspline_vertical_detail;
 
   int kernel_diffuse_build_mask;
   int kernel_diffuse_inpaint_mask;
@@ -775,18 +774,6 @@ void init_presets(dt_iop_module_so_t *self)
                              DEVELOP_BLEND_CS_RGB_SCENE);
 }
 
-// the iterations write alternately to temp2 and temp1, and the last one to
-// the output. temp1 also holds the input with its highlights inpainted
-static inline gboolean _needs_temp1(const dt_iop_diffuse_data_t *const data)
-{
-  return data->iterations > 2 || data->threshold > 0.f;
-}
-
-static inline gboolean _needs_temp2(const dt_iop_diffuse_data_t *const data)
-{
-  return data->iterations > 1;
-}
-
 void tiling_callback(dt_iop_module_t *self,
                      dt_dev_pixelpipe_iop_t *piece,
                      const dt_iop_roi_t *roi_in,
@@ -802,9 +789,9 @@ void tiling_callback(dt_iop_module_t *self,
   const int scales = CLAMP(diffusion_scales, 1, MAX_NUM_SCALES);
   const int max_filter_radius = (1 << scales);
 
-  // in + out + the tmp in use + 2 * LF + s details + grey mask
-  tiling->factor = 4.25f + _needs_temp1(data) + _needs_temp2(data) + scales;
-  tiling->factor_cl = tiling->factor;
+  // in + out + 2 * tmp + 2 * LF + s details + grey mask
+  tiling->factor = 6.25f + scales;
+  tiling->factor_cl = 6.25f + scales;
 
   tiling->maxbuf = 1.0f;
   tiling->maxbuf_cl = 1.0f;
@@ -1046,7 +1033,7 @@ static inline void heat_PDE_diffusion(const float *const restrict high_freq,
         dt_aligned_pixel_t cos_theta_sin_theta_grad;
         for_each_channel(c)
         {
-          float magnitude_grad = dt_fast_hypotf(gradient[0][c], gradient[1][c]);
+          float magnitude_grad = sqrtf(sqf(gradient[0][c]) + sqf(gradient[1][c]));
           c2[0][c] = -magnitude_grad * anisotropy[0];
           c2[2][c] = -magnitude_grad * anisotropy[2];
           // Compute cos(arg(grad)) = dx / hypot - force arg(grad) = 0 if hypot == 0
@@ -1068,7 +1055,7 @@ static inline void heat_PDE_diffusion(const float *const restrict high_freq,
         dt_aligned_pixel_t cos_theta_sin_theta_lapl;
         for_each_channel(c)
         {
-          float magnitude_lapl = dt_fast_hypotf(laplacian[0][c], laplacian[1][c]);
+          float magnitude_lapl = sqrtf(sqf(laplacian[0][c]) + sqf(laplacian[1][c]));
           c2[1][c] = -magnitude_lapl * anisotropy[1];
           c2[3][c] = -magnitude_lapl * anisotropy[3];
           // Compute cos(arg(lapl)) = dx / hypot - force arg(lapl) = 0 if hypot == 0
@@ -1086,14 +1073,10 @@ static inline void heat_PDE_diffusion(const float *const restrict high_freq,
         }
 
         // elements of c2 need to be expf(mag*anistropy), but we
-        // haven't applied the expf() yet.  Do that now. Not with
-        // dt_vector_exp(): it is off by more than 10% below -1, and the
-        // error accumulates over the iterations
+        // haven't applied the expf() yet.  Do that now.
         for(size_t k = 0; k < 4; k++)
         {
-          for_four_channels(c)
-            c2[k][c] *= 1.44269504f; // exp(x) = 2^(x / ln(2))
-          dt_vector_exp2(c2[k], c2[k]);
+          dt_vector_exp(c2[k], c2[k]);
         }
 
         dt_aligned_pixel_t kern_first[9], kern_second[9], kern_third[9], kern_fourth[9];
@@ -1326,8 +1309,6 @@ static inline void inpaint_mask(float *const restrict inpainted,
                                 const size_t width,
                                 const size_t height)
 {
-  const uint32_t splitmix32_1337 = splitmix32(1337);
-  const uint32_t splitmix32_666 = splitmix32(666);
   // init the reconstruction with noise inside the masked areas
   DT_OMP_FOR()
   for(size_t k = 0; k < height * width * 4; k += 4)
@@ -1337,10 +1318,8 @@ static inline void inpaint_mask(float *const restrict inpainted,
       const uint32_t i = k / width;
       const uint32_t j = k - i;
       uint32_t DT_ALIGNED_ARRAY state[4]
-          = { splitmix32(j + 1),
-              splitmix32((uint64_t)(j + 1) * (i + 3)),
-              splitmix32_1337,
-              splitmix32_666 };
+          = { splitmix32(j + 1), splitmix32((uint64_t)(j + 1) * (i + 3)),
+              splitmix32(1337), splitmix32(666) };
       xoshiro128plus(state);
       xoshiro128plus(state);
       xoshiro128plus(state);
@@ -1385,18 +1364,17 @@ void process(dt_iop_module_t *self,
   float *restrict in = DT_IS_ALIGNED((float *const restrict)ivoid);
   float *const restrict out = DT_IS_ALIGNED((float *const restrict)ovoid);
 
-  float *restrict temp1 = _needs_temp1(data) ? dt_alloc_align_float(width * height * 4) : NULL;
-  float *restrict temp2 = _needs_temp2(data) ? dt_alloc_align_float(width * height * 4) : NULL;
+  float *restrict temp1, *restrict temp2;
   // temp buffer for blurs. We will need to cycle between them for memory efficiency
-  float *restrict LF_odd = NULL, *restrict LF_even = NULL;
+  float *restrict LF_odd, *restrict LF_even;
 
   float *restrict temp_in = NULL;
   float *restrict temp_out = NULL;
 
   gboolean out_of_memory = !mask
-    || (_needs_temp1(data) && !temp1)
-    || (_needs_temp2(data) && !temp2)
     || !dt_iop_alloc_image_buffers(self, roi_in, roi_out,
+                                 4 | DT_IMGSZ_OUTPUT, &temp1,
+                                 4 | DT_IMGSZ_OUTPUT, &temp2,
                                  4 | DT_IMGSZ_OUTPUT, &LF_odd,
                                  4 | DT_IMGSZ_OUTPUT, &LF_even,
                                  0, NULL); // if failing all pointers are NULL
@@ -1436,7 +1414,7 @@ void process(dt_iop_module_t *self,
     in = temp1;
   }
 
-  for(int it = 0; it < iterations && !dt_dev_piece_shutdown(piece, (iterations-it) > 5); it++)
+  for(int it = 0; it < iterations; it++)
   {
     if(it == 0)
     {
@@ -1544,41 +1522,23 @@ static inline cl_int wavelets_process_cl(const int devid,
       buffer_out = LF_odd;
     }
 
-    if(s + 1 < scales)
-    {
-      // HF[s + 1] is not written yet and holds the horizontal blur; the
-      // vertical blur writes the low-frequency scale and HF = detail - LF
-      // in one pass
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_bspline_horizontal, width, height,
-                                CLARG(buffer_in), CLARG(HF[s + 1]),
-                                CLARG(width), CLARG(height), CLARG(mult));
-      if(err != CL_SUCCESS) return err;
+    // Compute wavelets low-frequency scales
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_bspline_horizontal, width, height,
+                              CLARG(buffer_in), CLARG(HF[s]),
+                              CLARG(width), CLARG(height), CLARG(mult));
+    if(err != CL_SUCCESS) return err;
 
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_bspline_vertical_detail, width, height,
-                                CLARG(HF[s + 1]), CLARG(buffer_in), CLARG(buffer_out),
-                                CLARG(HF[s]), CLARG(width), CLARG(height), CLARG(mult));
-      if(err != CL_SUCCESS) return err;
-    }
-    else
-    {
-      // Compute wavelets low-frequency scales
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_bspline_horizontal, width, height,
-                                CLARG(buffer_in), CLARG(HF[s]),
-                                CLARG(width), CLARG(height), CLARG(mult));
-      if(err != CL_SUCCESS) return err;
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_bspline_vertical, width, height,
+                              CLARG(HF[s]), CLARG(buffer_out),
+                              CLARG(width), CLARG(height), CLARG(mult));
+    if(err != CL_SUCCESS) return err;
 
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_bspline_vertical, width, height,
-                                CLARG(HF[s]), CLARG(buffer_out),
-                                CLARG(width), CLARG(height), CLARG(mult));
-      if(err != CL_SUCCESS) return err;
-
-      // Compute wavelets high-frequency scales and backup the maximum
-      // of texture over the RGB channels Note : HF = detail - LF
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_wavelets_detail, width, height,
-                                CLARG(buffer_in), CLARG(buffer_out),
-                                CLARG(HF[s]), CLARG(width), CLARG(height));
-      if(err != CL_SUCCESS) return err;
-    }
+    // Compute wavelets high-frequency scales and backup the maximum
+    // of texture over the RGB channels Note : HF = detail - LF
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_wavelets_detail, width, height,
+                              CLARG(buffer_in), CLARG(buffer_out),
+                              CLARG(HF[s]), CLARG(width), CLARG(height));
+    if(err != CL_SUCCESS) return err;
 
     residual = buffer_out;
   }
@@ -1670,8 +1630,8 @@ int process_cl(dt_iop_module_t *self,
   cl_mem temp_in = NULL;
   cl_mem temp_out = NULL;
 
-  cl_mem temp1 = _needs_temp1(data) ? dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4) : NULL;
-  cl_mem temp2 = _needs_temp2(data) ? dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4) : NULL;
+  cl_mem temp1 = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
+  cl_mem temp2 = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
   cl_mem mask = dt_opencl_alloc_device(devid, width, height, sizeof(uint8_t));
   // temp buffer for blurs. We will need to cycle between them for memory efficiency
   cl_mem LF_even = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
@@ -1694,8 +1654,7 @@ int process_cl(dt_iop_module_t *self,
 
   // check that all buffers exist before processing,
   // because we use a lot of memory here.
-  if((_needs_temp1(data) && !temp1) || (_needs_temp2(data) && !temp2)
-     || !LF_odd || !LF_even || !mask || out_of_memory)
+  if(!temp1 || !temp2 || !LF_odd || !LF_even || !mask || out_of_memory)
   {
     dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -1721,7 +1680,7 @@ int process_cl(dt_iop_module_t *self,
     in = temp1;
   }
 
-  for(int it = 0; it < iterations && err == CL_SUCCESS && !dt_dev_piece_shutdown(piece, (iterations-it)>5); it++)
+  for(int it = 0; it < iterations && err == CL_SUCCESS; it++)
   {
     if(it == 0)
     {
@@ -1777,8 +1736,6 @@ void init_global(dt_iop_module_so_t *self)
     dt_opencl_create_kernel(wavelets, "blur_2D_Bspline_vertical");
   gd->kernel_filmic_wavelets_detail =
     dt_opencl_create_kernel(wavelets, "wavelets_detail_level");
-  gd->kernel_filmic_bspline_vertical_detail =
-    dt_opencl_create_kernel(wavelets, "blur_2D_Bspline_vertical_detail");
 }
 
 
@@ -1792,7 +1749,6 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_filmic_bspline_vertical);
   dt_opencl_free_kernel(gd->kernel_filmic_bspline_horizontal);
   dt_opencl_free_kernel(gd->kernel_filmic_wavelets_detail);
-  dt_opencl_free_kernel(gd->kernel_filmic_bspline_vertical_detail);
   free(self->data);
   self->data = NULL;
 }
@@ -1948,7 +1904,7 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text
     (g->threshold,
      _("luminance threshold for the mask.\n"
-       "0 disables the luminance masking and applies the module on the whole image.\n"
+       "0. disables the luminance masking and applies the module on the whole image.\n"
        "any higher value excludes pixels with luminance lower than the threshold.\n"
        "this can be used to inpaint highlights."));
 }

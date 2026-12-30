@@ -15,13 +15,11 @@
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
-#include "common/gdk_event_utils.h"
 
 #include "bauhaus/bauhaus.h"
 #include "common/eaw.h"
 #include "common/exif.h"
 #include "common/imagebuf.h"
-#include "common/math.h"
 #include "common/nlmeans_core.h"
 #include "common/noiseprofiles.h"
 #include "common/opencl.h"
@@ -200,6 +198,7 @@ typedef struct dt_iop_denoiseprofile_global_data_t
   int kernel_denoiseprofile_precondition;
   int kernel_denoiseprofile_precondition_v2;
   int kernel_denoiseprofile_precondition_Y0U0V0;
+  int kernel_denoiseprofile_init;
   int kernel_denoiseprofile_dist;
   int kernel_denoiseprofile_horiz;
   int kernel_denoiseprofile_vert;
@@ -325,6 +324,8 @@ int legacy_params_to11(dt_iop_module_t *self,
     gboolean use_new_vst;
   } dt_iop_denoiseprofile_params_v8_t;
 
+#if 0
+  // v9 & v10 never used as legacy, keep there for reference
 
   typedef struct dt_iop_denoiseprofile_params_v9_t
   {
@@ -376,6 +377,8 @@ int legacy_params_to11(dt_iop_module_t *self,
     dt_iop_denoiseprofile_wavelet_mode_t wavelet_color_mode; /* switch between RGB and Y0U0V0 modes.
                                                                 $DEFAULT: MODE_Y0U0V0 $DESCRIPTION: "color mode"*/
   } dt_iop_denoiseprofile_params_v10_t;
+
+#endif
 
   if((old_version == 1 || old_version == 2 || old_version == 3) && new_version == 4)
   {
@@ -574,10 +577,7 @@ int legacy_params_to11(dt_iop_module_t *self,
     }
     else
       memcpy(&v8, old_params, sizeof(v8)); // was v8 already
-    // Must be the v9 layout, not the current one: v9's x[]/y[] have
-    // DT_DENOISE_PROFILE_NONE_V9 rows rather than DT_DENOISE_PROFILE_NONE, so
-    // writing through the current type would place y[] 56 bytes too far.
-    dt_iop_denoiseprofile_params_v9_t *v9 = new_params;
+    dt_iop_denoiseprofile_params_t *v9 = new_params;
     v9->radius = v8.radius;
     v9->strength = v8.strength;
     v9->mode = v8.mode;
@@ -615,7 +615,7 @@ int legacy_params_to11(dt_iop_module_t *self,
   }
   else if(new_version == 10)
   {
-    dt_iop_denoiseprofile_params_v9_t v9;
+    dt_iop_denoiseprofile_params_t v9;
     if(old_version < 9)
     {
       // first update to v9
@@ -623,13 +623,11 @@ int legacy_params_to11(dt_iop_module_t *self,
     }
     else
       memcpy(&v9, old_params, sizeof(v9)); // was v9 already
-    dt_iop_denoiseprofile_params_v10_t *v10 = new_params;
+    dt_iop_denoiseprofile_params_t *v10 = new_params;
 
-    // Start with a clean default. default_params is the current (v12) layout,
-    // of which v10 is a prefix, so take only what this version has room for:
-    // new_params is a v11-sized allocation (see legacy_params below), and
-    // assigning a whole v12 through it would run off the end.
-    memcpy(v10, self->default_params, sizeof(*v10));
+    // start with a clean default
+    const dt_iop_denoiseprofile_params_t *const d = self->default_params;
+    *v10 = *d;
 
     v10->radius = v9.radius;
     v10->strength = v9.strength;
@@ -667,9 +665,7 @@ int legacy_params_to11(dt_iop_module_t *self,
   else if(new_version == 11)
   {
     // v11 and v10 are the same, just need to update strength when needed.
-    // Deliberately the v10 type: the current struct is v12, four bytes longer
-    // (compensate_hilite_pres), and new_params is only v11-sized.
-    dt_iop_denoiseprofile_params_v10_t *v11 = new_params;
+    dt_iop_denoiseprofile_params_t *v11 = new_params;
     if(old_version < 10)
     {
       if(legacy_params_to11(self, old_params, old_version, v11, 10)) return 1;
@@ -871,7 +867,7 @@ void tiling_callback(dt_iop_module_t *self,
     const int K_scattered = ceilf(d->scattering
                                   * (K * K * K + 7.0 * K * sqrt(K)) / 6.0) + K;
 
-    tiling->factor = 4.0f + 0.25f; // in + out + tmp + mirror-extended in and out
+    tiling->factor = 2.0f + 0.25f; // in + out + tmp
     // in + out + (2 + NUM_BUCKETS * 0.25) tmp:
     tiling->factor_cl = 4.0f + 0.25f * NUM_BUCKETS;
     tiling->maxbuf = 1.0f;
@@ -1217,7 +1213,10 @@ static void compute_wb_factors(dt_aligned_pixel_t wb,
                                const dt_dev_pixelpipe_iop_t *const piece,
                                const dt_aligned_pixel_t weights)
 {
-  const float wb_mean = mean3f(piece->pipe->dsc.temperature.coeffs);
+  const float wb_mean =
+    (piece->pipe->dsc.temperature.coeffs[0] + piece->pipe->dsc.temperature.coeffs[1]
+     + piece->pipe->dsc.temperature.coeffs[2])
+    / 3.0f;
   // we init wb by the mean of the coeffs, which corresponds to the mean
   // amplification that is done in addition to the "ISO" related amplification
   wb[0] = wb[1] = wb[2] = wb[3] = wb_mean;
@@ -1944,15 +1943,10 @@ static void process_variance(dt_iop_module_t *self,
   {
     var[c] = out[c] / (npixels - 1);
   }
+  g->variance_R = var[0];
+  g->variance_G = var[1];
+  g->variance_B = var[2];
 
-  if(g && self->dev->gui_attached)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    g->variance_R = var[0];
-    g->variance_G = var[1];
-    g->variance_B = var[2];
-    dt_iop_gui_leave_critical_section(self);
-  }
   dt_iop_image_copy_by_size(ovoid, ivoid, width, height, 4);
 }
 
@@ -2034,6 +2028,7 @@ static int process_nlmeans_cl(dt_iop_module_t *self,
         .decimate = 0,
         .norm = norm2,
         .pipetype = piece->pipe->type,
+        .kernel_init = gd->kernel_denoiseprofile_init,
         .kernel_dist = gd->kernel_denoiseprofile_dist,
         .kernel_horiz = gd->kernel_denoiseprofile_horiz,
         .kernel_vert = gd->kernel_denoiseprofile_vert,
@@ -2044,21 +2039,12 @@ static int process_nlmeans_cl(dt_iop_module_t *self,
 
 #else // old&current code
 
-  // the patch distances are computed over the image extended by mirroring, as on the CPU
-  const dt_nlmeans_param_t border_params = { .scattering = scattering,
-                                             .scale = scale,
-                                             .patch_radius = P,
-                                             .search_radius = K };
-  const int border = nlmeans_border(&border_params);
-  const int pwidth = width + 2 * border;
-  const int pheight = height + 2 * border;
-
   cl_mem buckets[NUM_BUCKETS] = { NULL };
 
   unsigned int state = 0;
   for(int k = 0; k < NUM_BUCKETS; k++)
   {
-    buckets[k] = dt_opencl_alloc_device_buffer(devid, sizeof(float) * pwidth * pheight);
+    buckets[k] = dt_opencl_alloc_device_buffer(devid, sizeof(float) * width * height);
     if(buckets[k] == NULL) goto error;
   }
 
@@ -2094,19 +2080,18 @@ static int process_nlmeans_cl(dt_iop_module_t *self,
   else
     vblocksize = 1;
 
-  err = dt_opencl_fill_buffer(devid, dev_U2, (size_t)width * height, 4, 0.0f);
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_init, width, height,
+            CLARG(dev_U2), CLARG(width), CLARG(height));
   if(err != CL_SUCCESS) goto error;
 
-  const size_t bwidth = ROUNDUP(pwidth, hblocksize);
-  const size_t bheight = ROUNDUP(pheight, vblocksize);
+  const size_t bwidth = ROUNDUP(width, hblocksize);
+  const size_t bheight = ROUNDUP(height, vblocksize);
   size_t sizesl[2];
   size_t local[2];
 
-  // each pass also adds the mirrored offset -q, so the row kj_index = 0
-  // stops at ki_index = 0: its right half is the mirror of its left half
   for(int kj_index = -K; kj_index <= 0; kj_index++)
   {
-    for(int ki_index = -K; ki_index <= (kj_index < 0 ? K : 0); ki_index++)
+    for(int ki_index = -K; ki_index <= K; ki_index++)
     {
       // This formula is made for:
       // - ensuring that j = kj_index and i = ki_index when d->scattering is 0
@@ -2124,29 +2109,29 @@ static int process_nlmeans_cl(dt_iop_module_t *self,
       int q[2] = { i, j };
 
       cl_mem dev_U4 = buckets[bucket_next(&state, NUM_BUCKETS)];
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_dist, pwidth, pheight,
-                CLARG(dev_tmp), CLARG(dev_U4), CLARG(width), CLARG(height), CLARG(q), CLARG(border));
+      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_dist, width, height,
+                CLARG(dev_tmp), CLARG(dev_U4), CLARG(width), CLARG(height), CLARG(q));
       if(err != CL_SUCCESS) goto error;
 
       sizesl[0] = bwidth;
-      sizesl[1] = ROUNDUPDHT(pheight, devid);
+      sizesl[1] = ROUNDUPDHT(height, devid);
       local[0] = hblocksize;
       local[1] = 1;
       cl_mem dev_U4_t = buckets[bucket_next(&state, NUM_BUCKETS)];
       err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_denoiseprofile_horiz, sizesl, local,
                 CLARG(dev_U4), CLARG(dev_U4_t),
-                CLARG(pwidth), CLARG(pheight), CLARG(q), CLARG(P),
+                CLARG(width), CLARG(height), CLARG(q), CLARG(P),
                 CLLOCAL(sizeof(float) * (hblocksize + 2 * P)));
       if(err != CL_SUCCESS) goto error;
 
-      sizesl[0] = ROUNDUPDWD(pwidth, devid);
+      sizesl[0] = ROUNDUPDWD(width, devid);
       sizesl[1] = bheight;
       local[0] = 1;
       local[1] = vblocksize;
       cl_mem dev_U4_tt = buckets[bucket_next(&state, NUM_BUCKETS)];
       err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_denoiseprofile_vert, sizesl, local,
               CLARG(dev_U4_t), CLARG(dev_U4_tt),
-              CLARG(pwidth), CLARG(pheight),
+              CLARG(width), CLARG(height),
               CLARG(q), CLARG(P), CLARG(norm),
               CLLOCAL(sizeof(float) * (vblocksize + 2 * P)),
               CLARG(central_pixel_weight), CLARG(dev_U4));
@@ -2154,7 +2139,7 @@ static int process_nlmeans_cl(dt_iop_module_t *self,
 
       err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_accu, width, height,
                           CLARG(dev_tmp), CLARG(dev_U2), CLARG(dev_U4_tt),
-                          CLARG(width), CLARG(height), CLARG(q), CLARG(border), CLARGINT(1));
+                          CLARG(width), CLARG(height), CLARG(q));
       if(err != CL_SUCCESS) goto error;
       dt_opencl_finish_sync_pipe(devid, piece->pipe->type);
     }
@@ -2736,17 +2721,6 @@ void reload_defaults(dt_iop_module_t *self)
     // get matching profiles:
     if(g->profiles)
       g_list_free_full(g->profiles, dt_noiseprofile_free);
-
-    // the automatic entry may be the DNG profile; keep the generic one selectable
-    if(self->dev->image_storage.has_dng_noise_profile)
-    {
-      dt_noiseprofile_t *generic = malloc(sizeof(dt_noiseprofile_t));
-      *generic = dt_noiseprofile_generic;
-      generic->name = g_strdup(_(dt_noiseprofile_generic.name));
-      generic->maker = g_strdup(dt_noiseprofile_generic.maker);
-      generic->model = g_strdup(dt_noiseprofile_generic.model);
-      profiles = g_list_append(profiles, generic);
-    }
     g->profiles = profiles;
     g->interpolated = interpolated;
 
@@ -2758,14 +2732,8 @@ void reload_defaults(dt_iop_module_t *self)
     }
     dt_bauhaus_combobox_set(g->profile, 0);
 
-    // depends on the image, unlike the other bool defaults set above
-    dt_bauhaus_toggle_set_default(g->compensate_hilite_pres,
-                                  d->compensate_hilite_pres);
-
     gui_update(self);
   }
-  else
-    g_list_free_full(profiles, dt_noiseprofile_free);
 }
 
 void init_global(dt_iop_module_so_t *self)
@@ -2780,6 +2748,8 @@ void init_global(dt_iop_module_so_t *self)
     dt_opencl_create_kernel(program, "denoiseprofile_precondition_v2");
   gd->kernel_denoiseprofile_precondition_Y0U0V0 =
     dt_opencl_create_kernel(program, "denoiseprofile_precondition_Y0U0V0");
+  gd->kernel_denoiseprofile_init =
+    dt_opencl_create_kernel(program, "denoiseprofile_init");
   gd->kernel_denoiseprofile_dist =
     dt_opencl_create_kernel(program, "denoiseprofile_dist");
   gd->kernel_denoiseprofile_horiz =
@@ -2813,6 +2783,7 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_iop_denoiseprofile_global_data_t *gd = self->data;
   dt_opencl_free_kernel(gd->kernel_denoiseprofile_precondition);
   dt_opencl_free_kernel(gd->kernel_denoiseprofile_precondition_v2);
+  dt_opencl_free_kernel(gd->kernel_denoiseprofile_init);
   dt_opencl_free_kernel(gd->kernel_denoiseprofile_dist);
   dt_opencl_free_kernel(gd->kernel_denoiseprofile_horiz);
   dt_opencl_free_kernel(gd->kernel_denoiseprofile_vert);
@@ -2862,14 +2833,12 @@ static dt_noiseprofile_t dt_iop_denoiseprofile_get_auto_profile(dt_iop_module_t 
     iso >>= shift;
   }
   dt_noiseprofile_t *last = NULL;
-  gboolean found = FALSE;
   for(GList *iter = profiles; iter; iter = g_list_next(iter))
   {
     dt_noiseprofile_t *current = iter->data;
     if(current->iso == iso)
     {
       interpolated = *current;
-      found = TRUE;
       if(autodetected != NULL)
       {
         *autodetected = TRUE;
@@ -2891,7 +2860,6 @@ static dt_noiseprofile_t dt_iop_denoiseprofile_get_auto_profile(dt_iop_module_t 
     {
       interpolated.iso = iso;
       dt_noiseprofile_interpolate(last, current, &interpolated);
-      found = TRUE;
       if(autodetected != NULL)
       {
         *autodetected = TRUE;
@@ -2911,23 +2879,6 @@ static dt_noiseprofile_t dt_iop_denoiseprofile_get_auto_profile(dt_iop_module_t 
     }
     last = current;
   }
-
-  // without a measured profile for this ISO use the one the DNG carries
-  const dt_image_t *img = &self->dev->image_storage;
-  if(!found && img->has_dng_noise_profile)
-  {
-    interpolated.iso = exif_iso;
-    for(int c = 0; c < 3; c++)
-    {
-      interpolated.a[c] = img->dng_noise_a[c];
-      interpolated.b[c] = img->dng_noise_b[c];
-    }
-    if(autodetected != NULL)
-      *autodetected = TRUE;
-    if(name != NULL)
-      g_strlcpy(name, _("DNG noise profile"), namelen);
-  }
-
   if(profiles_allocated)
   {
     g_list_free_full(profiles, dt_noiseprofile_free);
@@ -3164,14 +3115,14 @@ void gui_update(dt_iop_module_t *self)
     }
   }
 
-  dt_bauhaus_toggle_set(g->wb_adaptive_anscombe,
-                        p->wb_adaptive_anscombe);
-  dt_bauhaus_toggle_set(g->compensate_hilite_pres, p->compensate_hilite_pres);
-  dt_bauhaus_toggle_set(g->fix_anscombe_and_nlmeans_norm,
-                        p->fix_anscombe_and_nlmeans_norm);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->wb_adaptive_anscombe),
+                               p->wb_adaptive_anscombe);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->compensate_hilite_pres), p->compensate_hilite_pres);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->fix_anscombe_and_nlmeans_norm),
+                               p->fix_anscombe_and_nlmeans_norm);
   gtk_widget_set_visible(g->fix_anscombe_and_nlmeans_norm,
                          !p->fix_anscombe_and_nlmeans_norm);
-  dt_bauhaus_toggle_set(g->use_new_vst, p->use_new_vst);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->use_new_vst), p->use_new_vst);
   gtk_widget_set_visible(g->use_new_vst, !p->use_new_vst);
 
   const int iso_shift = _get_iso_highlight_preservation_shift(&self->dev->image_storage);
@@ -3232,32 +3183,25 @@ static gboolean denoiseprofile_draw_variance(GtkWidget *widget,
   DT_GUARD_GUI_UPDATE(FALSE);
   dt_iop_denoiseprofile_gui_data_t *g = self->gui_data;
 
-  dt_iop_gui_enter_critical_section(self);
-  const float variance_R = g->variance_R;
-  const float variance_B = g->variance_B;
-  const float variance_G = g->variance_G;
-  dt_iop_gui_leave_critical_section(self);
-
-
-  if(!dt_isnan(variance_R))
+  if(!dt_isnan(g->variance_R))
   {
-    gchar *str = g_strdup_printf("%.2f", variance_R);
+    gchar *str = g_strdup_printf("%.2f", g->variance_R);
     DT_ENTER_GUI_UPDATE();
     gtk_label_set_text(g->label_var_R, str);
     DT_LEAVE_GUI_UPDATE();
     g_free(str);
   }
-  if(!dt_isnan(variance_G))
+  if(!dt_isnan(g->variance_G))
   {
-    gchar *str = g_strdup_printf("%.2f", variance_G);
+    gchar *str = g_strdup_printf("%.2f", g->variance_G);
     DT_ENTER_GUI_UPDATE();
     gtk_label_set_text(g->label_var_G, str);
     DT_LEAVE_GUI_UPDATE();
     g_free(str);
   }
-  if(!dt_isnan(variance_B))
+  if(!dt_isnan(g->variance_B))
   {
-    gchar *str = g_strdup_printf("%.2f", variance_B);
+    gchar *str = g_strdup_printf("%.2f", g->variance_B);
     DT_ENTER_GUI_UPDATE();
     gtk_label_set_text(g->label_var_B, str);
     DT_LEAVE_GUI_UPDATE();
@@ -3455,7 +3399,8 @@ static gboolean denoiseprofile_draw(GtkWidget *widget,
   // draw labels:
   PangoLayout *layout;
   PangoRectangle ink;
-  PangoFontDescription *desc = dt_gui_get_font();
+  PangoFontDescription *desc =
+    pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
   pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
   pango_font_description_set_absolute_size(desc, (.08 * height) * PANGO_SCALE);
   layout = pango_cairo_create_layout(cr);
@@ -3498,20 +3443,18 @@ static gboolean denoiseprofile_draw(GtkWidget *widget,
   return FALSE;
 }
 
-static void denoiseprofile_motion_notify(GtkEventControllerMotion *controller,
-                                          gdouble x,
-                                          gdouble y,
-                                          dt_iop_module_t *self)
+static gboolean denoiseprofile_motion_notify(GtkWidget *widget,
+                                             GdkEventMotion *event,
+                                             dt_iop_module_t *self)
 {
   dt_iop_denoiseprofile_gui_data_t *g = self->gui_data;
   dt_iop_denoiseprofile_params_t *p = self->params;
-  GtkWidget *widget = dt_gui_get_widget(controller);
   const int inset = DT_IOP_DENOISE_PROFILE_INSET;
   GtkAllocation allocation;
   gtk_widget_get_allocation(widget, &allocation);
   int height = allocation.height - 2 * inset, width = allocation.width - 2 * inset;
-  if(!g->dragging) g->mouse_x = CLAMP(x - inset, 0, width) / (float)width;
-  g->mouse_y = 1.0 - CLAMP(y - inset, 0, height) / (float)height;
+  if(!g->dragging) g->mouse_x = CLAMP(event->x - inset, 0, width) / (float)width;
+  g->mouse_y = 1.0 - CLAMP(event->y - inset, 0, height) / (float)height;
   if(g->dragging)
   {
     *p = g->drag_params;
@@ -3528,22 +3471,16 @@ static void denoiseprofile_motion_notify(GtkEventControllerMotion *controller,
     g->x_move = -1;
   }
   gtk_widget_queue_draw(widget);
+  return TRUE;
 }
 
-static void denoiseprofile_button_press(GtkGestureSingle *gesture,
-                                         gint n_press,
-                                         gdouble x,
-                                         gdouble y,
-                                         dt_iop_module_t *self)
+static gboolean denoiseprofile_button_press(GtkWidget *widget,
+                                            GdkEventButton *event,
+                                            dt_iop_module_t *self)
 {
   dt_iop_denoiseprofile_gui_data_t *g = self->gui_data;
   const int ch = g->channel;
-  if(gtk_gesture_single_get_current_button(gesture) != GDK_BUTTON_PRIMARY)
-    return;
-
-  GtkWidget *widget = dt_gui_get_widget(gesture);
-
-  if(n_press >= 2)
+  if(event->button == 1 && event->type == GDK_2BUTTON_PRESS)
   {
     // reset current curve
     dt_iop_denoiseprofile_params_t *p = self->params;
@@ -3557,7 +3494,7 @@ static void denoiseprofile_button_press(GtkGestureSingle *gesture,
     dt_dev_add_history_item(darktable.develop, self, TRUE);
     gtk_widget_queue_draw(GTK_WIDGET(g->area));
   }
-  else
+  else if(event->button == GDK_BUTTON_PRIMARY)
   {
     g->drag_params = *(dt_iop_denoiseprofile_params_t *)self->params;
     const int inset = DT_IOP_DENOISE_PROFILE_INSET;
@@ -3566,56 +3503,57 @@ static void denoiseprofile_button_press(GtkGestureSingle *gesture,
     int height = allocation.height - 2 * inset, width = allocation.width - 2 * inset;
     g->mouse_pick
         = dt_draw_curve_calc_value(g->transition_curve,
-                                   CLAMP(x - inset, 0, width) / (float)width);
-    g->mouse_pick -= 1.0 - CLAMP(y - inset, 0, height) / (float)height;
+                                   CLAMP(event->x - inset, 0, width) / (float)width);
+    g->mouse_pick -= 1.0 - CLAMP(event->y - inset, 0, height) / (float)height;
     g->dragging = 1;
+    return TRUE;
   }
+  return FALSE;
 }
 
-static void denoiseprofile_button_release(GtkGestureSingle *gesture,
-                                           gint n_press,
-                                           gdouble x,
-                                           gdouble y,
-                                           dt_iop_module_t *self)
+static gboolean denoiseprofile_button_release(GtkWidget *widget,
+                                              GdkEventButton *event,
+                                              dt_iop_module_t *self)
 {
-  if(gtk_gesture_single_get_current_button(gesture) != GDK_BUTTON_PRIMARY)
-    return;
-
-  dt_iop_denoiseprofile_gui_data_t *g = self->gui_data;
-  g->dragging = 0;
+  if(event->button == GDK_BUTTON_PRIMARY)
+  {
+    dt_iop_denoiseprofile_gui_data_t *g = self->gui_data;
+    g->dragging = 0;
+    return TRUE;
+  }
+  return FALSE;
 }
 
-static void denoiseprofile_leave_notify(GtkEventControllerMotion *controller,
-                                         dt_iop_module_t *self)
+static gboolean denoiseprofile_leave_notify(GtkWidget *widget,
+                                            GdkEventCrossing *event,
+                                            dt_iop_module_t *self)
 {
   dt_iop_denoiseprofile_gui_data_t *g = self->gui_data;
   if(!g->dragging) g->mouse_y = -1.0;
-  gtk_widget_queue_draw(dt_gui_get_widget(controller));
+  gtk_widget_queue_draw(widget);
+  return TRUE;
 }
 
-static void denoiseprofile_scrolled(GtkEventControllerScroll *controller,
-                                     gdouble dx,
-                                     gdouble dy,
-                                     dt_iop_module_t *self)
+static gboolean denoiseprofile_scrolled(GtkWidget *widget,
+                                        GdkEventScroll *event,
+                                        dt_iop_module_t *self)
 {
   dt_iop_denoiseprofile_gui_data_t *g = self->gui_data;
 
-  if(dt_modifier_eq(controller, GDK_MOD1_MASK))
+  if(dt_gui_ignore_scroll(event)) return FALSE;
+
+  if(dt_modifier_is(event->state, GDK_MOD1_MASK))
+    return gtk_widget_event(GTK_WIDGET(g->channel > DT_DENOISE_PROFILE_B ? g->channel_tabs_Y0U0V0 : g->channel_tabs), (GdkEvent*)event);
+
+  int delta_y;
+  if(dt_gui_get_scroll_unit_delta(event, &delta_y))
   {
-    // alt+scroll switches the channel tab (as before the controller conversion)
-    dt_gui_forward_scroll(controller,
-                          GTK_WIDGET(g->channel > DT_DENOISE_PROFILE_B
-                                     ? g->channel_tabs_Y0U0V0
-                                     : g->channel_tabs));
-    return;
+    g->mouse_radius = CLAMP(g->mouse_radius * (1.f + 0.1f * delta_y),
+                            0.2f / DT_IOP_DENOISE_PROFILE_BANDS, 1.f);
+    gtk_widget_queue_draw(widget);
   }
 
-  if(dy != 0.0)
-  {
-    g->mouse_radius = CLAMP(g->mouse_radius * (1.f - 0.1f * dy),
-                            0.2f / DT_IOP_DENOISE_PROFILE_BANDS, 1.f);
-    gtk_widget_queue_draw(dt_gui_get_widget(controller));
-  }
+  return TRUE;
 }
 
 static void denoiseprofile_tab_switch(GtkNotebook *notebook,
@@ -3670,8 +3608,8 @@ void gui_init(dt_iop_module_t *self)
                    G_CALLBACK(denoiseprofile_tab_switch), self);
 
   g->channel_tabs_Y0U0V0 = GTK_NOTEBOOK(gtk_notebook_new());
-  dt_ui_notebook_page(g->channel_tabs_Y0U0V0, N_("luma"), N_("Y0"));
-  dt_ui_notebook_page(g->channel_tabs_Y0U0V0, N_("chroma"), N_("U0V0"));
+  dt_ui_notebook_page(g->channel_tabs_Y0U0V0, N_("Y0"), NULL);
+  dt_ui_notebook_page(g->channel_tabs_Y0U0V0, N_("U0V0"), NULL);
   g_signal_connect(G_OBJECT(g->channel_tabs_Y0U0V0), "switch_page",
                    G_CALLBACK(denoiseprofile_tab_switch), self);
 
@@ -3695,11 +3633,16 @@ void gui_init(dt_iop_module_t *self)
   dt_action_define_iop(self, NULL, N_("graph"), GTK_WIDGET(g->area), NULL);
 
   g_signal_connect(G_OBJECT(g->area), "draw", G_CALLBACK(denoiseprofile_draw), self);
-  dt_gui_connect_click(g->area, denoiseprofile_button_press, denoiseprofile_button_release, self);
-  dt_gui_connect_motion(g->area, denoiseprofile_motion_notify, NULL, denoiseprofile_leave_notify, self);
-  dt_gui_connect_scroll(g->area, GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES
-                                   | GTK_EVENT_CONTROLLER_SCROLL_DISCRETE,
-                        denoiseprofile_scrolled, self);
+  g_signal_connect(G_OBJECT(g->area), "button-press-event",
+                   G_CALLBACK(denoiseprofile_button_press), self);
+  g_signal_connect(G_OBJECT(g->area), "button-release-event",
+                   G_CALLBACK(denoiseprofile_button_release), self);
+  g_signal_connect(G_OBJECT(g->area), "motion-notify-event",
+                   G_CALLBACK(denoiseprofile_motion_notify), self);
+  g_signal_connect(G_OBJECT(g->area), "leave-notify-event",
+                   G_CALLBACK(denoiseprofile_leave_notify), self);
+  g_signal_connect(G_OBJECT(g->area), "scroll-event",
+                   G_CALLBACK(denoiseprofile_scrolled), self);
 
   dt_gui_box_add(g->box_wavelets, g->channel_tabs, g->channel_tabs_Y0U0V0, g->area);
 

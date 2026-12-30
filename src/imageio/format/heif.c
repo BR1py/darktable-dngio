@@ -26,7 +26,6 @@
 
 #include <glib/gstdio.h>
 #include <inttypes.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -68,71 +67,9 @@ typedef struct dt_imageio_heif_gui_t
 
 void init(dt_imageio_module_format_t *self)
 {
-  // Let's check if we can get the job done. First, we check whether
-  // libheif supports any encoding, and if it does, whether the HEVC
-  // is supported. While the latter check alone would suffice, we do
-  // both to indicate the exact cause of the failure in the log.
-  // If libheif doesn't give us the support we need, we will disable
-  // the export module for this format, rather than lazily handling
-  // errors during the actual export process.
-
-  // The user might not have intended to export to HEIF at all, so let's
-  // avoid spamming the log every time the export module is initialized;
-  // we should only report the issue when debugging information is
-  // requested via the DT_DEBUG_IMAGEIO channel.
-
-#if LIBHEIF_HAVE_VERSION(1, 15, 0)
-  int num_encoders =
-    heif_get_encoder_descriptors(heif_compression_undefined,
-                                 NULL,
-                                 NULL,
-                                 0);
-#else
-  int num_encoders =
-    heif_context_get_encoder_descriptors(NULL,
-                                         heif_compression_undefined,
-                                         NULL,
-                                         NULL,
-                                         0);
-#endif
-  if(num_encoders == 0)
-  {
-    dt_print(DT_DEBUG_IMAGEIO,
-             "[heif_export] libheif doesn't support encoding. "
-             "You might need to install separate codec packages for libheif.");
-    self->ready = FALSE;
-    return;
-  }
-
-  // If we add support for the AV1 codec (thereby enabling export to the AVIF
-  // format via libheif), we can relax the strict requirement for the HEVC.
-  // If only AV1 is available, we could simply change the label in the export
-  // module's format field to, for example, "AVIF via libheif".
-#if LIBHEIF_HAVE_VERSION(1, 15, 0)
-  num_encoders =
-    heif_get_encoder_descriptors(heif_compression_HEVC,
-                                 NULL,
-                                 NULL,
-                                 0);
-#else
-  num_encoders =
-    heif_context_get_encoder_descriptors(NULL,
-                                         heif_compression_HEVC,
-                                         NULL,
-                                         NULL,
-                                         0);
-#endif
-  if(num_encoders == 0)
-  {
-    dt_print(DT_DEBUG_IMAGEIO,
-             "[heif_export] libheif doesn't support H.265/HEVC encoding. "
-             "You might need to install additional package with this codec "
-             "or enable third-party repository if your distro refuses to "
-             "support this encoding.");
-    self->ready = FALSE;
-    return;
-  }
-
+  // We could add check if libheif we link against supports encoding and if not
+  // heif export can be disabled with "self->ready = FALSE". See avif exporter
+  // for example.
 #ifdef USE_LUA
   luaA_struct(darktable.lua_state.state, dt_imageio_heif_t);
 
@@ -198,13 +135,14 @@ int write_image(dt_imageio_module_data_t *data,
   const size_t width = d->global.width;
   const size_t height = d->global.height;
   const int bit_depth = d->bit_depth;
-  const int subsample = d->subsample;
-
-  char* subsample_string = "";
 
   struct heif_image* image = NULL;
   struct heif_error err;
   uint8_t *icc_profile_data = NULL;
+
+  const int subsample = dt_conf_get_int("plugins/imageio/format/heif/subsample");
+  char* subsample_string = "";
+
 
 
   switch(bit_depth)
@@ -386,42 +324,7 @@ int write_image(dt_imageio_module_data_t *data,
     }
   }
 
-#if LIBHEIF_HAVE_VERSION(1, 15, 0)
-  /*
-   * HDR10 content light level (clli) metadata.
-   *
-   * For PQ (SMPTE ST 2084) output the float samples are absolute-luminance
-   * encoded, so we can derive the real content light levels from the pixels:
-   *   - MaxCLL  = the brightest single sample (max RGB component) in nits,
-   *   - MaxFALL = the mean over all samples of that per-sample peak.
-   * Players and HDR displays use these to tone-map appropriately. We only write
-   * them for PQ; HLG is relative and has no fixed nit scale.
-   */
-  if(!need_to_embed_icc
-     && nclx_profile->transfer_characteristics == heif_transfer_characteristic_ITU_R_BT_2100_0_PQ)
-  {
-    float max_cll = 0.0f, max_fall = 0.0f;
-    dt_imageio_pq_light_level(in_data, (size_t)width * height, &max_cll, &max_fall);
-
-    const struct heif_content_light_level cll = {
-      .max_content_light_level     = (uint16_t)CLAMP(roundf(max_cll),  0.0f, 65535.0f),
-      .max_pic_average_light_level = (uint16_t)CLAMP(roundf(max_fall), 0.0f, 65535.0f),
-    };
-    heif_image_set_content_light_level(image, &cll);
-
-    dt_print(DT_DEBUG_IMAGEIO, "[heif HDR10 clli: MaxCLL=%u nits, MaxFALL=%u nits]",
-             cll.max_content_light_level, cll.max_pic_average_light_level);
-  }
-#endif
-
   struct heif_context* context = heif_context_alloc();
-  if(!context)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[heif export] failed to allocate context");
-    heif_image_release(image);
-    heif_nclx_color_profile_free(nclx_profile);
-    return 1; // failure
-  }
 
   struct heif_encoder* encoder;
   // we will use HEVC compression as the most commonly supported
@@ -506,7 +409,7 @@ int write_image(dt_imageio_module_data_t *data,
     return 1; // failure
   }
 
-#if defined(HAVE_LIBSHARPYUV) && LIBHEIF_HAVE_VERSION(1, 16, 0)
+#ifdef HAVE_LIBSHARPYUV
   options->color_conversion_options.preferred_chroma_downsampling_algorithm = heif_chroma_downsampling_sharp_yuv;
   options->color_conversion_options.only_use_preferred_chroma_algorithm = FALSE;
 #endif
@@ -854,13 +757,10 @@ void gui_reset(dt_imageio_module_format_t *self)
     dt_confgen_get_int("plugins/imageio/format/heif/quality", DT_DEFAULT);
   const int compression_type =
     dt_confgen_get_int("plugins/imageio/format/heif/compression_type", DT_DEFAULT);
-  const int subsample =
-    dt_confgen_get_int("plugins/imageio/format/heif/subsample", DT_DEFAULT);
 
   dt_bauhaus_slider_set(gui->quality, quality);
   dt_bauhaus_combobox_set(gui->compression_type, compression_type);
   dt_bauhaus_combobox_set(gui->bit_depth, _bit_depth_to_pos(bit_depth));
-  dt_bauhaus_combobox_set(gui->subsample, subsample);
 }
 
 // clang-format off

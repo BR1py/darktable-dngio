@@ -16,10 +16,9 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-#include <inttypes.h>
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
-#include <gtk/gtk.h>
 
 #include "bauhaus/bauhaus.h"
 #include "common/math.h"
@@ -35,6 +34,8 @@
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "iop/iop_api.h"
+#include <gtk/gtk.h>
+#include <inttypes.h>
 
 DT_MODULE_INTROSPECTION(4, dt_iop_vignette_params_t)
 
@@ -83,7 +84,6 @@ typedef struct dt_iop_vignette_gui_data_t
   GtkWidget *whratio;
   GtkWidget *shape;
   GtkWidget *dithering;
-  int grab;
 } dt_iop_vignette_gui_data_t;
 
 typedef struct dt_iop_vignette_data_t
@@ -378,12 +378,6 @@ static void draw_overlay(cairo_t *cr,
 
 // FIXME: For portrait images the overlay is a bit off. The
 // coordinates in mouse_moved seem to be ok though.
-gboolean canvas_overlay_active(dt_iop_module_t *self)
-{
-  const dt_iop_vignette_gui_data_t *g = self->gui_data;
-  return g && g->grab != 0;
-}
-
 void gui_post_expose(dt_iop_module_t *self,
                      cairo_t *cr,
                      const float wd,
@@ -494,7 +488,7 @@ int mouse_moved(dt_iop_module_t *self,
     bigger_side = ht;
     smaller_side = wd;
   }
-  const int old_grab = g->grab;
+  static int old_grab = -1;
   int grab = old_grab;
 
   float vignette_x = (p->center.x + 1.0) * 0.5 * wd;
@@ -551,7 +545,6 @@ int mouse_moved(dt_iop_module_t *self,
                      vignette_w, -vignette_h, vignette_fx,
                     -vignette_fy, zoom_scale);
   }
-  g->grab = grab;
 
   if(darktable.control->button_down && darktable.control->button_down_which == GDK_BUTTON_PRIMARY)
   {
@@ -669,6 +662,7 @@ int mouse_moved(dt_iop_module_t *self,
   {
     if(old_grab != grab) dt_control_change_cursor("default");
   }
+  old_grab = grab;
   dt_control_queue_redraw_center();
   return 0;
 }
@@ -806,15 +800,12 @@ void process(dt_iop_module_t *self,
           weight = 1.0f;
         else if(weight <= 0.0f)
           weight = 0.0f;
-        else
+        else if(dither != 0.0f)
         {
-          weight = 0.5f - cosf(M_PI_F * weight) / 2.0f;
           // only bother computing the random number if dithering is enabled
-          if(dither != 0.0f)
-          {
-            encrypt_tea(tea_state);
-            dith = dither * tpdf(tea_state[0]);
-          }
+          weight = 0.5f - cosf(M_PI_F * weight) / 2.0f;
+          encrypt_tea(tea_state);
+          dith = dither * tpdf(tea_state[0]);
         }
       }
 
@@ -840,7 +831,7 @@ void process(dt_iop_module_t *self,
           col[c] = unbound ? col[c] : CLIP(col[c]);
 
         // apply saturation
-        const float mv = mean3f(col);
+        const float mv = (col[0] + col[1] + col[2]) / 3.0f;
         const float wss = weight * saturation;
         for_each_channel(c)
         {
@@ -1041,7 +1032,7 @@ void gui_update(dt_iop_module_t *self)
 {
   dt_iop_vignette_gui_data_t *g = self->gui_data;
   dt_iop_vignette_params_t *p = self->params;
-  dt_bauhaus_toggle_set(g->autoratio, p->autoratio);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->autoratio), p->autoratio);
   gtk_widget_set_sensitive(GTK_WIDGET(g->whratio), !p->autoratio);
 }
 

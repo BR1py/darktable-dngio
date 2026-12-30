@@ -26,39 +26,24 @@ static gboolean background_running = FALSE;
 static gboolean lock_initialized = FALSE;
 static dt_pthread_mutex_t pending_mutex;
 
-static void _lock_pending_queue(void)
-  ACQUIRE(&pending_mutex)
+static void _lock_pending_queue()
 {
   if(!lock_initialized)
   {
-    dt_pthread_mutex_init(&pending_mutex);
+    dt_pthread_mutex_init(&pending_mutex, NULL);
     lock_initialized = TRUE;
   }
   dt_pthread_mutex_lock(&pending_mutex);
 }
 
-static void _unlock_pending_queue(void)
-  RELEASE(&pending_mutex)
+static void _unlock_pending_queue()
 {
-  dt_pthread_mutex_unlock(&pending_mutex);
+  if(lock_initialized)
+  {
+    dt_pthread_mutex_unlock(&pending_mutex);
+  }
 }
 #endif /* !_OPENMP */
-
-static GSList *_take_pending(void)
-{
-  GSList *imgs = NULL;
-#ifdef _OPENMP
-#pragma omp atomic capture
-  { imgs = pending_images; pending_images = NULL ; }
-#else
-  // don't have atomics, so use locks instead
-  _lock_pending_queue();
-  imgs = pending_images;
-  pending_images = NULL;
-  _unlock_pending_queue();
-#endif
-  return imgs;
-}
 
 static int32_t _control_write_sidecars_job_run(dt_job_t *job)
 {
@@ -75,7 +60,16 @@ static int32_t _control_write_sidecars_job_run(dt_job_t *job)
     if(curr_fetch > prev_fetch + 0.25)
     {
       prev_fetch = curr_fetch;
-      new_imgs = _take_pending();
+#ifdef _OPENMP
+#pragma omp atomic capture
+      { new_imgs = pending_images; pending_images = NULL ; }
+#else
+      // don't have atomics, so use locks instead
+      _lock_pending_queue();
+      new_imgs = pending_images;
+      pending_images = NULL;
+      _unlock_pending_queue();
+#endif
       if(new_imgs)
       {
         // add the new images to the queue being processed if they are not already on the queue
@@ -113,17 +107,6 @@ static int32_t _control_write_sidecars_job_run(dt_job_t *job)
       g_usleep(1000000);
     }
   }
-  // darktable is stopping: the loop above only finishes the images it had
-  // picked up, so write those queued since, or their sidecars keep the
-  // state from before the last edits
-  GSList *late = _take_pending();
-  for(GSList *imglist = late; imglist; imglist = g_slist_next(imglist))
-  {
-    const dt_imgid_t imgid = GPOINTER_TO_INT(imglist->data);
-    if(g_hash_table_add(enqueued, GINT_TO_POINTER(imgid)))
-      dt_image_write_sidecar_file(imgid);
-  }
-  g_slist_free(late);
   g_hash_table_destroy(enqueued);
   return 0;
 }

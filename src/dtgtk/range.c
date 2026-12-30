@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    Copyright (C) 2022-2026 darktable developers.
+    Copyright (C) 2022-2024 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -17,9 +17,9 @@
 */
 #include "range.h"
 #include "bauhaus/bauhaus.h"
+#include "control/control.h"
 #include "gui/gtk.h"
 
-#include <glib-2.0/glib-object.h>
 #include <string.h>
 #include <locale.h>
 
@@ -65,13 +65,6 @@ typedef struct _range_block
   double value2_r;
   dt_range_bounds_t bounds;
 } _range_block;
-
-static void _range_block_free(gpointer data)
-{
-  _range_block *block = data;
-  g_free(block->txt);
-  g_free(block);
-}
 
 typedef struct _range_icon
 {
@@ -150,11 +143,11 @@ static void _dt_pref_changed(gpointer instance, gpointer user_data)
 }
 
 // cleanup everything when the widget is destroyed
-static void _range_select_dispose(GObject *object)
+static void _range_select_destroy(GtkWidget *widget)
 {
-  g_return_if_fail(DTGTK_IS_RANGE_SELECT(object));
+  g_return_if_fail(DTGTK_IS_RANGE_SELECT(widget));
 
-  GtkDarktableRangeSelect *range = DTGTK_RANGE_SELECT(object);
+  GtkDarktableRangeSelect *range = DTGTK_RANGE_SELECT(widget);
 
   DT_CONTROL_SIGNAL_DISCONNECT(_dt_pref_changed, range);
 
@@ -163,7 +156,7 @@ static void _range_select_dispose(GObject *object)
   range->markers = NULL;
 
   if(!g_list_is_empty(range->blocks))
-    g_list_free_full(range->blocks, _range_block_free);
+    g_list_free_full(range->blocks, g_free);
   range->blocks = NULL;
 
   if(!g_list_is_empty(range->icons))
@@ -178,13 +171,13 @@ static void _range_select_dispose(GObject *object)
     g_free(range->cur_help);
   range->cur_help = NULL;
 
-  G_OBJECT_CLASS(dtgtk_range_select_parent_class)->dispose(object);
+  GTK_WIDGET_CLASS(dtgtk_range_select_parent_class)->destroy(widget);
 }
 
 static void dtgtk_range_select_class_init(GtkDarktableRangeSelectClass *klass)
 {
-  GObjectClass *object_class = (GObjectClass *)klass;
-  object_class->dispose = _range_select_dispose;
+  GtkWidgetClass *widget_class = (GtkWidgetClass *)klass;
+  widget_class->destroy = _range_select_destroy;
 
   _signals[VALUE_CHANGED] = g_signal_new("value-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL,
                                          NULL, g_cclosure_marshal_VOID__VOID, G_TYPE_NONE, 0);
@@ -588,7 +581,6 @@ static void _popup_date_update(GtkDarktableRangeSelect *range, GtkWidget *w)
              range->select_relative_date_r.minute, range->select_relative_date_r.second);
     gtk_entry_set_text(GTK_ENTRY(pop->selection), tx);
   }
-  g_date_time_unref(dt);
 
   // and we set its tooltip
   _range_bound bound = BOUND_MIN;
@@ -1073,21 +1065,12 @@ static void _popup_date_init(GtkDarktableRangeSelect *range)
   gtk_container_add(GTK_CONTAINER(pop->popup), vbox);
 }
 
-static void _popup_item_activate(GSimpleAction *action,
-                                 GVariant *parameter,
-                                 gpointer user_data)
+static void _popup_item_activate(GtkWidget *w, gpointer user_data)
 {
   GtkDarktableRangeSelect *range = (GtkDarktableRangeSelect *)user_data;
-
   // retrieve block and source values
-  GVariant *v_source = g_variant_get_child_value(parameter, 0);
-  GVariant *v_blo    = g_variant_get_child_value(parameter, 1);
-  
-  GtkWidget *source = GTK_WIDGET(g_variant_get_uint64(v_source));
-  _range_block *blo = (_range_block *)g_variant_get_uint64(v_blo);
-
-  g_variant_unref(v_source);
-  g_variant_unref(v_blo);
+  GtkWidget *source = GTK_WIDGET(g_object_get_data(G_OBJECT(w), "source_widget"));
+  _range_block *blo = (_range_block *)g_object_get_data(G_OBJECT(w), "range_block");
 
   // if source is the band, apply the value directly
   if(source == range->band)
@@ -1106,30 +1089,10 @@ static void _popup_item_activate(GSimpleAction *action,
   }
 }
 
-static GMenu *_popup_get_numeric_menu(GtkDarktableRangeSelect *range,
-                                      GtkWidget *w)
+static GtkWidget *_popup_get_numeric_menu(GtkDarktableRangeSelect *range, GtkWidget *w)
 {
-  GActionGroup *action_group = gtk_widget_get_action_group(w, "range");
-  if(action_group == NULL)
-  {
-    GActionEntry action_entries[] =
-    {
-      { "activate", _popup_item_activate, "(tt)", NULL },
-    };
-
-    action_group = G_ACTION_GROUP(g_simple_action_group_new());
-    g_action_map_add_action_entries(G_ACTION_MAP(action_group),
-                                    action_entries,
-                                    G_N_ELEMENTS(action_entries),
-                                    range);
-    gtk_widget_insert_action_group(w, 
-                                   "range",
-                                   G_ACTION_GROUP(action_group));
-    g_object_unref(action_group);
-  }
-
-  GMenu *menu = g_menu_new();
-  GMenu *section = menu;
+  GtkMenuShell *pop = GTK_MENU_SHELL(gtk_menu_new());
+  gtk_widget_set_size_request(GTK_WIDGET(pop), 200, -1);
 
   // we first show all the predefined items
   int nb = 0;
@@ -1148,22 +1111,17 @@ static GMenu *_popup_get_numeric_menu(GtkDarktableRangeSelect *range,
 
     gchar *txt = (blo->txt) ? g_strdup(blo->txt) : range->print(blo->value_r, TRUE);
     if(blo->nb > 0) dt_util_str_cat(&txt, " (%d)", blo->nb);
-
-    GMenuItem *mi = g_menu_item_new(txt, NULL);
+    GtkWidget *smt = gtk_menu_item_new_with_label(txt);
     g_free(txt);
-    g_menu_item_set_action_and_target_value(mi,
-                                            "range.activate",
-                                            g_variant_new("(tt)", (guintptr)w, (guintptr)blo));
-    g_menu_append_item(section, mi);
-    g_object_unref(mi);
+    g_object_set_data(G_OBJECT(smt), "range_block", blo);
+    g_object_set_data(G_OBJECT(smt), "source_widget", w);
+    g_signal_connect(G_OBJECT(smt), "activate", G_CALLBACK(_popup_item_activate), range);
+
+    gtk_menu_shell_append(pop, smt);
     nb++;
   }
 
-  if(nb > 0 && g_list_length(range->blocks) - nb > 0)
-  {
-    section = g_menu_new();
-    g_menu_append_section(menu, NULL, G_MENU_MODEL(section));
-  }
+  if(nb > 0 && g_list_length(range->blocks) - nb > 0) gtk_menu_shell_append(pop, gtk_separator_menu_item_new());
 
   // and the classic ones
   for(const GList *bl = range->blocks; bl; bl = g_list_next(bl))
@@ -1180,30 +1138,24 @@ static GMenu *_popup_get_numeric_menu(GtkDarktableRangeSelect *range,
 
     gchar *txt = (blo->txt) ? g_strdup(blo->txt) : range->print(blo->value_r, TRUE);
     if(blo->nb > 0) dt_util_str_cat(&txt, " (%d)", blo->nb);
-    GMenuItem *mi = g_menu_item_new(txt, NULL);
+    GtkWidget *smt = gtk_menu_item_new_with_label(txt);
     g_free(txt);
-    g_menu_item_set_action_and_target_value(mi,
-                                            "range.activate",
-                                            g_variant_new("(tt)", (guintptr)w, (guintptr)blo));
-    g_menu_append_item(section, mi);
-    g_object_unref(mi);
+    g_object_set_data(G_OBJECT(smt), "range_block", blo);
+    g_object_set_data(G_OBJECT(smt), "source_widget", w);
+    g_signal_connect(G_OBJECT(smt), "activate", G_CALLBACK(_popup_item_activate), range);
+
+    gtk_menu_shell_append(pop, smt);
   }
 
-  if(section != menu)
-    g_object_unref(section);
-  
-  return menu;
+  return GTK_WIDGET(pop);
 }
 
 static void _popup_show(GtkDarktableRangeSelect *range, GtkWidget *w)
 {
   if(range->type == DT_RANGE_TYPE_NUMERIC)
   {
-    // popup the menu
-    GMenu *menu = _popup_get_numeric_menu(range, w);
-    GtkWidget *popover_menu = dt_gui_popover_menu_from_model(GTK_WIDGET(w), menu);
-    g_object_unref(menu);
-    gtk_popover_popup(GTK_POPOVER(popover_menu));
+    GtkWidget *pop = _popup_get_numeric_menu(range, w);
+    dt_gui_menu_popup(GTK_MENU(pop), NULL, GDK_GRAVITY_SOUTH, GDK_GRAVITY_NORTH);
   }
   else if(range->type == DT_RANGE_TYPE_DATETIME)
   {
@@ -1228,13 +1180,15 @@ static void _popup_show(GtkDarktableRangeSelect *range, GtkWidget *w)
   }
 }
 
-static void _event_entry_press_cb(GtkGestureSingle *gesture, int n_press, double x, double y, GtkDarktableRangeSelect *range)
+static gboolean _event_entry_press(GtkWidget *w, GdkEventButton *e, gpointer user_data)
 {
-  GtkWidget *w = dt_gui_get_widget(gesture);
-  if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_SECONDARY)
+  GtkDarktableRangeSelect *range = (GtkDarktableRangeSelect *)user_data;
+  if(e->button == GDK_BUTTON_SECONDARY)
   {
     _popup_show(range, w);
+    return TRUE;
   }
+  return FALSE;
 }
 
 static void _event_entry_activated(GtkWidget *entry, gpointer user_data)
@@ -1246,9 +1200,10 @@ static void _event_entry_activated(GtkWidget *entry, gpointer user_data)
   _bound_change(range, gtk_entry_get_text(GTK_ENTRY(entry)), bound);
 }
 
-static void _event_entry_focus_out(GtkEventController *controller, gpointer user_data)
+static gboolean _event_entry_focus_out(GtkWidget *entry, GdkEventFocus *event, gpointer user_data)
 {
-  _event_entry_activated(dt_gui_get_widget(controller), user_data);
+  _event_entry_activated(entry, user_data);
+  return FALSE;
 }
 
 static double _graph_value_to_pos(GtkDarktableRangeSelect *range, const double value)
@@ -1553,25 +1508,25 @@ void dtgtk_range_select_redraw(GtkDarktableRangeSelect *range)
   gtk_widget_queue_draw(range->band);
 }
 
-static void _event_band_motion_cb(GtkEventControllerMotion *controller, double x, double y, GtkDarktableRangeSelect *range)
+static gboolean _event_band_motion(GtkWidget *widget, GdkEventMotion *event, gpointer user_data)
 {
-  GtkWidget *widget = dt_gui_get_widget(controller);
-  range->current_x_px = x - range->alloc_padding.x;
+  GtkDarktableRangeSelect *range = (GtkDarktableRangeSelect *)user_data;
+  range->current_x_px = event->x - range->alloc_padding.x;
 
   // if we are outside the graph, don't go further
   const gboolean inside = (range->current_x_px >= 0 && range->current_x_px <= range->alloc_padding.width);
   if(!inside)
   {
     range->mouse_inside = HOVER_OUTSIDE;
-    dt_gui_cursor_set(widget, NULL, "range-select");
+    dt_control_change_cursor("default");
     _current_hide_popup(range);
-    return;
+    return TRUE;
   }
   _current_show_popup(range);
   // point the popup to the current position
   gint wx, wy;
   gtk_widget_translate_coordinates(range->band, gtk_widget_get_toplevel(range->band), 0, 0, &wx, &wy);
-  GdkRectangle rect = { x, 0, 1, gtk_widget_get_allocated_height(range->band) };
+  GdkRectangle rect = { event->x, 0, 1, gtk_widget_get_allocated_height(range->band) };
   gtk_popover_set_pointing_to(GTK_POPOVER(range->cur_window), &rect);
 
   const double smin_r = (range->bounds & DT_RANGE_BOUND_MIN) ? range->min_r : range->select_min_r;
@@ -1585,47 +1540,47 @@ static void _event_band_motion_cb(GtkEventControllerMotion *controller, double x
      && fabs(range->current_x_px - smin_px) <= SNAP_SIZE)
   {
     range->mouse_inside = HOVER_MIN;
-    dt_gui_cursor_set(widget, "w-resize", "range-select");
+    dt_control_change_cursor("w-resize");
   }
   else if(range->allow_resize
           && !range->set_selection
           && fabs(range->current_x_px - smax_px) <= SNAP_SIZE)
   {
     range->mouse_inside = HOVER_MAX;
-    dt_gui_cursor_set(widget, "e-resize", "range-select");
+    dt_control_change_cursor("e-resize");
   }
   else
   {
     range->mouse_inside = HOVER_INSIDE;
-    dt_gui_cursor_set(widget, NULL, "range-select");
+    dt_control_change_cursor("default");
   }
   gtk_widget_queue_draw(range->band);
+  return TRUE;
 }
 
-static void _event_band_leave_cb(GtkEventControllerMotion *controller, GtkDarktableRangeSelect *range)
+static gboolean _event_band_leave(GtkWidget *w, GdkEventCrossing *e, gpointer user_data)
 {
+  GtkDarktableRangeSelect *range = (GtkDarktableRangeSelect *)user_data;
   range->mouse_inside = HOVER_OUTSIDE;
-  dt_gui_cursor_set(dt_gui_get_widget(controller), NULL, "range-select");
+  dt_control_change_cursor("default");
   _current_hide_popup(range);
 
   gtk_widget_queue_draw(range->band);
+  return TRUE;
 }
 
-static void _event_band_press_cb(GtkGestureSingle *gesture, int n_press, double x, double y, GtkDarktableRangeSelect *range)
+static gboolean _event_band_press(GtkWidget *w, GdkEventButton *e, gpointer user_data)
 {
-  const guint button = gtk_gesture_single_get_current_button(gesture);
-  const GdkModifierType state =
-    dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
-
-  if(button == GDK_BUTTON_PRIMARY && n_press == 2)
+  GtkDarktableRangeSelect *range = (GtkDarktableRangeSelect *)user_data;
+  if(e->button == GDK_BUTTON_PRIMARY && e->type == GDK_2BUTTON_PRESS)
   {
     dtgtk_range_select_set_selection(range, DT_RANGE_BOUND_MIN | DT_RANGE_BOUND_MAX, range->min_r, range->max_r,
                                      TRUE, TRUE);
   }
-  else if(button == GDK_BUTTON_PRIMARY)
+  else if(e->button == GDK_BUTTON_PRIMARY)
   {
-    if(!range->mouse_inside) return;
-    const double pos_r = _graph_value_from_pos(range, x - range->alloc_padding.x, TRUE);
+    if(!range->mouse_inside) return TRUE;
+    const double pos_r = _graph_value_from_pos(range, e->x - range->alloc_padding.x, TRUE);
     if(range->mouse_inside == HOVER_MAX)
     {
       range->bounds &= ~DT_RANGE_BOUND_MAX;
@@ -1637,7 +1592,7 @@ static void _event_band_press_cb(GtkGestureSingle *gesture, int n_press, double 
       range->select_min_r = range->select_max_r;
       range->select_max_r = pos_r;
     }
-    else if(dt_modifier_is(state, GDK_SHIFT_MASK))
+    else if(dt_modifier_is(e->state, GDK_SHIFT_MASK))
     {
       // if we have shift pressed, we only want to set the second bound which is done in release
       range->bounds &= ~DT_RANGE_BOUND_FIXED;
@@ -1654,15 +1609,17 @@ static void _event_band_press_cb(GtkGestureSingle *gesture, int n_press, double 
 
     gtk_widget_queue_draw(range->band);
   }
-  else if(button == GDK_BUTTON_SECONDARY)
+  else if(e->button == GDK_BUTTON_SECONDARY)
   {
     _popup_show(range, range->band);
   }
+  return TRUE;
 }
-static void _event_band_release_cb(GtkGestureSingle *gesture, int n_press, double x, double y, GtkDarktableRangeSelect *range)
+static gboolean _event_band_release(GtkWidget *w, GdkEventButton *e, gpointer user_data)
 {
-  if(!range->set_selection) return;
-  range->select_max_r = _graph_value_from_pos(range, x - range->alloc_padding.x, TRUE);
+  GtkDarktableRangeSelect *range = (GtkDarktableRangeSelect *)user_data;
+  if(!range->set_selection) return TRUE;
+  range->select_max_r = _graph_value_from_pos(range, e->x - range->alloc_padding.x, TRUE);
   const double min_pos_px = _graph_value_to_pos(range, range->select_min_r);
 
   // we verify that the values are in the right order
@@ -1674,7 +1631,7 @@ static void _event_band_release_cb(GtkGestureSingle *gesture, int n_press, doubl
   }
 
   // we also set the bounds
-  if(fabs(x - range->alloc_padding.x - min_pos_px) < 2)
+  if(fabs(e->x - range->alloc_padding.x - min_pos_px) < 2)
     range->bounds = DT_RANGE_BOUND_FIXED;
   else
   {
@@ -1694,6 +1651,8 @@ static void _event_band_release_cb(GtkGestureSingle *gesture, int n_press, doubl
   range->set_selection = FALSE;
 
   dtgtk_range_select_set_selection(range, range->bounds, range->select_min_r, range->select_max_r, TRUE, FALSE);
+
+  return TRUE;
 }
 
 // Public functions
@@ -1726,13 +1685,14 @@ GtkWidget *dtgtk_range_select_new(const gchar *property, const gboolean show_ent
 
   // the graph band
   range->band = gtk_drawing_area_new();
-  gtk_widget_set_events(range->band, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                                         | GDK_STRUCTURE_MASK
+  gtk_widget_set_events(range->band, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_STRUCTURE_MASK
                                          | GDK_LEAVE_NOTIFY_MASK | GDK_POINTER_MOTION_MASK);
   g_signal_connect(G_OBJECT(range->band), "draw", G_CALLBACK(_event_band_draw), range);
+  g_signal_connect(G_OBJECT(range->band), "button-press-event", G_CALLBACK(_event_band_press), range);
+  g_signal_connect(G_OBJECT(range->band), "button-release-event", G_CALLBACK(_event_band_release), range);
+  g_signal_connect(G_OBJECT(range->band), "motion-notify-event", G_CALLBACK(_event_band_motion), range);
+  g_signal_connect(G_OBJECT(range->band), "leave-notify-event", G_CALLBACK(_event_band_leave), range);
   g_signal_connect(G_OBJECT(range->band), "style-updated", G_CALLBACK(_dt_pref_changed), range);
-  dt_gui_connect_click_all(range->band, _event_band_press_cb, _event_band_release_cb, range);
-  dt_gui_connect_motion(range->band, _event_band_motion_cb, NULL, _event_band_leave_cb, range);
   gtk_widget_set_name(GTK_WIDGET(range->band), "dt-range-band");
   gtk_widget_set_can_default(range->band, TRUE);
 
@@ -1764,20 +1724,16 @@ GtkWidget *dtgtk_range_select_new(const gchar *property, const gboolean show_ent
     gtk_widget_set_can_default(range->entry_min, TRUE);
     _entry_set_tooltip(range->entry_min, BOUND_MIN, range->type);
     g_signal_connect(G_OBJECT(range->entry_min), "activate", G_CALLBACK(_event_entry_activated), range);
-    dt_gui_connect_focus(range->entry_min, NULL, _event_entry_focus_out, range);
-    GtkGestureSingle *g_min = dt_gui_connect_click(range->entry_min, _event_entry_press_cb, NULL, range);
-    gtk_gesture_single_set_button(g_min, GDK_BUTTON_SECONDARY);
-    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g_min), GTK_PHASE_TARGET);
+    g_signal_connect(G_OBJECT(range->entry_min), "focus-out-event", G_CALLBACK(_event_entry_focus_out), range);
+    g_signal_connect(G_OBJECT(range->entry_min), "button-press-event", G_CALLBACK(_event_entry_press), range);
 
     range->entry_max = dt_ui_entry_new(0);
     gtk_widget_set_can_default(range->entry_max, TRUE);
     gtk_entry_set_alignment(GTK_ENTRY(range->entry_max), 1.0);
     _entry_set_tooltip(range->entry_max, BOUND_MAX, range->type);
     g_signal_connect(G_OBJECT(range->entry_max), "activate", G_CALLBACK(_event_entry_activated), range);
-    dt_gui_connect_focus(range->entry_max, NULL, _event_entry_focus_out, range);
-    GtkGestureSingle *g_max = dt_gui_connect_click(range->entry_max, _event_entry_press_cb, NULL, range);
-    gtk_gesture_single_set_button(g_max, GDK_BUTTON_SECONDARY);
-    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g_max), GTK_PHASE_TARGET);
+    g_signal_connect(G_OBJECT(range->entry_max), "focus-out-event", G_CALLBACK(_event_entry_focus_out), range);
+    g_signal_connect(G_OBJECT(range->entry_max), "button-press-event", G_CALLBACK(_event_entry_press), range);
 
     dt_gui_box_add(vbox, dt_gui_hbox(dt_gui_expand(range->entry_min), dt_gui_expand(range->entry_max)));
   }
@@ -1918,7 +1874,7 @@ void dtgtk_range_select_add_range_block(GtkDarktableRangeSelect *range, const do
 void dtgtk_range_select_reset_blocks(GtkDarktableRangeSelect *range)
 {
   if(!range->blocks) return;
-  g_list_free_full(range->blocks, _range_block_free);
+  g_list_free_full(range->blocks, g_free);
   range->blocks = NULL;
 }
 

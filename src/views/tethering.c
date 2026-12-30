@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    Copyright (C) 2014-2026 darktable developers.
+    Copyright (C) 2014-2025 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -27,6 +27,7 @@
     TODO: How to pass initialized data such as dt_camera_t ?
 
 */
+
 
 #include "common/camera_control.h"
 #include "common/collection.h"
@@ -85,8 +86,6 @@ typedef struct dt_capture_t
 
   /** Cursor position for dragging the zoomed live view */
   double live_view_zoom_cursor_x, live_view_zoom_cursor_y;
-  /** Last live-view histogram update (g_get_monotonic_time) */
-  gint64 live_view_histogram_last_us;
 
   gboolean busy;
 } dt_capture_t;
@@ -244,7 +243,7 @@ static void _expose_tethered_mode(dt_view_t *self,
 
   lib->image_over = lib->image_id;
 
-  if(cam->is_live_viewing) // display the preview
+  if(cam->is_live_viewing == TRUE) // display the preview
   {
     dt_pthread_mutex_lock(&cam->live_view_buffer_mutex);
     if(cam->live_view_buffer)
@@ -260,9 +259,9 @@ static void _expose_tethered_mode(dt_view_t *self,
         const int stride = cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, pw);
         pthread_rwlock_rdlock(&darktable.color_profiles->xprofile_lock);
         // FIXME: if liveview image is tagged and we can read its colorspace, use that
-        dt_colorspaces_transform_to_display(darktable.color_profiles->transform_srgb_to_display,
-                                            p_buf, tmp_i, pw, ph, (size_t)pw * 4,
-                                            stride);
+        cmsDoTransformLineStride(darktable.color_profiles->transform_srgb_to_display,
+                                 p_buf, tmp_i, pw, ph, pw * 4,
+                                 stride, 0, 0);
         pthread_rwlock_unlock(&darktable.color_profiles->xprofile_lock);
 
         cairo_surface_t *source
@@ -283,7 +282,7 @@ static void _expose_tethered_mode(dt_view_t *self,
 
           // FIXME: use cairo_pattern_set_filter()?
           cairo_translate(cr, width * 0.5, (height + BAR_HEIGHT) * 0.5); // origin to middle of canvas
-          if(cam->live_view_flip)
+          if(cam->live_view_flip == TRUE)
             cairo_scale(cr, -1.0, 1.0);    // mirror image
           if(cam->live_view_rotation)
             cairo_rotate(cr, -M_PI_2 * cam->live_view_rotation); // rotate around middle
@@ -298,52 +297,65 @@ static void _expose_tethered_mode(dt_view_t *self,
         dt_free_align(tmp_i);
       }
 
-      // process live view histogram at most once per live_view_fps interval
-      const int fps = MAX(1, dt_conf_get_int("plugins/capture/camera/live_view_fps"));
-      const gint64 now = g_get_monotonic_time();
-      if(now - lib->live_view_histogram_last_us >= G_USEC_PER_SEC / fps)
+      // process live view histogram
+      float *const tmp_f = dt_alloc_align_float((size_t)4 * pw * ph);
+      if(tmp_f)
       {
-        lib->live_view_histogram_last_us = now;
-        float *const tmp_f = dt_alloc_align_float((size_t)4 * pw * ph);
-        if(tmp_f)
+        dt_develop_t *dev = darktable.develop;
+        // FIXME: add OpenMP
+        for(size_t p = 0; p < (size_t)4 * pw * ph; p += 4)
         {
-          const uint32_t splitmix32_1337 = splitmix32(1337);
-          const uint32_t splitmix32_666 = splitmix32(666);
-          dt_develop_t *dev = darktable.develop;
-          // FIXME: add OpenMP
-          for(size_t p = 0; p < (size_t)4 * pw * ph; p += 4)
-          {
-            uint32_t DT_ALIGNED_ARRAY state[4]
+          uint32_t DT_ALIGNED_ARRAY state[4]
               = { splitmix32(p + 1),
                   splitmix32((p + 1) * (p + 3)),
-                  splitmix32_1337,
-                  splitmix32_666 };
+                  splitmix32(1337),
+                  splitmix32(666) };
 
-            xoshiro128plus(state);
-            xoshiro128plus(state);
-            xoshiro128plus(state);
-            xoshiro128plus(state);
+          xoshiro128plus(state);
+          xoshiro128plus(state);
+          xoshiro128plus(state);
+          xoshiro128plus(state);
 
-            for(int k = 0; k < 3; k++)
-              tmp_f[p + k] =
-                dt_noise_generator(DT_NOISE_UNIFORM, p_buf[p + k], 0.5f, 0, state) / 255.0f;
-          }
-          const dt_iop_order_iccprofile_info_t *profile_to = NULL;
-          const dt_iop_order_iccprofile_info_t *const srgb_profile =
-            dt_ioppr_add_profile_info_to_list(dev, DT_COLORSPACE_SRGB, "", DT_INTENT_RELATIVE_COLORIMETRIC);
-          if(darktable.color_profiles->histogram_type == DT_COLORSPACE_WORK)
-            profile_to = dt_ioppr_add_profile_info_to_list(dev, DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_RELATIVE_COLORIMETRIC);
-          else if(darktable.color_profiles->histogram_type == DT_COLORSPACE_EXPORT)
-            profile_to = srgb_profile;
-          else
-          {
-            profile_to = dt_ioppr_get_histogram_profile_info(dev);
-            if(!profile_to) profile_to = srgb_profile;
-          }
-          darktable.lib->proxy.histogram.process(darktable.lib->proxy.histogram.module, tmp_f, pw, ph, srgb_profile, profile_to);
-          dt_control_queue_redraw_widget(darktable.lib->proxy.histogram.module->widget);
-          dt_free_align(tmp_f);
+          for(int k = 0; k < 3; k++)
+            tmp_f[p + k] =
+              dt_noise_generator(DT_NOISE_UNIFORM, p_buf[p + k], 0.5f, 0, state) / 255.0f;
         }
+
+        // We need to do special cases for work/export colorspace
+        // which dt_ioppr_get_histogram_profile_type() can't handle
+        // when not in darkroom view.
+        const dt_iop_order_iccprofile_info_t *profile_to = NULL;
+        const dt_iop_order_iccprofile_info_t *const srgb_profile =
+          dt_ioppr_add_profile_info_to_list(dev, DT_COLORSPACE_SRGB, "",
+                                            DT_INTENT_RELATIVE_COLORIMETRIC);
+        if(darktable.color_profiles->histogram_type == DT_COLORSPACE_WORK)
+        {
+          // The work profile of a SOC JPEG is nonsensical. So that
+          // the histogram will have some relationship to a captured
+          // image's profile, go with the standard work profile.
+          // FIXME: can figure out the current default work colorspace via checking presets?
+          profile_to = dt_ioppr_add_profile_info_to_list(dev,
+                                                         DT_COLORSPACE_LIN_REC2020, "",
+                                                         DT_INTENT_RELATIVE_COLORIMETRIC);
+        }
+        else if(darktable.color_profiles->histogram_type == DT_COLORSPACE_EXPORT)
+        {
+          // don't touch the image
+          profile_to = srgb_profile;
+        }
+        else
+        {
+          profile_to = dt_ioppr_get_histogram_profile_info(dev);
+          if(!profile_to)
+            profile_to = srgb_profile;
+        }
+
+        // FIXME: if liveview image is tagged and we can read its colorspace, use that
+        darktable.lib->proxy.histogram.process(darktable.lib->proxy.histogram.module,
+                                               tmp_f, pw, ph,
+                                               srgb_profile, profile_to);
+        dt_control_queue_redraw_widget(darktable.lib->proxy.histogram.module->widget);
+        dt_free_align(tmp_f);
       }
     }
     dt_pthread_mutex_unlock(&cam->live_view_buffer_mutex);
@@ -478,12 +490,11 @@ void expose(dt_view_t *self,
 
 gboolean try_enter(dt_view_t *self)
 {
-  // verify that camera supports tethering and is available
-  if(dt_camctl_can_enter_tether_mode(darktable.camctl, NULL))
-    return FALSE; // returned value treated as error flag, FALSE = no error
+  /* verify that camera supports tethering and is available */
+  if(dt_camctl_can_enter_tether_mode(darktable.camctl, NULL)) return FALSE;
 
-  dt_control_log(_("camera with tethering support is not connected or not mounted in the import module"));
-  return TRUE; // raise error flag
+  dt_control_log(_("no camera with tethering support available for use..."));
+  return TRUE;
 }
 
 static void _capture_mipmaps_updated_signal_callback(gpointer instance,
@@ -546,7 +557,6 @@ static void _camera_capture_image_downloaded(const dt_camera_t *camera,
 void enter(dt_view_t *self)
 {
   dt_capture_t *lib = self->data;
-  lib->live_view_histogram_last_us = 0;
 
   // no active image when entering the tethering view
   lib->image_over = DT_VIEW_DESERT;
@@ -575,7 +585,7 @@ void enter(dt_view_t *self)
                             _view_capture_filmstrip_activate_callback, self);
 
   // register listener
-  lib->listener = g_try_malloc0(sizeof(dt_camctl_listener_t));
+  lib->listener = g_malloc0(sizeof(dt_camctl_listener_t));
   if(lib->listener)
   {
     lib->listener->data = lib;
@@ -672,7 +682,7 @@ int button_pressed(dt_view_t *self,
           && cam->is_live_viewing) // zoom the live view
   {
     cam->live_view_zoom = !cam->live_view_zoom;
-    if(cam->live_view_zoom)
+    if(cam->live_view_zoom == TRUE)
       dt_camctl_camera_set_property_string(darktable.camctl, NULL, "eoszoom", "5");
     else
       dt_camctl_camera_set_property_string(darktable.camctl, NULL, "eoszoom", "1");
@@ -696,7 +706,6 @@ int button_released(dt_view_t *self,
   }
   return 0;
 }
-
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

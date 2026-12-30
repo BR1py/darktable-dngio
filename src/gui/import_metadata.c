@@ -18,7 +18,6 @@
 
 #include "common/debug.h"
 #include "common/metadata.h"
-#include "common/presets.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "gui/import_metadata.h"
@@ -67,14 +66,15 @@ static void _import_metadata_changed(GtkWidget *widget,
   gtk_combo_box_set_active(GTK_COMBO_BOX(w), -1);
 }
 
-static void _import_metadata_reset_cb(GtkGestureSingle *gesture, int n_press,
-                                          double x, double y,
-                                          GtkWidget *widget)
+static gboolean _import_metadata_reset(GtkWidget *label,
+                                       GdkEventButton *event,
+                                       GtkWidget *widget)
 {
-  if(n_press >= 2)
+  if(event->type == GDK_2BUTTON_PRESS)
   {
     gtk_entry_set_text(GTK_ENTRY(widget), "");
   }
+  return FALSE;
 }
 
 static void _metadata_reset_all(dt_import_metadata_t *metadata,
@@ -104,14 +104,15 @@ static void _metadata_reset_all(dt_import_metadata_t *metadata,
   }
 }
 
-static void _import_metadata_reset_all_cb(GtkGestureSingle *gesture, int n_press,
-                                              double x, double y,
-                                              dt_import_metadata_t *metadata)
+static gboolean _import_metadata_reset_all(GtkWidget *label,
+                                           GdkEventButton *event,
+                                           dt_import_metadata_t *metadata)
 {
-  if(n_press >= 2)
+  if(event->type == GDK_2BUTTON_PRESS)
   {
     _metadata_reset_all(metadata, FALSE);
   }
+  return FALSE;
 }
 
 static void _import_metadata_toggled(GtkWidget *widget,
@@ -237,7 +238,7 @@ static void _import_metadata_presets_changed(GtkWidget *widget,
 {
   GtkTreeIter iter;
 
-  if(gtk_combo_box_get_active_iter(GTK_COMBO_BOX(widget), &iter))
+  if(gtk_combo_box_get_active_iter(GTK_COMBO_BOX(widget), &iter) == TRUE)
   {
     GtkTreeModel *model = gtk_combo_box_get_model(GTK_COMBO_BOX(widget));
     GHashTable *metadata_kv = NULL;
@@ -249,12 +250,18 @@ static void _import_metadata_presets_changed(GtkWidget *widget,
 static void _import_metadata_presets_update(dt_import_metadata_t *metadata)
 {
   gtk_list_store_clear(metadata->m_model);
-  GList *presets = dt_presets_list_all_params("metadata", TRUE);
-  for(const GList *l = presets; l; l = g_list_next(l))
+  sqlite3_stmt *stmt;
+  // clang-format off
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT name, op_params FROM data.presets "
+                              "WHERE operation = 'metadata' "
+                              "ORDER BY writeprotect DESC, LOWER(name)",
+                              -1, &stmt, NULL);
+  // clang-format on
+  while(sqlite3_step(stmt) == SQLITE_ROW)
   {
-    const dt_presets_params_t *preset = l->data;
-    void *op_params = preset->op_params;
-    int32_t op_params_size = preset->op_params_size;
+    void *op_params = (void *)sqlite3_column_blob(stmt, 1);
+    int32_t op_params_size = sqlite3_column_bytes(stmt, 1);
 
     // key/value list of metadata
     GHashTable *metadata_kv = g_hash_table_new(NULL, NULL);
@@ -274,12 +281,12 @@ static void _import_metadata_presets_update(dt_import_metadata_t *metadata)
     if(op_params_size == pos)
     {
       gtk_list_store_insert_with_values(metadata->m_model, NULL, -1,
-                         0, preset->name,
+                         0, (char *)sqlite3_column_text(stmt, 0),
                          1, metadata_kv,
                          -1);
     }
   }
-  g_list_free_full(presets, dt_presets_params_free);
+  sqlite3_finalize(stmt);
 }
 
 static void _import_tags_presets_changed(GtkWidget *widget,
@@ -287,7 +294,7 @@ static void _import_tags_presets_changed(GtkWidget *widget,
 {
   GtkTreeIter iter;
 
-  if(gtk_combo_box_get_active_iter(GTK_COMBO_BOX(widget), &iter))
+  if(gtk_combo_box_get_active_iter(GTK_COMBO_BOX(widget), &iter) == TRUE)
   {
     GtkTreeModel *model = gtk_combo_box_get_model(GTK_COMBO_BOX(widget));
     char *tags;
@@ -304,12 +311,18 @@ static void _import_tags_presets_changed(GtkWidget *widget,
 static void _import_tags_presets_update(dt_import_metadata_t *metadata)
 {
   gtk_list_store_clear(metadata->t_model);
-  GList *presets = dt_presets_list_all_params("tagging", TRUE);
-  for(const GList *l = presets; l; l = g_list_next(l))
+  sqlite3_stmt *stmt;
+  // clang-format off
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT name, op_params FROM data.presets "
+                              "WHERE operation = 'tagging' "
+                              "ORDER BY writeprotect DESC, LOWER(name)",
+                              -1, &stmt, NULL);
+  // clang-format on
+  while(sqlite3_step(stmt) == SQLITE_ROW)
   {
-    const dt_presets_params_t *preset = l->data;
-    void *op_params = preset->op_params;
-    int32_t op_params_size = preset->op_params_size;
+    void *op_params = (void *)sqlite3_column_blob(stmt, 1);
+    int32_t op_params_size = sqlite3_column_bytes(stmt, 1);
     if(op_params_size)
     {
       char *tags = NULL;
@@ -329,13 +342,13 @@ static void _import_tags_presets_update(dt_import_metadata_t *metadata)
           tags[strlen(tags) - 1] = '\0';
         g_strfreev(tokens);
         gtk_list_store_insert_with_values(metadata->t_model, NULL, -1,
-                           0, preset->name,
+                           0, (char *)sqlite3_column_text(stmt, 0),
                            1, tags, -1);
         g_free(tags);
       }
     }
   }
-  g_list_free_full(presets, dt_presets_params_free);
+  sqlite3_finalize(stmt);
 }
 
 static void _metadata_presets_changed(gpointer instance,
@@ -438,7 +451,8 @@ static void _fill_metadata_grid(dt_import_metadata_t *metadata)
     g_free(setting);
     g_signal_connect(GTK_ENTRY(metadata_entry), "changed",
                      G_CALLBACK(_import_metadata_changed), metadata);
-    dt_gui_connect_click_all(labelev, _import_metadata_reset_cb, NULL, metadata_entry);
+    g_signal_connect(GTK_EVENT_BOX(labelev), "button-press-event",
+                     G_CALLBACK(_import_metadata_reset), metadata_entry);
 
     GtkWidget *metadata_imported = gtk_check_button_new();
     g_object_set_data(G_OBJECT(metadata_imported), "tagname", md->tagname);
@@ -474,7 +488,8 @@ void dt_import_metadata_init(dt_import_metadata_t *metadata)
   gtk_widget_set_tooltip_text(GTK_WIDGET(label), _("metadata to be applied per default"
                                                    "\ndouble-click on a label to clear the corresponding entry"
                                                    "\ndouble-click on 'preset' to clear all entries"));
-  dt_gui_connect_click_all(labelev, _import_metadata_reset_all_cb, NULL, metadata);
+  g_signal_connect(GTK_EVENT_BOX(labelev), "button-press-event",
+                   G_CALLBACK(_import_metadata_reset_all), metadata);
 
 
   GtkWidget *presets = _set_up_combobox(metadata->m_model, DT_META_META_HEADER, metadata);
@@ -511,7 +526,8 @@ void dt_import_metadata_init(dt_import_metadata_t *metadata)
   gtk_widget_set_tooltip_text(entry, _("comma separated list of tags"));
   g_signal_connect(GTK_ENTRY(entry), "changed",
                    G_CALLBACK(_import_tags_changed), metadata);
-  dt_gui_connect_click_all(labelev, _import_metadata_reset_cb, NULL, entry);
+  g_signal_connect(GTK_EVENT_BOX(labelev), "button-press-event",
+                   G_CALLBACK(_import_metadata_reset), entry);
 
   GtkWidget *tags_imported = gtk_check_button_new();
   _set_up_toggle_button(tags_imported, dt_conf_get_bool("ui_last/import_last_tags_imported"),

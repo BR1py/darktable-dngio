@@ -30,6 +30,7 @@
 #include "gui/presets.h"
 #include "iop/iop_api.h"
 
+#include <assert.h>
 #include <gtk/gtk.h>
 #include <inttypes.h>
 #include <math.h>
@@ -207,12 +208,6 @@ int legacy_params(dt_iop_module_t *self,
         n->green[CHANNEL_RED + i] = o->green[3 + i];
         n->blue[CHANNEL_RED + i] = o->blue[3 + i];
       }
-    }
-    else
-    {
-      // commit_params() feeds the gray mix through the RGB matrix, so
-      // it must be the identity or the image comes out black
-      n->red[CHANNEL_RED] = n->green[CHANNEL_GREEN] = n->blue[CHANNEL_BLUE] = 1.0f;
     }
 
     // copy HSL mixing parameters

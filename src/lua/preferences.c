@@ -1,6 +1,6 @@
 /*
    This file is part of darktable,
-   Copyright (C) 2013-2026 darktable developers.
+   Copyright (C) 2013-2023 darktable developers.
 
    darktable is free software: you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -410,79 +410,94 @@ static void response_callback_lua(GtkDialog *dialog, gint response_id, pref_elem
 }
 
 
-static void reset_widget_enum_cb(GtkGestureSingle *gesture, gint n_press, gdouble x, gdouble y, pref_element *cur_elt)
+static gboolean reset_widget_enum(GtkWidget *label, GdkEventButton *event, pref_element *cur_elt)
 {
-  if(n_press == 2)
+  if(event->type == GDK_2BUTTON_PRESS)
   {
     gtk_combo_box_set_active(GTK_COMBO_BOX(cur_elt->widget), 0);
+    return TRUE;
   }
+  return FALSE;
 }
 
 
-static void reset_widget_dir_cb(GtkGestureSingle *gesture, gint n_press, gdouble x, gdouble y, pref_element *cur_elt)
+static gboolean reset_widget_dir(GtkWidget *label, GdkEventButton *event, pref_element *cur_elt)
 {
-  if(n_press == 2)
+  if(event->type == GDK_2BUTTON_PRESS)
   {
     gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(cur_elt->widget),
                                         cur_elt->type_data.dir_data.default_value);
+    return TRUE;
   }
+  return FALSE;
 }
 
 
-static void reset_widget_file_cb(GtkGestureSingle *gesture, gint n_press, gdouble x, gdouble y, pref_element *cur_elt)
+static gboolean reset_widget_file(GtkWidget *label, GdkEventButton *event, pref_element *cur_elt)
 {
-  if(n_press == 2)
+  if(event->type == GDK_2BUTTON_PRESS)
   {
     gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(cur_elt->widget),
                                   cur_elt->type_data.file_data.default_value);
+    return TRUE;
   }
+  return FALSE;
 }
 
 
-static void reset_widget_string_cb(GtkGestureSingle *gesture, gint n_press, gdouble x, gdouble y, pref_element *cur_elt)
+static gboolean reset_widget_string(GtkWidget *label, GdkEventButton *event, pref_element *cur_elt)
 {
-  if(n_press == 2)
+  if(event->type == GDK_2BUTTON_PRESS)
   {
     gtk_entry_set_text(GTK_ENTRY(cur_elt->widget), cur_elt->type_data.string_data.default_value);
+    return TRUE;
   }
+  return FALSE;
 }
 
 
-static void click_widget_bool_cb(GtkGestureSingle *gesture, gint n_press, gdouble x, gdouble y, pref_element *cur_elt)
+static gboolean click_widget_bool(GtkWidget *label, GdkEventButton *event, pref_element *cur_elt)
 {
-  if(n_press == 1)
+  if(event->type == GDK_BUTTON_PRESS)
   {
     gtk_button_clicked(GTK_BUTTON(cur_elt->widget));
+    return TRUE;
   }
-  else if(n_press == 2)
+  if(event->type == GDK_2BUTTON_PRESS)
   {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cur_elt->widget),
                                  cur_elt->type_data.bool_data.default_value);
+    return TRUE;
   }
+  return FALSE;
 }
 
 
-static void reset_widget_int_cb(GtkGestureSingle *gesture, gint n_press, gdouble x, gdouble y, pref_element *cur_elt)
+static gboolean reset_widget_int(GtkWidget *label, GdkEventButton *event, pref_element *cur_elt)
 {
-  if(n_press == 2)
+  if(event->type == GDK_2BUTTON_PRESS)
   {
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(cur_elt->widget), cur_elt->type_data.int_data.default_value);
+    return TRUE;
   }
+  return FALSE;
 }
 
 
-static void reset_widget_float_cb(GtkGestureSingle *gesture, gint n_press, gdouble x, gdouble y, pref_element *cur_elt)
+static gboolean reset_widget_float(GtkWidget *label, GdkEventButton *event, pref_element *cur_elt)
 {
-  if(n_press == 2)
+  if(event->type == GDK_2BUTTON_PRESS)
   {
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(cur_elt->widget), cur_elt->type_data.float_data.default_value);
+    return TRUE;
   }
+  return FALSE;
 }
 
 
-static void reset_widget_lua_cb(GtkGestureSingle *gesture, gint n_press, gdouble x, gdouble y, pref_element *cur_elt)
+static gboolean reset_widget_lua(GtkWidget *label, GdkEventButton *event, pref_element *cur_elt)
 {
-  if(n_press == 2)
+  if(event->type == GDK_2BUTTON_PRESS)
   {
     char pref_name[1024];
     get_pref_name(pref_name, sizeof(pref_name), cur_elt->script, cur_elt->name);
@@ -498,7 +513,9 @@ static void reset_widget_lua_cb(GtkGestureSingle *gesture, gint n_press, gdouble
     dt_lua_unlock();
     dt_conf_set_string(pref_name, old_str);
     g_free(old_str);
+    return TRUE;
   }
+  return FALSE;
 }
 
 
@@ -506,7 +523,7 @@ static void update_widget_enum(pref_element* cur_elt, GtkWidget* dialog, GtkWidg
 {
   char pref_name[1024];
   get_pref_name(pref_name, sizeof(pref_name), cur_elt->script, cur_elt->name);
-  dt_gui_connect_click(labelev, reset_widget_enum_cb, NULL, cur_elt);
+  g_signal_connect(G_OBJECT(labelev), "button-press-event", G_CALLBACK(reset_widget_enum), cur_elt);
   g_signal_connect(G_OBJECT(dialog), "response", G_CALLBACK(response_callback_enum), cur_elt);
   gtk_combo_box_set_active(GTK_COMBO_BOX(cur_elt->widget), 0);
   const char *value = dt_conf_get_string_const(pref_name);
@@ -538,7 +555,7 @@ static void update_widget_dir(pref_element* cur_elt, GtkWidget* dialog, GtkWidge
   get_pref_name(pref_name, sizeof(pref_name), cur_elt->script, cur_elt->name);
   const char *str = dt_conf_get_string_const(pref_name);
   gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(cur_elt->widget), str);
-  dt_gui_connect_click(labelev, reset_widget_dir_cb, NULL, cur_elt);
+  g_signal_connect(G_OBJECT(labelev), "button-press-event", G_CALLBACK(reset_widget_dir), cur_elt);
   g_signal_connect(G_OBJECT(dialog), "response", G_CALLBACK(response_callback_filechooser), cur_elt);
 }
 
@@ -549,7 +566,7 @@ static void update_widget_file(pref_element* cur_elt, GtkWidget* dialog, GtkWidg
   get_pref_name(pref_name, sizeof(pref_name), cur_elt->script, cur_elt->name);
   const char *str = dt_conf_get_string_const(pref_name);
   gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(cur_elt->widget), str);
-  dt_gui_connect_click(labelev, reset_widget_file_cb, NULL, cur_elt);
+  g_signal_connect(G_OBJECT(labelev), "button-press-event", G_CALLBACK(reset_widget_file), cur_elt);
   g_signal_connect(G_OBJECT(dialog), "response", G_CALLBACK(response_callback_filechooser), cur_elt);
 }
 
@@ -558,7 +575,7 @@ static void update_widget_string(pref_element* cur_elt, GtkWidget* dialog, GtkWi
 {
   char pref_name[1024];
   get_pref_name(pref_name, sizeof(pref_name), cur_elt->script, cur_elt->name);
-  dt_gui_connect_click(labelev, reset_widget_string_cb, NULL, cur_elt);
+  g_signal_connect(G_OBJECT(labelev), "button-press-event", G_CALLBACK(reset_widget_string), cur_elt);
   g_signal_connect(G_OBJECT(dialog), "response", G_CALLBACK(response_callback_string), cur_elt);
   const char *str = dt_conf_get_string_const(pref_name);
   gtk_entry_set_text(GTK_ENTRY(cur_elt->widget), str);
@@ -569,7 +586,7 @@ static void update_widget_bool(pref_element* cur_elt, GtkWidget* dialog, GtkWidg
 {
   char pref_name[1024];
   get_pref_name(pref_name, sizeof(pref_name), cur_elt->script, cur_elt->name);
-  dt_gui_connect_click(labelev, click_widget_bool_cb, NULL, cur_elt);
+  g_signal_connect(G_OBJECT(labelev), "button-press-event", G_CALLBACK(click_widget_bool), cur_elt);
   g_signal_connect(G_OBJECT(dialog), "response", G_CALLBACK(response_callback_bool), cur_elt);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cur_elt->widget), dt_conf_get_bool(pref_name));
 }
@@ -580,7 +597,7 @@ static void update_widget_int(pref_element* cur_elt, GtkWidget* dialog, GtkWidge
   char pref_name[1024];
   get_pref_name(pref_name, sizeof(pref_name), cur_elt->script, cur_elt->name);
   gtk_spin_button_set_value(GTK_SPIN_BUTTON(cur_elt->widget), dt_conf_get_int(pref_name));
-  dt_gui_connect_click(labelev, reset_widget_int_cb, NULL, cur_elt);
+  g_signal_connect(G_OBJECT(labelev), "button-press-event", G_CALLBACK(reset_widget_int), cur_elt);
   g_signal_connect(G_OBJECT(dialog), "response", G_CALLBACK(response_callback_int), cur_elt);
 }
 
@@ -590,7 +607,7 @@ static void update_widget_float(pref_element* cur_elt, GtkWidget* dialog, GtkWid
   char pref_name[1024];
   get_pref_name(pref_name, sizeof(pref_name), cur_elt->script, cur_elt->name);
   gtk_spin_button_set_value(GTK_SPIN_BUTTON(cur_elt->widget), dt_conf_get_float(pref_name));
-  dt_gui_connect_click(labelev, reset_widget_float_cb, NULL, cur_elt);
+  g_signal_connect(G_OBJECT(labelev), "button-press-event", G_CALLBACK(reset_widget_float), cur_elt);
   g_signal_connect(G_OBJECT(dialog), "response", G_CALLBACK(response_callback_float), cur_elt);
 }
 
@@ -604,7 +621,7 @@ static void update_widget_lua(pref_element* cur_elt, GtkWidget* dialog, GtkWidge
   lua_pushstring(L, "reset");
   lua_call(L, 2, 0);
   dt_lua_unlock();
-  dt_gui_connect_click(labelev, reset_widget_lua_cb, NULL, cur_elt);
+  g_signal_connect(G_OBJECT(labelev), "button-press-event", G_CALLBACK(reset_widget_lua), cur_elt);
   g_signal_connect(G_OBJECT(dialog), "response", G_CALLBACK(response_callback_lua), cur_elt);
 }
 

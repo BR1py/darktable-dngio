@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    Copyright (C) 2014-2026 darktable developers.
+    Copyright (C) 2014-2025 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -15,8 +15,6 @@
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
-
-#include "common/gdk_event_utils.h"
 
 #include "bauhaus/bauhaus.h"
 #include "common/imagebuf.h"
@@ -1481,7 +1479,7 @@ static cl_int_t _apply_global_distortion_map_cl(const dt_iop_module_t *self,
        kdesc.size = 2;
        k = malloc(sizeof(float) * ((size_t)kdesc.size * kdesc.resolution + 1));
        for(int i = 0; i <= kdesc.size * kdesc.resolution; ++i)
-         k[i] = bicubic(-0.5f, (float) i / kdesc.resolution);
+         k[i] = bicubic(0.5f, (float) i / kdesc.resolution);
        break;
      case DT_INTERPOLATION_LANCZOS2:
        kdesc.size = 2;
@@ -2199,11 +2197,11 @@ static void casteljau(const float complex *p0,
     hit->elem = data;                   \
   }
 
-static void _hit_paths(dt_iop_module_t *self,
-                       dt_iop_liquify_params_t *p,
-                       const GList *layers,
-                       const float complex *pt,
-                       dt_liquify_hit_t *hit)
+void _hit_paths(dt_iop_module_t *self,
+                dt_iop_liquify_params_t *p,
+                const GList *layers,
+                const float complex *pt,
+                dt_liquify_hit_t *hit)
 {
   float distance = FLT_MAX;
 
@@ -2352,10 +2350,10 @@ static void draw_paths(const dt_iop_module_t *self,
   g_list_free(layers);
 }
 
-static void _hit_test_paths(dt_iop_module_t *self,
-                            dt_iop_liquify_params_t *params,
-                            const float complex pt,
-                            dt_liquify_hit_t *hit)
+void _hit_test_paths(dt_iop_module_t *self,
+                     dt_iop_liquify_params_t *params,
+                     const float complex pt,
+                     dt_liquify_hit_t *hit)
 {
   GList *layers = NULL;
 
@@ -2684,24 +2682,6 @@ static void unselect_all(dt_iop_liquify_params_t *p)
       p->nodes[k].header.selected = 0;
 }
 
-gboolean canvas_overlay_active(dt_iop_module_t *self)
-{
-  const dt_iop_liquify_gui_data_t *g = self->gui_data;
-  if(!g) return FALSE;
-  // creation tools place a warp on any canvas click
-  if(gtk_toggle_button_get_active(g->btn_point_tool)
-     || gtk_toggle_button_get_active(g->btn_line_tool)
-     || gtk_toggle_button_get_active(g->btn_curve_tool))
-    return TRUE;
-  // node editing only claims the pointer over a hovered or dragged handle
-  if(!gtk_toggle_button_get_active(g->btn_node_tool))
-    return FALSE;
-  dt_iop_gui_enter_critical_section(self);
-  const gboolean active = is_dragging(g) || _find_hovered(self->params) != NULL;
-  dt_iop_gui_leave_critical_section(self);
-  return active;
-}
-
 void gui_post_expose(dt_iop_module_t *self,
                      cairo_t *cr,
                      const float bb_width,
@@ -2744,14 +2724,9 @@ void gui_post_expose(dt_iop_module_t *self,
   }
 }
 
-static void _btn_make_radio_cb(GtkToggleButton *btn,
-                                gboolean ctrl_pressed,
-                                dt_iop_module_t *self);
-static void btn_make_radio_callback(GtkGestureSingle *gesture,
-                                      int n_press,
-                                      double x,
-                                      double y,
-                                      dt_iop_module_t *self);
+static gboolean btn_make_radio_callback(GtkToggleButton *btn,
+                                        const GdkEventButton *event,
+                                        dt_iop_module_t *self);
 
 void gui_focus(dt_iop_module_t *self,
                const gboolean in)
@@ -2759,7 +2734,7 @@ void gui_focus(dt_iop_module_t *self,
   if(!in)
   {
     dt_collection_hint_message(darktable.collection);
-    _btn_make_radio_cb(NULL, FALSE, self);
+    btn_make_radio_callback(NULL, NULL, self);
   }
 }
 
@@ -3116,10 +3091,6 @@ int button_pressed(dt_iop_module_t *self,
                    const uint32_t state,
                    const float zoom_scale)
 {
-  // avoid unexpected back to lighttable mode on double-click
-  if(type == GDK_2BUTTON_PRESS && which == GDK_BUTTON_PRIMARY)
-    return 1;
-
   dt_iop_liquify_gui_data_t *g = self->gui_data;
   dt_iop_liquify_params_t *p = self->params;
 
@@ -3215,7 +3186,6 @@ static void _start_new_shape(dt_iop_module_t *self)
   get_stamp_params(self, &radius, &r, &phi);
   //  start a new path
   g->temp = alloc_move_to(self, pt);
-  if(!g->temp) return; // all MAX_NODES nodes are in use
   g->temp->warp.radius = pt + radius;
   g->temp->warp.strength = pt + r * cexpf(phi * I);
   g->status |= DT_LIQUIFY_STATUS_PREVIEW;
@@ -3259,7 +3229,7 @@ int button_released(dt_iop_module_t *self,
       if(g->creation_continuous)
         _start_new_shape(self);
       else
-        _btn_make_radio_cb(GTK_TOGGLE_BUTTON(g->btn_node_tool), FALSE, self);
+        btn_make_radio_callback(g->btn_node_tool, NULL, self);
       handled = 2;
     }
     else if(gtk_toggle_button_get_active(g->btn_line_tool))
@@ -3320,7 +3290,7 @@ int button_released(dt_iop_module_t *self,
       else
       {
         g->status &= ~DT_LIQUIFY_STATUS_PREVIEW;
-        _btn_make_radio_cb(GTK_TOGGLE_BUTTON(g->btn_node_tool), FALSE, self);
+        btn_make_radio_callback(g->btn_node_tool, NULL, self);
       }
       handled = 2;
       goto done;
@@ -3329,7 +3299,7 @@ int button_released(dt_iop_module_t *self,
     // right click on background toggles node tool
     if(g->last_hit.layer == DT_LIQUIFY_LAYER_BACKGROUND)
     {
-      _btn_make_radio_cb(GTK_TOGGLE_BUTTON(g->btn_node_tool), FALSE, self);
+      btn_make_radio_callback(g->btn_node_tool, NULL, self);
       handled = 1;
       goto done;
     }
@@ -3551,9 +3521,9 @@ static void _liquify_cairo_paint_node_tool(cairo_t *cr,
 
 // we need this only because darktable has no radiobutton support
 
-static void _btn_make_radio_cb(GtkToggleButton *btn,
-                                gboolean ctrl_pressed,
-                                dt_iop_module_t *self)
+static gboolean btn_make_radio_callback(GtkToggleButton *btn,
+                                        const GdkEventButton *event,
+                                        dt_iop_module_t *self)
 {
   dt_iop_liquify_gui_data_t *g = self->gui_data;
   dt_iop_liquify_params_t *p = self->params;
@@ -3562,10 +3532,10 @@ static void _btn_make_radio_cb(GtkToggleButton *btn,
   // does nothing (expect resetting the toggle button status).
   if(is_dragging(g) && g->temp && node_prev(p, g->temp))
   {
-    return;
+    return TRUE;
   }
 
-  g->creation_continuous = ctrl_pressed;
+  g->creation_continuous = event != NULL && dt_modifier_is(event->state, GDK_CONTROL_MASK);
 
   dt_control_hinter_message("");
 
@@ -3579,26 +3549,14 @@ static void _btn_make_radio_cb(GtkToggleButton *btn,
     g->status &= ~DT_LIQUIFY_STATUS_PREVIEW;
   }
 
-  /* Called from GtkGestureMultiPress::pressed (via our CAPTURE-phase
-   * gesture that claims the sequence).  The signal fires BEFORE the
-   * togglebutton toggles, so we manage all toggle states explicitly. */
-  if(!btn)
-  {
-    /* NULL btn from gui_focus() / gui_reset() — disable all tools. */
-    gtk_toggle_button_set_active(g->btn_point_tool, FALSE);
-    gtk_toggle_button_set_active(g->btn_line_tool, FALSE);
-    gtk_toggle_button_set_active(g->btn_curve_tool, FALSE);
-    gtk_toggle_button_set_active(g->btn_node_tool, FALSE);
-    dt_control_hinter_message("");
-    return;
-  }
-
   // now, let's enable and start a new form safely
-  if(!gtk_toggle_button_get_active(btn))
+  if(!btn || !gtk_toggle_button_get_active(btn))
   {
     gtk_toggle_button_set_active(g->btn_point_tool, btn == g->btn_point_tool);
     gtk_toggle_button_set_active(g->btn_line_tool,  btn == g->btn_line_tool);
     gtk_toggle_button_set_active(g->btn_curve_tool, btn == g->btn_curve_tool);
+    gtk_toggle_button_set_active(g->btn_node_tool,  btn == g->btn_node_tool);
+
     gtk_toggle_button_set_active(g->btn_node_tool,  btn == g->btn_node_tool);
 
     dt_liquify_layers[DT_LIQUIFY_LAYER_BACKGROUND].hint
@@ -3626,29 +3584,12 @@ static void _btn_make_radio_cb(GtkToggleButton *btn,
   }
   else
   {
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(btn), FALSE);
+    gtk_toggle_button_set_active(btn, FALSE);
   }
 
   sync_pipe(self, FALSE);
-}
 
-static void btn_make_radio_callback(GtkGestureSingle *gesture,
-                                      int n_press,
-                                      double x,
-                                      double y,
-                                      dt_iop_module_t *self)
-{
-  /* read the modifier state from the gesture: for a real click this is
-   * the live event state, for a shortcut-activated press it is the
-   * declared effect carried by _action_effect_button_state() (see
-   * DT_ACTION_GESTURE_SYNTH_KEY in gtk.h); gtk_get_current_event() would
-   * return the key event during shortcut dispatch and lose the declared
-   * ctrl variant */
-  const gboolean ctrl_pressed = dt_modifier_is(dt_gui_current_state(gesture), GDK_CONTROL_MASK);
-
-  GtkWidget *btn = dt_gui_get_widget(gesture);
-
-  _btn_make_radio_cb(GTK_TOGGLE_BUTTON(btn), ctrl_pressed, self);
+  return TRUE;
 }
 
 void gui_update(dt_iop_module_t *self)
@@ -3734,7 +3675,7 @@ void gui_reset(dt_iop_module_t *self)
   g->dragging = NOWHERE;
   g->temp = NULL;
   g->status = 0;
-  _btn_make_radio_cb(NULL, FALSE, self);
+  btn_make_radio_callback(NULL, NULL, self);
 }
 
 // defgroup Button paint functions

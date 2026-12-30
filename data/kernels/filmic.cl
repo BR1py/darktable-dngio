@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    copyright (c) 2018-2026 darktable developers.
+    copyright (c) 2018-2025 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -17,11 +17,11 @@
 */
 
 #include "common.h"
-#pragma OPENCL FP_CONTRACT ON
-
 #include "colorspace.h"
 #include "color_conversion.h"
 #include "noise_generator.h"
+
+#define INVERSE_SQRT_3 0.5773502691896258f
 
 // In case the OpenCL driver doesn't have a dot method
 static inline float vdot(const float4 vec1, const float4 vec2)
@@ -156,14 +156,14 @@ static inline float pixel_rgb_norm_power(const float4 pixel)
   const float4 RGB = fabs(pixel);
   const float4 RGB_square = RGB * RGB;
   const float4 RGB_cubic = RGB_square * RGB;
-  return sum3(RGB_cubic) / fmax(sum3(RGB_square), 1e-12f);
+  return (RGB_cubic.x + RGB_cubic.y + RGB_cubic.z) / fmax(RGB_square.x + RGB_square.y + RGB_square.z, 1e-12f);
 }
 
 static inline float pixel_rgb_norm_euclidean(const float4 pixel)
 {
   const float4 RGB = pixel;
   const float4 RGB_square = RGB * RGB;
-  return dtcl_sqrt(sum3(RGB_square));
+  return dtcl_sqrt(RGB_square.x + RGB_square.y + RGB_square.z);
 }
 
 static inline float get_pixel_norm(const float4 pixel, const dt_iop_filmicrgb_methods_type_t variant,
@@ -173,7 +173,7 @@ static inline float get_pixel_norm(const float4 pixel, const dt_iop_filmicrgb_me
   switch(variant)
   {
     case DT_FILMIC_METHOD_MAX_RGB:
-      return fmax3(pixel);
+      return fmax(fmax(pixel.x, pixel.y), pixel.z);
 
     case DT_FILMIC_METHOD_LUMINANCE:
       return (use_work_profile) ? get_rgb_matrix_luminance(pixel, profile_info, profile_info->matrix_in, lut)
@@ -484,7 +484,7 @@ static inline float4 gamut_check_RGB(constant const float *const matrix_in, cons
   // Heuristic: if there are negatives, calculate the amount (luminance) of white light that
   // would need to be mixed in to bring the pixel back in gamut.
   float4 RGB_brightened = Ych_to_pipe_RGB(Ych_in, matrix_out);
-  const float min_pix = fmin3(RGB_brightened);
+  const float min_pix = fmin(fmin(RGB_brightened.x, RGB_brightened.y), RGB_brightened.z);
   const float black_offset = fmax(-min_pix, 0.f);
   RGB_brightened += black_offset;
   const float4 Ych_brightened = pipe_RGB_to_Ych(RGB_brightened, matrix_in);
@@ -617,7 +617,7 @@ static inline float4 filmic_split_v4(const float4 i,
                                      const int use_output_profile,
                                      constant const float *const export_matrix_in, constant const float *const export_matrix_out)
 {
-  float4 o = 0.f;
+  float4 o;
 
   // Log tonemapping
   o.x = log_tonemapping_v2(i.x, grey_value, black_exposure, dynamic_range);
@@ -727,7 +727,7 @@ static inline float4 filmic_split_v1(const float4 i,
                                      const float latitude_min, const float latitude_max, const float output_power,
                                      const dt_iop_filmicrgb_curve_type_t type[2])
 {
-  float4 o = 0.f;
+  float4 o;
 
   // Log tonemapping
   o.x = log_tonemapping_v1(fmax(i.x, NORM_MIN), grey_value, black_exposure, dynamic_range);
@@ -764,7 +764,7 @@ static inline float4 filmic_split_v2_v3(const float4 i,
                                         const float latitude_min, const float latitude_max, const float output_power,
                                         const dt_iop_filmicrgb_curve_type_t type[2])
 {
-  float4 o = 0.f;
+  float4 o;
 
   // Log tonemapping
   o.x = log_tonemapping_v2(fmax(i.x, NORM_MIN), grey_value, black_exposure, dynamic_range);
@@ -877,7 +877,7 @@ static inline float4 filmic_chroma_v1(const float4 i,
   float4 o = i / (float4)norm;
 
   // Sanitize the ratios
-  const float min_ratios = fmin3(o);
+  const float min_ratios = fmin(fmin(o.x, o.y), o.z);
   if(min_ratios < 0.0f) o -= (float4)min_ratios;
 
   // Log tonemapping
@@ -919,7 +919,7 @@ static inline float4 filmic_chroma_v2_v3(const float4 i,
   float4 ratios = i / (float4)norm;
 
   // Sanitize the ratios
-  const float min_ratios = fmin3(ratios);
+  const float min_ratios = fmin(fmin(ratios.x, ratios.y), ratios.z);
   if(min_ratios < 0.0f) ratios -= (float4)min_ratios;
 
   // Log tonemapping
@@ -1039,7 +1039,7 @@ filmic_mask_clipped_pixels(read_only image2d_t in,
                            const int height,
                            const float normalize,
                            const float feathering,
-                           global int *const clipped)
+                           global int *const is_clipped)
 {
   const unsigned int x = get_global_id(0);
   const unsigned int y = get_global_id(1);
@@ -1049,13 +1049,15 @@ filmic_mask_clipped_pixels(read_only image2d_t in,
   float4 i = Areadpixel(in, x, y);
   const float4 i2 = i * i;
 
-  const float pix_max = dtcl_sqrt(i2.x + i2.y + i2.z);
+  const float pix_max = fmax(dtcl_sqrt(i2.x + i2.y + i2.z), 0.f);
   const float argument = -pix_max * normalize + feathering;
   const float weight = clipf(1.0f / ( 1.0f + dtcl_exp2(argument)));
 
-  // process_cl() reconstructs only above 9 clipped pixels, and a plain
-  // increment from concurrent work items loses most of the counts
-  if(4.f > argument) atomic_inc(clipped);
+  /** according to CL specs such writing to buffer is not safe (workgroups)
+      and we should better do atomic_inc(is_clipped)
+  */
+  if(4.f > argument) *is_clipped = 1;
+
   write_imagef(out, (int2)(x, y), weight);
 }
 

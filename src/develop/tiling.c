@@ -72,26 +72,15 @@ static inline int _align_close(const int n, const int a)
 }
 
 /*
-  _maximum_number_tiles is the assumed maximum sane number of tiles for CPU processing.
-  If this number of tiles is exceeded, darktable assumes that tiling is not possible and falls back
+  _maximum_number_tiles is the assumed maximum sane number of tiles
+  if during tiling this number is exceeded darktable assumes that tiling is not possible and falls back
   to untiled processing - with all system memory limits taking full effect.
   For huge images like stitched panos the user might choose resourcelevel="unrestricted", in that
-  case the allowed number of tiles is practically unlimited unless you encounter a oom system kill.
+  case the allowed number of tiles is practically unlimited
 */
 static inline int _maximum_number_tiles()
 {
   return (darktable.dtresources.level == 3) ? 0x40000000 : 10000;
-}
-
-/** allowed number of tiles for OpenCL processing
-    FIXME it might be worth to refine this depending on device limitations and tiling mode.
-    The allowed number of tiles seems to be on the very high side but keep in mind:
-    - for cl_roi mode there will be many skipped tiles after area refinement
-    - this is just a last safety belt, checks for overtiling can't be done here.
-*/
-static inline int _maximum_number_tiles_cl(const int devid, const gboolean ptp_mode)
-{
-  return 5000;
 }
 
 static inline void _print_roi(const dt_iop_roi_t *roi, const char *label)
@@ -728,7 +717,7 @@ static void _default_process_tiling_ptp(dt_iop_module_t *self,
 
   piece->pipe->tiling = TRUE;
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_TILING,
-                        "  *tiled* ptp", piece->pipe, piece->module, DT_DEVICE_CPU, roi_in, roi_out,
+                        "default *tiled* ptp", piece->pipe, piece->module, DT_DEVICE_CPU, roi_in, roi_out,
                         "%dx%d tiles, size=%dx%d, overlap=%d",
                         tiles_x, tiles_y, tile_wd, tile_ht, overlap);
 
@@ -756,7 +745,7 @@ static void _default_process_tiling_ptp(dt_iop_module_t *self,
       size_t ooffs = (ty * tile_ht) * opitch + (tx * tile_wd) * out_bpp;
 
       dt_print_pipe(DT_DEBUG_TILING,
-               skipped ? "    tile skipped" : "    tile", piece->pipe, piece->module, DT_DEVICE_CPU, &iroi, &oroi,
+               skipped ? "  tile ptp skipped" : "  tile ptp", piece->pipe, piece->module, DT_DEVICE_CPU, &iroi, &oroi,
                "tile (%zu,%zu)", tx, ty);
       if(skipped) continue;
 
@@ -766,7 +755,7 @@ static void _default_process_tiling_ptp(dt_iop_module_t *self,
         memcpy((char *)input + j * wd * in_bpp, (char *)ivoid + ioffs + j * ipitch, (size_t)wd * in_bpp);
 
       /* take original processed_maximum as starting point */
-      for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
+      for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
       dt_dev_prepare_piece_cfa(piece, &iroi);
 
       /* call process() of module */
@@ -775,12 +764,12 @@ static void _default_process_tiling_ptp(dt_iop_module_t *self,
       /* aggregate resulting processed_maximum */
       /* TODO: check if there really can be differences between tiles and take
                appropriate action (calculate minimum, maximum, average, ...?) */
-      for_four_channels(k)
+      for(int k = 0; k < 4; k++)
       {
         if(tx + ty > 0 && fabs(processed_maximum_new[k] - piece->pipe->dsc.processed_maximum[k]) > 1.0e-6f)
           dt_print(DT_DEBUG_TILING,
                    "[default_process_tiling_ptp] [%s] processed_maximum[%d] differs between tiles in module '%s%s'",
-                   dt_dev_pixelpipe_type_to_str(piece->pipe->type), (int)k,
+                   dt_dev_pixelpipe_type_to_str(piece->pipe->type), k,
                    self->op, dt_iop_get_instance_id(self));
         processed_maximum_new[k] = piece->pipe->dsc.processed_maximum[k];
       }
@@ -809,7 +798,7 @@ static void _default_process_tiling_ptp(dt_iop_module_t *self,
   }
 
   /* copy back final processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
+  for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
 
   dt_free_align(input);
   dt_free_align(output);
@@ -985,7 +974,7 @@ static void _default_process_tiling_roi(dt_iop_module_t *self,
       roi_out->height % tiles_y == 0 ? roi_out->height / tiles_y : roi_out->height / tiles_y + 1, align);
 
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_TILING,
-                        "  *tiled* roi", piece->pipe, piece->module, DT_DEVICE_CPU, roi_in, roi_out,
+                        "process *tiled* roi", piece->pipe, piece->module, DT_DEVICE_CPU, roi_in, roi_out,
                         "%dx%d tiles, size=%dx%d",
                         tiles_x, tiles_y, tile_wd, tile_ht);
 
@@ -1086,7 +1075,7 @@ static void _default_process_tiling_roi(dt_iop_module_t *self,
             size_t ooffs = ((size_t)oroi_good.y - roi_out->y) * opitch + ((size_t)oroi_good.x - roi_out->x) * out_bpp;
 
       dt_print_pipe(DT_DEBUG_TILING,
-               "    tile", piece->pipe, piece->module, DT_DEVICE_CPU, &iroi_full, &oroi_full,
+               "  tile roi", piece->pipe, piece->module, DT_DEVICE_CPU, &iroi_full, &oroi_full,
                "tile (%zu,%zu)", tx, ty);
 
       /* prepare input tile buffer */
@@ -1113,7 +1102,7 @@ static void _default_process_tiling_roi(dt_iop_module_t *self,
                (size_t)iroi_full.width * in_bpp);
 
       /* take original processed_maximum as starting point */
-      for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
+      for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
       dt_dev_prepare_piece_cfa(piece, &iroi_full);
 
       /* call process() of module */
@@ -1122,12 +1111,12 @@ static void _default_process_tiling_roi(dt_iop_module_t *self,
       /* aggregate resulting processed_maximum */
       /* TODO: check if there really can be differences between tiles and take
                appropriate action (calculate minimum, maximum, average, ...?) */
-      for_four_channels(k)
+      for(int k = 0; k < 4; k++)
       {
         if(tx + ty > 0 && fabs(processed_maximum_new[k] - piece->pipe->dsc.processed_maximum[k]) > 1.0e-6f)
           dt_print(DT_DEBUG_TILING,
                    "[default_process_tiling_roi] processed_maximum[%d] differs between tiles in module '%s%s'",
-                   (int)k, self->op, dt_iop_get_instance_id(self));
+                   k, self->op, dt_iop_get_instance_id(self));
         processed_maximum_new[k] = piece->pipe->dsc.processed_maximum[k];
       }
 
@@ -1146,7 +1135,7 @@ static void _default_process_tiling_roi(dt_iop_module_t *self,
     }
 
   /* copy back final processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
+  for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
 
   dt_free_align(input);
   dt_free_align(output);
@@ -1192,7 +1181,129 @@ void default_process_tiling(dt_iop_module_t *self,
   return;
 }
 
+float dt_tiling_estimate_cpumem(const dt_develop_tiling_t *tiling,
+                                const dt_dev_pixelpipe_iop_t *piece,
+                                const dt_iop_roi_t *const roi_in,
+                                const dt_iop_roi_t *const roi_out,
+                                const int max_bpp)
+{
+  const int m_dx = MAX(roi_in->width, roi_out->width);
+  const int m_dy = MAX(roi_in->height, roi_out->height);
+  if(dt_tiling_piece_fits_host_memory(piece, m_dx, m_dy, max_bpp, tiling->factor, tiling->overhead))
+    return (float)m_dx * m_dy * max_bpp * tiling->factor + tiling->overhead;
+
+  const float fullscale = fmaxf(roi_in->scale / roi_out->scale, sqrtf(((float)roi_in->width * roi_in->height)
+                                                              / ((float)roi_out->width * roi_out->height)));
+  float available = dt_get_available_pipe_mem(piece->pipe);
+  available = fmaxf(available - ((float)roi_out->width * roi_out->height * max_bpp)
+                   - ((float)roi_in->width * roi_in->height * max_bpp) - tiling->overhead, 0.0f);
+
+  float singlebuffer = dt_get_singlebuffer_mem();
+  const float factor = fmaxf(tiling->factor, 1.0f);
+  const float maxbuf = fmaxf(tiling->maxbuf, 1.0f);
+  singlebuffer = fmaxf(available / factor, singlebuffer);
+
+  int width = MAX(roi_in->width, roi_out->width);
+  int height = MAX(roi_in->height, roi_out->height);
+
+  const unsigned int align = tiling->align;
+  if((float)width * height * max_bpp * maxbuf > singlebuffer)
+  {
+    const float scale = singlebuffer / ((float)width * height * max_bpp * maxbuf);
+    if(width < height && scale >= 0.333f)
+       height = _align_down((int)floorf(height * scale), align);
+    else if(height <= width && scale >= 0.333f)
+      width = _align_down((int)floorf(width * scale), align);
+    else
+    {
+      width = _align_down((int)floorf(width * sqrtf(scale)), align);
+      height = _align_down((int)floorf(height * sqrtf(scale)), align);
+    }
+  }
+
+  if(3 * tiling->overlap > width || 3 * tiling->overlap > height)
+    width = height = _align_down((int)floorf(sqrtf((float)width * height)), align);
+  const int overlap_in = _align_up(tiling->overlap, align);
+  const int overlap_out = ceilf((float)overlap_in / fullscale);
+
+  int tiles_x = 1, tiles_y = 1;
+
+  if(roi_in->width > roi_out->width)
+    tiles_x = (width < roi_in->width) ? ceilf((float)roi_in->width / (float)MAX(width - 2 * overlap_in, 1)) : 1;
+  else
+    tiles_x = (width < roi_out->width) ? ceilf((float)roi_out->width / (float)MAX(width - 2 * overlap_out, 1)) : 1;
+
+  if(roi_in->height > roi_out->height)
+    tiles_y = (height < roi_in->height) ? ceilf((float)roi_in->height / (float)MAX(height - 2 * overlap_in, 1)) : 1;
+  else
+    tiles_y = (height < roi_out->height) ? ceilf((float)roi_out->height / (float)MAX(height - 2 * overlap_out, 1)) : 1;
+  dt_print(DT_DEBUG_TILING, "tilex = %i, tiley = %i", tiles_x, tiles_y);
+  return (float)tiles_x * tiles_y * singlebuffer ;
+}
+
 #ifdef HAVE_OPENCL
+float dt_tiling_estimate_clmem(const dt_develop_tiling_t *tiling,
+                               const dt_dev_pixelpipe_iop_t *piece,
+                               const dt_iop_roi_t *const roi_in,
+                               const dt_iop_roi_t *const roi_out,
+                               const int max_bpp)
+{
+  const int devid = piece->pipe->devid;
+  const float fullscale = fmaxf(roi_in->scale / roi_out->scale, sqrtf(((float)roi_in->width * roi_in->height)
+                                                              / ((float)roi_out->width * roi_out->height)));
+  const gboolean use_pinned_memory = dt_opencl_use_pinned_memory(devid);
+  /* If using pinned transfer on devices with dedicated GPU mem there is an additional
+     mem pressure as they will allocate also on device as cache for performance
+  */
+  const float pinned_buffer_overhead = use_pinned_memory && !dt_opencl_unified_memory(devid) ? 2.0f : 0.0f;
+  const float pinned_buffer_slack = use_pinned_memory ? 0.85f : 1.0f;
+  const float available = (float)dt_opencl_get_device_available(devid);
+  const float factor = fmaxf(tiling->factor_cl + pinned_buffer_overhead, 1.0f);
+  const float singlebuffer = fminf(fmaxf((available - tiling->overhead) / factor, 0.0f),
+                                  pinned_buffer_slack * (float)(dt_opencl_get_device_memalloc(devid)));
+  const float maxbuf = fmaxf(tiling->maxbuf_cl, 1.0f);
+
+  int width = MIN(MAX(roi_in->width, roi_out->width), darktable.opencl->dev[devid].max_image_width);
+  int height = MIN(MAX(roi_in->height, roi_out->height), darktable.opencl->dev[devid].max_image_height);
+
+  const unsigned int align = _lcm(tiling->align, dt_opencl_tiling_align(devid));
+
+  if((float)width * height * max_bpp * maxbuf > singlebuffer)
+  {
+    const float scale = singlebuffer / ((float)width * height * max_bpp * maxbuf);
+
+    if(width < height && scale >= 0.333f)
+       height = _align_down((int)floorf(height * scale), align);
+     else if(height <= width && scale >= 0.333f)
+       width = _align_down((int)floorf(width * scale), align);
+     else
+    {
+      width = _align_down((int)floorf(width * sqrtf(scale)), align);
+      height = _align_down((int)floorf(height * sqrtf(scale)), align);
+    }
+  }
+
+  if(3 * tiling->overlap > width || 3 * tiling->overlap > height)
+    width = height = _align_down((int)floorf(sqrtf((float)width * height)), align);
+
+  const int overlap_in = _align_up(tiling->overlap, align);
+  const int overlap_out = ceilf((float)overlap_in / fullscale);
+
+  int tiles_x = 1, tiles_y = 1;
+
+  if(roi_in->width > roi_out->width)
+    tiles_x = (width < roi_in->width) ? ceilf((float)roi_in->width / (float)MAX(width - 2 * overlap_in, 1)) : 1;
+  else
+    tiles_x = (width < roi_out->width) ? ceilf((float)roi_out->width / (float)MAX(width - 2 * overlap_out, 1)) : 1;
+
+  if(roi_in->height > roi_out->height)
+    tiles_y = (height < roi_in->height) ? ceilf((float)roi_in->height / (float)MAX(height - 2 * overlap_in, 1)) : 1;
+  else
+    tiles_y = (height < roi_out->height) ? ceilf((float)roi_out->height / (float)MAX(height - 2 * overlap_out, 1)) : 1;
+
+  return (float)tiles_x * tiles_y * singlebuffer * factor;
+}
+
 /* simple tiling algorithm for roi_in == roi_out, i.e. for pixel to pixel modules/operations */
 static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
                                           dt_dev_pixelpipe_iop_t *piece,
@@ -1207,6 +1318,11 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
   cl_mem output = NULL;
   size_t cltile_w = 0;
   size_t cltile_h = 0;
+
+  cl_mem pinned_input = NULL;
+  cl_mem pinned_output = NULL;
+  void *input_buffer = NULL;
+  void *output_buffer = NULL;
 
   dt_iop_buffer_dsc_t dsc;
   self->output_format(self, piece->pipe, piece, &dsc);
@@ -1224,9 +1340,19 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
   if(tiling.factor_cl < 0.0f) tiling.factor_cl = tiling.factor;
   if(tiling.maxbuf_cl < 0.0f) tiling.maxbuf_cl = tiling.maxbuf;
 
+  /* shall we use pinned memory transfers? */
+  gboolean use_pinned_memory = dt_opencl_use_pinned_memory(devid);
+  /* If using pinned transfer on devices with dedicated GPU mem there is an additional
+     mem pressure as they will allocate also on device as cache for performance
+  */
+  const float pinned_buffer_overhead = use_pinned_memory && !dt_opencl_unified_memory(devid) ? 2.0f : 0.0f;
+
+  // avoid problems when pinned buffer size gets too close to max_mem_alloc size
+  const float pinned_buffer_slack = use_pinned_memory ? 0.85f : 1.0f;
   const float available = (float)dt_opencl_get_device_available(devid);
-  const float factor = fmaxf(tiling.factor_cl -1.0f, 1.0f);
-  const float singlebuffer = fmaxf((available - tiling.overhead) / factor, 0.0f);
+  const float factor = fmaxf(tiling.factor_cl + pinned_buffer_overhead, 1.0f);
+  const float singlebuffer = fminf(fmaxf((available - tiling.overhead) / factor, 0.0f),
+                                  pinned_buffer_slack * (float)(dt_opencl_get_device_memalloc(devid)));
   const float maxbuf = fmaxf(tiling.maxbuf_cl, 1.0f);
   int width = MIN(roi_in->width, darktable.opencl->dev[devid].max_image_width);
   int height = MIN(roi_in->height, darktable.opencl->dev[devid].max_image_height);
@@ -1292,7 +1418,7 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
   const int tiles_y = height < roi_in->height ? ceilf(roi_in->height / (float)tile_ht) : 1;
 
   /* sanity check: don't run wild on too many tiles */
-  if(tiles_x * tiles_y > _maximum_number_tiles_cl(devid, TRUE))
+  if(tiles_x * tiles_y > _maximum_number_tiles())
   {
     dt_print(DT_DEBUG_TILING,
              "[default_process_tiling_cl_ptp] [%s] aborted tiling for module '%s%s'. "
@@ -1307,10 +1433,45 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
   dt_aligned_pixel_t processed_maximum_new = { 1.0f };
   for_four_channels(k) processed_maximum_saved[k] = piece->pipe->dsc.processed_maximum[k];
 
+  /* reserve pinned input and output memory for host<->device data transfer */
+  if(use_pinned_memory)
+  {
+    const size_t bsize = (size_t)width * height * in_bpp;
+    pinned_input = dt_opencl_alloc_device_buffer_with_flags(devid, bsize, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR);
+
+    if(pinned_input)
+      input_buffer = dt_opencl_map_buffer(devid, pinned_input, TRUE, CL_MAP_WRITE, 0, bsize);
+    if(input_buffer == NULL)
+    {
+      dt_print(DT_DEBUG_OPENCL | DT_DEBUG_TILING,
+               "[default_process_tiling_cl_ptp] [%s] could not map pinned input buffer to host "
+               "memory for module '%s%s'",
+               dt_dev_pixelpipe_type_to_str(piece->pipe->type), self->op, dt_iop_get_instance_id(self));
+      use_pinned_memory = FALSE;
+    }
+  }
+
+  if(use_pinned_memory)
+  {
+    const size_t bsize = (size_t)width * height * out_bpp;
+    pinned_output = dt_opencl_alloc_device_buffer_with_flags(devid, bsize, CL_MEM_WRITE_ONLY | CL_MEM_ALLOC_HOST_PTR);
+    if(pinned_output)
+      output_buffer = dt_opencl_map_buffer(devid, pinned_output, TRUE, CL_MAP_READ, 0, bsize);
+
+    if(output_buffer == NULL)
+    {
+      dt_print(DT_DEBUG_OPENCL | DT_DEBUG_TILING,
+               "[default_process_tiling_cl_ptp] [%s] could not map pinned output buffer to host "
+               "memory for module '%s%s'",
+               dt_dev_pixelpipe_type_to_str(piece->pipe->type), self->op, dt_iop_get_instance_id(self));
+      use_pinned_memory = FALSE;
+    }
+  }
+
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_TILING,
-                        "  *tiled* ptp", piece->pipe, piece->module, devid, roi_in, roi_out,
-                        "%dx%d tiles, size=%dx%d, overlap=%d",
-                        tiles_x, tiles_y, tile_wd, tile_ht, overlap);
+                        "default *tiled* cl_ptp", piece->pipe, piece->module, devid, roi_in, roi_out,
+                        "%dx%d tiles%s, size=%dx%d, overlap=%d",
+                        tiles_x, tiles_y, (use_pinned_memory) ? ", pinned" : "", tile_wd, tile_ht, overlap);
   /* iterate over tiles */
   piece->pipe->tiling = TRUE;
   for(size_t tx = 0; tx < tiles_x; tx++)
@@ -1337,7 +1498,7 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
       size_t ooffs = (ty * tile_ht) * opitch + (tx * tile_wd) * out_bpp;
 
       dt_print_pipe(DT_DEBUG_TILING,
-               skipped ? "    tile skipped" : "    tile", piece->pipe, piece->module, devid, &iroi, &oroi,
+               skipped ? "  tile cl_ptp skipped" : "  tile cl_ptp", piece->pipe, piece->module, devid, &iroi, &oroi,
                "tile (%zu,%zu)", tx, ty);
       if(skipped) continue;
 
@@ -1357,12 +1518,28 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
         cltile_h = ht;
       }
 
-      /* blocking direct memory transfer: host input image -> opencl/device tile */
-      err = dt_opencl_write_host_to_image_raw(devid, (char *)ivoid + ioffs, input, origin, region, ipitch, TRUE);
+      if(use_pinned_memory)
+      {
+        /* prepare pinned input tile buffer: copy part of input image */
+        DT_OMP_FOR()
+        for(size_t j = 0; j < ht; j++)
+          memcpy((char *)input_buffer + j * wd * in_bpp, (char *)ivoid + ioffs + j * ipitch,
+                 (size_t)wd * in_bpp);
+
+        /* blocking memory transfer: pinned host input buffer -> opencl/device tile */
+        err = dt_opencl_write_host_to_image_raw(devid, (char *)input_buffer, input, origin, region,
+                                                 wd * in_bpp, TRUE);
+        if(err != CL_SUCCESS) use_pinned_memory = FALSE;
+      }
+      else
+      {
+        /* blocking direct memory transfer: host input image -> opencl/device tile */
+        err = dt_opencl_write_host_to_image_raw(devid, (char *)ivoid + ioffs, input, origin, region, ipitch, TRUE);
+      }
       if(err != CL_SUCCESS) goto error;
 
       /* take original processed_maximum as starting point */
-      for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
+      for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
       dt_dev_prepare_piece_cfa(piece, &iroi);
       /* call process_cl of module */
       err = self->process_cl(self, piece, input, output, &iroi, &oroi);
@@ -1372,13 +1549,25 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
       /* aggregate resulting processed_maximum */
       /* TODO: check if there really can be differences between tiles and take
                appropriate action (calculate minimum, maximum, average, ...?) */
-      for_four_channels(k)
+      for(int k = 0; k < 4; k++)
       {
         if(tx + ty > 0 && fabs(processed_maximum_new[k] - piece->pipe->dsc.processed_maximum[k]) > 1.0e-6f)
           dt_print(DT_DEBUG_TILING,
                    "[default_process_tiling_cl_ptp] [%s] processed_maximum[%d] differs between tiles in module '%s%s'",
-                   dt_dev_pixelpipe_type_to_str(piece->pipe->type), (int)k, self->op, dt_iop_get_instance_id(self));
+                   dt_dev_pixelpipe_type_to_str(piece->pipe->type), k, self->op, dt_iop_get_instance_id(self));
         processed_maximum_new[k] = piece->pipe->dsc.processed_maximum[k];
+      }
+
+      if(use_pinned_memory)
+      {
+        /* blocking memory transfer: complete opencl/device tile -> pinned host output buffer */
+        err = dt_opencl_read_host_from_image_raw(devid, (char *)output_buffer, output, origin, region,
+                                                  wd * out_bpp, TRUE);
+        if(err != CL_SUCCESS)
+        {
+          use_pinned_memory = FALSE;
+          goto error;
+        }
       }
 
       /* correct origin and region of tile for overlap.
@@ -1396,10 +1585,22 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
         ooffs += (size_t)overlap * opitch;
       }
 
-      /* blocking direct memory transfer: good part of opencl/device tile -> host output image */
-      err = dt_opencl_read_host_from_image_raw(devid, (char *)ovoid + ooffs, output, origin, region,
+      if(use_pinned_memory)
+      {
+        /* copy "good" part of tile from pinned output buffer to output image */
+        //        DT_OMP_FOR(shared(origin, region))
+        for(size_t j = 0; j < region[1]; j++)
+          memcpy((char *)ovoid + ooffs + j * opitch,
+                 (char *)output_buffer + ((j + origin[1]) * wd + origin[0]) * out_bpp,
+                 (size_t)region[0] * out_bpp);
+      }
+      else
+      {
+        /* blocking direct memory transfer: good part of opencl/device tile -> host output image */
+        err = dt_opencl_read_host_from_image_raw(devid, (char *)ovoid + ooffs, output, origin, region,
                                                   opitch, TRUE);
-      if(err != CL_SUCCESS) goto error;
+        if(err != CL_SUCCESS) goto error;
+      }
 
       /* block until opencl queue has finished to free all used event handlers */
       dt_opencl_finish_sync_pipe(devid, piece->pipe->type);
@@ -1407,8 +1608,12 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
   }
 
   /* copy back final processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
+  for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
 
+  if(input_buffer != NULL) dt_opencl_unmap_mem_object(devid, pinned_input, input_buffer);
+  dt_opencl_release_mem_object(pinned_input);
+  if(output_buffer != NULL) dt_opencl_unmap_mem_object(devid, pinned_output, output_buffer);
+  dt_opencl_release_mem_object(pinned_output);
   dt_opencl_release_mem_object(input);
   dt_opencl_release_mem_object(output);
   piece->pipe->tiling = FALSE;
@@ -1416,16 +1621,22 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
 
 error:
   /* copy back stored processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
+  for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
+  if(input_buffer != NULL) dt_opencl_unmap_mem_object(devid, pinned_input, input_buffer);
+  dt_opencl_release_mem_object(pinned_input);
+  if(output_buffer != NULL) dt_opencl_unmap_mem_object(devid, pinned_output, output_buffer);
+  dt_opencl_release_mem_object(pinned_output);
   dt_opencl_release_mem_object(input);
   dt_opencl_release_mem_object(output);
   piece->pipe->tiling = FALSE;
+  const gboolean pinning_error = !use_pinned_memory && dt_opencl_use_pinned_memory(devid);
   dt_print(DT_DEBUG_TILING | DT_DEBUG_OPENCL,
            "[default_process_tiling_opencl_ptp] [%s] couldn't run process_cl() for "
-           "module '%s%s' in tiling mode: %s",
+           "module '%s%s' in tiling mode:%s %s",
            dt_dev_pixelpipe_type_to_str(piece->pipe->type), self->op, dt_iop_get_instance_id(self),
-           cl_errstr(err));
+           (pinning_error) ? " pinning problem" : "", cl_errstr(err));
 
+  if(pinning_error) darktable.opencl->dev[devid].pinned_error = TRUE;
   return err;
 }
 
@@ -1446,6 +1657,10 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
   size_t cltile_oh = 0;
   size_t cltile_iw = 0;
   size_t cltile_ih = 0;
+  cl_mem pinned_input = NULL;
+  cl_mem pinned_output = NULL;
+  void *input_buffer = NULL;
+  void *output_buffer = NULL;
 
   dt_iop_buffer_dsc_t dsc;
   self->output_format(self, piece->pipe, piece, &dsc);
@@ -1472,9 +1687,19 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
   if(tiling.factor_cl < 0) tiling.factor_cl = tiling.factor;
   if(tiling.maxbuf_cl < 0) tiling.maxbuf_cl = tiling.maxbuf;
 
+  /* shall we use pinned memory transfers? */
+  gboolean use_pinned_memory = dt_opencl_use_pinned_memory(devid);
+
+  /* If using pinned transfer on devices with dedicated GPU mem there is an additional
+     mem pressure as they will allocate also on device as cache for performance
+  */
+  const float pinned_buffer_overhead = use_pinned_memory && !dt_opencl_unified_memory(devid) ? 2.0f : 0.0f;
+  // avoid problems when pinned buffer size gets too close to max_mem_alloc size
+  const float pinned_buffer_slack = use_pinned_memory ? 0.85f : 1.0f;
   const float available = (float)dt_opencl_get_device_available(devid);
-  const float factor = fmaxf(tiling.factor_cl - 1.0f, 1.0f);
-  const float singlebuffer = fmaxf((available - tiling.overhead) / factor, 0.0f);
+  const float factor = fmaxf(tiling.factor_cl + pinned_buffer_overhead, 1.0f);
+  const float singlebuffer = fminf(fmaxf((available - tiling.overhead) / factor, 0.0f),
+                                  pinned_buffer_slack * (float)(dt_opencl_get_device_memalloc(devid)));
   const float maxbuf = fmaxf(tiling.maxbuf_cl, 1.0f);
 
   int width = MIN(MAX(roi_in->width, roi_out->width), darktable.opencl->dev[devid].max_image_width);
@@ -1542,7 +1767,7 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
                   : 1;
 
   /* sanity check: don't run wild on too many tiles */
-  if(tiles_x * tiles_y > _maximum_number_tiles_cl(devid, FALSE))
+  if(tiles_x * tiles_y > _maximum_number_tiles())
   {
     dt_print(DT_DEBUG_TILING,
              "[default_process_tiling_cl_roi] [%s] aborted tiling for module '%s%s'. too many tiles: %dx%d",
@@ -1559,13 +1784,47 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
       roi_out->height % tiles_y == 0 ? roi_out->height / tiles_y : roi_out->height / tiles_y + 1, align);
 
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_TILING,
-                        "  *tiled* roi", piece->pipe, piece->module, devid, roi_in, roi_out,
-                        "%dx%d tiles, size=%dx%d",
-                        tiles_x, tiles_y, tile_wd, tile_ht);
+                        "process *tiled* roi", piece->pipe, piece->module, devid, roi_in, roi_out,
+                        "%dx%d tiles%s, size=%dx%d",
+                        tiles_x, tiles_y, (use_pinned_memory) ? ", pinned" : "", tile_wd, tile_ht);
   /* store processed_maximum to be re-used and aggregated */
   dt_aligned_pixel_t processed_maximum_saved;
   dt_aligned_pixel_t processed_maximum_new = { 1.0f, 1.0f, 1.0f, 1.0f };
   for_four_channels(k) processed_maximum_saved[k] = piece->pipe->dsc.processed_maximum[k];
+
+  /* reserve pinned input and output memory for host<->device data transfer */
+  if(use_pinned_memory)
+  {
+    const size_t bsize = (size_t)width * height * in_bpp;
+    pinned_input = dt_opencl_alloc_device_buffer_with_flags(devid, bsize, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR);
+    if(pinned_input)
+      input_buffer = dt_opencl_map_buffer(devid, pinned_input, TRUE, CL_MAP_WRITE, 0, bsize);
+    if(input_buffer == NULL)
+    {
+      dt_print(DT_DEBUG_OPENCL | DT_DEBUG_TILING,
+               "[default_process_tiling_cl_roi] [%s] could not map pinned input buffer to host "
+               "memory for module '%s%s'",
+               dt_dev_pixelpipe_type_to_str(piece->pipe->type), self->op, dt_iop_get_instance_id(self));
+      use_pinned_memory = FALSE;
+    }
+  }
+
+  if(use_pinned_memory)
+  {
+    const size_t bsize = (size_t)width * height * out_bpp;
+    pinned_output = dt_opencl_alloc_device_buffer_with_flags(devid, bsize, CL_MEM_WRITE_ONLY | CL_MEM_ALLOC_HOST_PTR);
+    if(pinned_output)
+      output_buffer = dt_opencl_map_buffer(devid, pinned_output, TRUE, CL_MAP_READ, 0, bsize);
+    if(output_buffer == NULL)
+    {
+      dt_print(DT_DEBUG_OPENCL | DT_DEBUG_TILING,
+               "[default_process_tiling_cl_roi] [%s] could not map pinned output buffer to host "
+               "memory for module '%s%s'",
+               dt_dev_pixelpipe_type_to_str(piece->pipe->type), self->op, dt_iop_get_instance_id(self));
+      use_pinned_memory = FALSE;
+    }
+  }
+
 
   /* iterate over tiles */
   piece->pipe->tiling = TRUE;
@@ -1660,21 +1919,24 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
       const int in_dy = iroi_full.y - roi_in->y;
       const int out_dx = oroi_good.x - roi_out->x;
       const int out_dy = oroi_good.y - roi_out->y;
-      const size_t ioffs = (size_t)in_dy  * ipitch + (size_t)in_dx * in_bpp;
-      const size_t ooffs = (size_t)out_dy * opitch + (size_t)out_dx * out_bpp;
+      const size_t ioffs = (size_t)(in_dy  * ipitch) + (size_t)(in_dx * in_bpp);
+      const size_t ooffs = (size_t)(out_dy * opitch) + (size_t)(out_dx * out_bpp);
 
       /* region of full input tile */
       const size_t iregion[2] = { iroi_full.width, iroi_full.height };
+
+      /* region of full output tile */
+      const size_t ofregion[2] = { oroi_full.width, oroi_full.height };
 
       /* origin and region of good part of output tile */
       const size_t oorigin[2] = { oroi_good.x - oroi_full.x, oroi_good.y - oroi_full.y };
       const size_t oregion[2] = { oroi_good.width, oroi_good.height };
 
       dt_print_pipe(DT_DEBUG_TILING,
-              "    tile", piece->pipe, piece->module, devid, &iroi_full, &oroi_full,
+              "  tile cl_roi", piece->pipe, piece->module, devid, &iroi_full, &oroi_full,
               "tile (%zu,%zu)", tx, ty);
       dt_print_pipe(DT_DEBUG_TILING | DT_DEBUG_VERBOSE,
-              "    tile", piece->pipe, piece->module, devid, &iroi_full, &oroi_full,
+             "  tile cl_roi", piece->pipe, piece->module, devid, &iroi_full, &oroi_full,
               "tile (%zu,%zu)  offsets=[%i,%i] delta=%i", tx, ty, out_dx, out_dy, delta);
 
       /* get opencl input and output buffers */
@@ -1700,13 +1962,29 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
         goto error;
       }
 
-      /* blocking direct memory transfer: host input image -> opencl/device tile */
-      err = dt_opencl_write_host_to_image_raw(devid, (char *)ivoid + ioffs, input, CLIMG_ORIGIN, iregion,
+      if(use_pinned_memory)
+      {
+        /* prepare pinned input tile buffer: copy part of input image */
+        DT_OMP_FOR(shared(iroi_full))
+        for(size_t j = 0; j < iroi_full.height; j++)
+          memcpy((char *)input_buffer + j * iroi_full.width * in_bpp, (char *)ivoid + ioffs + j * ipitch,
+                 (size_t)iroi_full.width * in_bpp);
+
+        /* blocking memory transfer: pinned host input buffer -> opencl/device tile */
+        err = dt_opencl_write_host_to_image_raw(devid, (char *)input_buffer, input, CLIMG_ORIGIN, iregion,
+                                                 (size_t)iroi_full.width * in_bpp, TRUE);
+        if(err != CL_SUCCESS) use_pinned_memory = FALSE;
+      }
+      else
+      {
+        /* blocking direct memory transfer: host input image -> opencl/device tile */
+        err = dt_opencl_write_host_to_image_raw(devid, (char *)ivoid + ioffs, input, CLIMG_ORIGIN, iregion,
                                                  ipitch, TRUE);
+      }
       if(err != CL_SUCCESS) goto error;
 
       /* take original processed_maximum as starting point */
-      for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
+      for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
 
       dt_dev_prepare_piece_cfa(piece, &iroi_full);
       /* call process_cl of module */
@@ -1717,27 +1995,51 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
       /* aggregate resulting processed_maximum */
       /* TODO: check if there really can be differences between tiles and take
                appropriate action (calculate minimum, maximum, average, ...?) */
-      for_four_channels(k)
+      for(int k = 0; k < 4; k++)
       {
         if(tx + ty > 0 && fabs(processed_maximum_new[k] - piece->pipe->dsc.processed_maximum[k]) > 1.0e-6f)
           dt_print(DT_DEBUG_TILING,
                    "[default_process_tiling_cl_roi] [%s] processed_maximum[%d] "
                    "differs between tiles in module '%s%s'",
-                   dt_dev_pixelpipe_type_to_str(piece->pipe->type), (int)k, self->op, dt_iop_get_instance_id(self));
+                   dt_dev_pixelpipe_type_to_str(piece->pipe->type), k, self->op, dt_iop_get_instance_id(self));
         processed_maximum_new[k] = piece->pipe->dsc.processed_maximum[k];
       }
 
-      /* blocking direct memory transfer: good part of opencl/device tile -> host output image */
-      err = dt_opencl_read_host_from_image_raw(devid, (char *)ovoid + ooffs, output, oorigin, oregion,
+      if(use_pinned_memory)
+      {
+        /* blocking memory transfer: complete opencl/device tile -> pinned host output buffer */
+        err = dt_opencl_read_host_from_image_raw(devid, (char *)output_buffer, output, CLIMG_ORIGIN, ofregion,
+                                                  (size_t)oroi_full.width * out_bpp, TRUE);
+        if(err != CL_SUCCESS)
+        {
+          use_pinned_memory = FALSE;
+          goto error;
+        }
+        /* copy "good" part of tile from pinned output buffer to output image */
+        DT_OMP_FOR(shared(oroi_full, oorigin, oregion))
+        for(size_t j = 0; j < oregion[1]; j++)
+          memcpy((char *)ovoid + ooffs + j * opitch,
+                 (char *)output_buffer + ((j + oorigin[1]) * oroi_full.width + oorigin[0]) * out_bpp,
+                 (size_t)oregion[0] * out_bpp);
+      }
+      else
+      {
+        /* blocking direct memory transfer: good part of opencl/device tile -> host output image */
+        err = dt_opencl_read_host_from_image_raw(devid, (char *)ovoid + ooffs, output, oorigin, oregion,
                                                   opitch, TRUE);
-      if(err != CL_SUCCESS) goto error;
+        if(err != CL_SUCCESS) goto error;
+      }
 
       /* block until opencl queue has finished to free all used event handlers */
       dt_opencl_finish_sync_pipe(devid, piece->pipe->type);
     }
   }
   /* copy back final processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
+  for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
+  if(input_buffer != NULL) dt_opencl_unmap_mem_object(devid, pinned_input, input_buffer);
+  dt_opencl_release_mem_object(pinned_input);
+  if(output_buffer != NULL) dt_opencl_unmap_mem_object(devid, pinned_output, output_buffer);
+  dt_opencl_release_mem_object(pinned_output);
   dt_opencl_release_mem_object(input);
   dt_opencl_release_mem_object(output);
   piece->pipe->tiling = FALSE;
@@ -1745,14 +2047,21 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
 
 error:
   /* copy back stored processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
+  for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
+  if(input_buffer != NULL) dt_opencl_unmap_mem_object(devid, pinned_input, input_buffer);
+  dt_opencl_release_mem_object(pinned_input);
+  if(output_buffer != NULL) dt_opencl_unmap_mem_object(devid, pinned_output, output_buffer);
+  dt_opencl_release_mem_object(pinned_output);
   dt_opencl_release_mem_object(input);
   dt_opencl_release_mem_object(output);
   piece->pipe->tiling = FALSE;
+  const gboolean pinning_error = (use_pinned_memory == FALSE) && dt_opencl_use_pinned_memory(devid);
   dt_print_pipe(DT_DEBUG_OPENCL | DT_DEBUG_TILING,
            "default tiling_cl_roi error", piece->pipe, piece->module, devid, roi_in, roi_out,
-           "error=%s", cl_errstr(err));
+           "%serror=%s",
+           (pinning_error) ? "pinning problem " : "", cl_errstr(err));
 
+  if(pinning_error) darktable.opencl->dev[devid].pinned_error = TRUE;
   return err;
 }
 
@@ -1775,111 +2084,6 @@ int default_process_tiling_cl(dt_iop_module_t *self,
     return _default_process_tiling_cl_ptp(self, piece, ivoid, ovoid, roi_in, roi_out, in_bpp);
 }
 
-int process_tiling_cl_fast(dt_dev_pixelpipe_iop_t *piece,
-                           void *cl_in,
-                           void *cl_out,
-                           const dt_iop_roi_t *roi,
-                           const int ibpp,
-                           const int obpp,
-                           const dt_develop_tiling_t *tiling)
-{
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-  dt_iop_module_t *module = piece->module;
-  const int devid = pipe->devid;
-  const int width = roi->width;
-  const int height = roi->height;
-  const int aligner = _align_up(tiling->align, dt_opencl_tiling_align(devid));
-  const int border = tiling->overlap;
-  const int64_t overhead = tiling->overhead;
-  const int64_t allmem = dt_opencl_get_device_available(devid);
-  const int64_t avail = allmem - (int64_t)(ibpp + obpp)*width*height - overhead;
-
-  const int64_t per_line = (ibpp + obpp) * width * tiling->factor;
-  const int tile_height = MIN(_align_up((int)(avail / per_line), aligner), height);
-  const int valid_rows = tile_height - 2*border;
-  // a single tile covers the whole image and needs no border rows
-  if(valid_rows < 1 && tile_height < height) // see dt_opencl_image_fits_device()
-    return DT_OPENCL_PROCESS_CL;
-
-  // the first and the last tile end at the image, where they need no border
-  const int num_tiles = tile_height >= height ? 1 : (height - 2*border + valid_rows - 1) / valid_rows;
-  dt_print_pipe(DT_DEBUG_TILING,
-    "  fast tiling", pipe, module, devid, roi, NULL,
-    "tavail=%dMB tiles=%d validrows=%d border=%d perline=%dKB",
-    (int)(avail/DT_MEGA), num_tiles, valid_rows, border, (int)(per_line / 1024));
-
-  cl_int err = CL_SUCCESS;
-  cl_mem t_in = dt_opencl_alloc_device(devid, width, tile_height, ibpp);
-  cl_mem t_out = dt_opencl_alloc_device(devid, width, tile_height, obpp);
-  if(!t_in || !t_out)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto finish;
-  }
-
-  dt_aligned_pixel_t processed_maximum_saved;
-  for_four_channels(k) processed_maximum_saved[k] = piece->pipe->dsc.processed_maximum[k];
-  dt_aligned_pixel_t processed_maximum_new = { 1.0f, 1.0f, 1.0f, 1.0f };
-
-  int group = 0;
-  for(int tile_nr = 0; tile_nr < num_tiles; tile_nr++)
-  {
-    // every tile has the height of t_in and t_out, so the last one starts
-    // earlier. A shorter tile leaves rows of the previous tile below its
-    // roi, which kernels reading past the roi through a clamping sampler
-    // took for the bottom of the image
-    const int first_in = CLAMP(group - border, 0, height - tile_height);
-    const int last_in = first_in + tile_height;
-    const int t_rows = tile_height;
-    const int first_out = group - first_in;
-    const int last_out = last_in >= height ? height : last_in - border;
-    const int out_height = last_out - group;
-
-    if(out_height > 0)
-    {
-      /* roi_in and roi_out for process_cl on subbuffer */
-      const dt_iop_roi_t troi = { roi->x, roi->y + first_in, width, t_rows, roi->scale };
-      dt_dev_prepare_piece_cfa(piece, &troi);
-      for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
-
-      dt_print_pipe(DT_DEBUG_OPENCL | DT_DEBUG_TILING | DT_DEBUG_VERBOSE,
-        "    tile", pipe, module, devid, &troi, NULL,
-        "tile=%.3d/%.3d, group=%.5d first=%.5d last=%.5d rows=%.4d",
-        tile_nr, num_tiles, group, first_in, last_in, t_rows);
-      const size_t insrc[2]  = { 0, first_in };
-      const size_t iarea[2]  = { width, t_rows };
-      err = dt_opencl_enqueue_copy_image(devid, (cl_mem)cl_in, t_in, insrc, CLIMG_ORIGIN, iarea);
-      if(err != CL_SUCCESS) goto finish;
-
-      err = module->process_cl(module, piece, t_in, t_out, &troi, &troi);
-      if(err != CL_SUCCESS) goto finish;
-
-      for_four_channels(k)
-      {
-        if(tile_nr > 0 && fabs(processed_maximum_new[k] - piece->pipe->dsc.processed_maximum[k]) > 1.0e-6f)
-          dt_print_pipe(DT_DEBUG_OPENCL | DT_DEBUG_TILING,
-            "changed procmax", pipe, module, devid, NULL, NULL,
-            "tile=%d channel=%d procmax=%.3f", tile_nr, (int)k, piece->pipe->dsc.processed_maximum[k]);
-        processed_maximum_new[k] = piece->pipe->dsc.processed_maximum[k];
-      }
-
-      const size_t tsrc[2]   = { 0, first_out };
-      const size_t odest[2]  = { 0, group };
-      const size_t oarea[2]  = { width, out_height };
-      err = dt_opencl_enqueue_copy_image(devid, t_out, (cl_mem)cl_out, tsrc, odest, oarea);
-      if(err != CL_SUCCESS) goto finish;
-    }
-    group = last_out;
-  }
-  for_four_channels(k)
-    pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
-
-finish:
-  dt_opencl_release_mem_object(t_in);
-  dt_opencl_release_mem_object(t_out);
-  return err;
-}
-
 #else
 int default_process_tiling_cl(dt_iop_module_t *self,
                               dt_dev_pixelpipe_iop_t *piece,
@@ -1888,17 +2092,6 @@ int default_process_tiling_cl(dt_iop_module_t *self,
                               const dt_iop_roi_t *const roi_in,
                               const dt_iop_roi_t *const roi_out,
                               const int in_bpp)
-{
-  return DT_OPENCL_DEFAULT_ERROR;
-}
-
-int process_tiling_cl_fast(dt_dev_pixelpipe_iop_t *piece,
-                        void *cl_in,
-                        void *cl_out,
-                        const dt_iop_roi_t *roi,
-                        const int ibpp,
-                        const int obpp,
-                        const dt_develop_tiling_t *tiling)
 {
   return DT_OPENCL_DEFAULT_ERROR;
 }

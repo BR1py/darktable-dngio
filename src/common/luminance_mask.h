@@ -1,7 +1,7 @@
 
 /*
     This file is part of darktable,
-    Copyright (C) 2019-2026 darktable developers.
+    Copyright (C) 2019-2023 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -17,6 +17,7 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <assert.h>
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -31,6 +32,9 @@
  * Consider including that at the beginning of a *.c file where you use this
  * header (provided the rest of the code complies).
  **/
+
+
+#define MIN_FLOAT exp2f(-16.0f)
 
 
 typedef enum dt_iop_luminance_mask_method_t
@@ -184,9 +188,8 @@ static void pixel_rgb_norm_power(const float *const restrict image,
     numerator += RGB_cubic;
     denominator += RGB_square;
   }
-  const float lum = denominator != 0.0f ? exposure_boost * numerator / denominator : 0.0f;
 
-  luminance[k / 4] = linear_contrast(lum, fulcrum, contrast_boost);
+  luminance[k / 4] = linear_contrast(exposure_boost * numerator / denominator, fulcrum, contrast_boost);
 }
 
 DT_OMP_DECLARE_SIMD(aligned(image, luminance:64) uniform(image, luminance))
@@ -207,7 +210,7 @@ static void pixel_rgb_geomean(const float *const restrict image,
     lum *= fabsf(image[k + c]);
   }
 
-  luminance[k / 4] = linear_contrast(exposure_boost * cbrtf(lum), fulcrum, contrast_boost);
+  luminance[k / 4] = linear_contrast(exposure_boost * powf(lum, 1.0f / 3.0f), fulcrum, contrast_boost);
 }
 
 
@@ -219,7 +222,7 @@ static void pixel_rgb_geomean(const float *const restrict image,
     {                                                                     \
       _Pragma ("omp parallel for simd default(none) schedule(static)      \
       dt_omp_firstprivate(num_elem, in, out, exposure_boost, fulcrum, contrast_boost)\
-      aligned(in, out:64) num_threads(darktable.num_openmp_threads)" )    \
+      aligned(in, out:64)" )                                              \
       for(size_t k = 0; k < num_elem; k += 4)                             \
       {                                                                   \
         fn(in, out, k, exposure_boost, fulcrum, contrast_boost);          \

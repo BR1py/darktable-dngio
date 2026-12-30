@@ -4,15 +4,6 @@ on:
   schedule:
     - cron: "0 0 * * *"
   workflow_dispatch:
-    inputs:
-      run_macos:
-        description: Run the macOS packaging job
-        type: boolean
-        default: false
-      publish_release:
-        description: Publish the packages as a GitHub prerelease
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -98,8 +89,6 @@ jobs:
             libsecret-1-dev \
             libsqlite3-dev \
             libtiff5-dev \
-            libwayland-bin \
-            libwayland-dev \
             libwebp-dev \
             libx11-dev \
             libxml2-dev \
@@ -139,7 +128,7 @@ jobs:
             libxfixes-dev
       - name: Build and install fresh libheif with built-in decoders
         run: |
-          git clone --branch v1.23.7 --depth 1 https://github.com/strukturag/libheif src-libheif
+          git clone --branch v1.23.5 --depth 1 https://github.com/strukturag/libheif src-libheif
           cd src-libheif
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -235,7 +224,6 @@ jobs:
       CMAKE_BUILD_TYPE: ${{ matrix.btype }}
       TARGET: ${{ matrix.target }}
       GENERATOR: ${{ matrix.generator }}
-      DNGIO_CI: ${{ github.repository == 'BR1py/darktable-dngio' && matrix.msystem == 'UCRT64' }}
     steps:
       - uses: msys2/setup-msys2@v2
         with:
@@ -252,7 +240,7 @@ jobs:
             python-jsonschema:p
             curl:p
             drmingw:p
-            cc-libs:p
+            gcc-libs:p
             gettext:p
             gmic:p
             graphicsmagick:p
@@ -288,7 +276,6 @@ jobs:
             zlib:p
           update: true
       - name: Build and install the latest compatible version of exiv2
-        if: env.DNGIO_CI != 'true'
         run: |
           git clone --branch v0.27.7 --depth 1 https://github.com/Exiv2/exiv2 src-exiv2
           cd src-exiv2
@@ -318,21 +305,6 @@ jobs:
           git config submodule.src/tests/integration.update none
           git submodule update
           popd
-      - name: Check out libdngio 1.0.0
-        if: env.DNGIO_CI == 'true'
-        uses: actions/checkout@v7
-        with:
-          repository: BR1py/libdngio
-          ref: v1.0.0
-          path: libdngio
-          token: ${{ secrets.LIBDNGIO_READ_TOKEN || github.token }}
-          persist-credentials: false
-      - name: Install DNGIO test dependencies
-        if: env.DNGIO_CI == 'true'
-        run: |
-          # libdngio requires Exiv2 0.28 or later.
-          pacboy --noconfirm -S --needed exiv2:p python-pillow:p
-          "$(cygpath -u "$ChocolateyInstall")/bin/choco.exe" install exiftool --yes --no-progress
       - name: Update Lensfun data
         run: |
           lensfun-update-data
@@ -341,9 +313,6 @@ jobs:
           cmake -E make_directory "${BUILD_DIR}"
           cmake -E make_directory "${INSTALL_PREFIX}"
           $(cygpath ${SRC_DIR})/.ci/ci-script.sh
-      - name: Run DNGIO tests
-        if: env.DNGIO_CI == 'true'
-        run: bash "$(cygpath "$SRC_DIR")/.ci/dngio-tests.sh"
       - name: Create multi-resolution icon file
         run: |
           # Create multi-resolution .ico file expected by the .iss script for use as setup file icon.
@@ -371,7 +340,7 @@ jobs:
           retention-days: 1
 
   macOS:
-    if: github.repository == 'darktable-org/darktable' || (github.event_name == 'workflow_dispatch' && inputs.run_macos)
+    if: github.repository == 'darktable-org/darktable' || github.event_name == 'workflow_dispatch'
     name: Nightly darktable macOS
     runs-on: ${{ matrix.build.os }}
     strategy:
@@ -454,7 +423,6 @@ jobs:
           retention-days: 1
 
   upload_to_release:
-    if: github.event_name != 'workflow_dispatch' || inputs.publish_release
     permissions:
       # We need write permission to update the nightly tag
       contents: write
@@ -499,7 +467,7 @@ jobs:
         with:
           allowUpdates: true     # required to allow nightly release updates
           removeArtifacts: true  # we don't want to pile up old artifacts in the nightly release
-          tag: ${{ github.ref_name == 'master' && 'nightly' || (startsWith(github.ref, 'refs/tags/') && github.ref_name || format('nightly_{0}', github.ref_name)) }}
+          tag: ${{ github.ref_name == 'master' && 'nightly' || github.ref_name }}
           prerelease: true
           # We don't want a stable release that is in the process of being prepared
           # and not yet ready for publication to be visible
@@ -511,7 +479,7 @@ jobs:
 
             You can use this if you want to try new features without waiting for releases. From time to time, in development builds, old difficult-to-reproduce bugs are fixed, but it is also true that in the development process with the introduction of new complex code, the stability of the program may suffer compared to official releases, so **use it with caution**!
 
-            Also, new versions can make changes to the database schema, so it's best to run them with a separate library. We recommended to separate your stable installation from the nightly, see our [guide](https://docs.darktable.org/usermanual/development/en/special-topics/test-environment/) in the manual. 
+            Also, new versions can make changes to the database schema, so it's best to run them with a separate library.
 
             The `*-x86_64.AppImage` package is compatible with distribution releases that have glibc version 2.35 or higher. For example, if we consider some popular distributions, Ubuntu 22.04, Debian 12, Fedora 36 and newer releases are compatible. The `*-aarch64.AppImage` package requires glibc 2.39 or higher (e.g. Ubuntu 24.04, Debian 13, Fedora 40 and newer).
 

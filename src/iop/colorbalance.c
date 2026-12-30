@@ -39,6 +39,9 @@ http://www.youtube.com/watch?v=JVoUgR6bhBc
 
 #include <stdlib.h>
 
+// uncomment the following line to test auto-vectorized code on a system which supports SSE
+//#undef __SSE2__
+
 // these are not in a state to be useful. but they look nice. too bad i couldn't map the enhanced mode with
 // negative values to the wheels :(
 //#define SHOW_COLOR_WHEELS
@@ -395,7 +398,8 @@ static void _process_legacy(const dt_aligned_pixel_t in,
   }
 }
 
-static inline void _apply_lgg(dt_aligned_pixel_t rgb,
+#ifndef __SSE2__
+static void _apply_lgg(dt_aligned_pixel_t rgb,
                        const dt_aligned_pixel_t lift,
                        const dt_aligned_pixel_t gamma_inv,
                        const dt_aligned_pixel_t gain)
@@ -412,6 +416,7 @@ static inline void _apply_lgg(dt_aligned_pixel_t rgb,
   dt_vector_max(rgb, rgb, zero);	// clip away negatives
   dt_vector_powf(rgb, gamma_inv, rgb);
 }
+#endif
 
 static void _process_lgg(const dt_aligned_pixel_t in,
                          dt_aligned_pixel_t out,
@@ -427,7 +432,61 @@ static void _process_lgg(const dt_aligned_pixel_t in,
   const int run_saturation = fabsf(saturation - 1.0f) > 1e-6;
   const int run_saturation_out = fabsf(saturation_out - 1.0f) > 1e-6;
   const int run_contrast = fabsf(contrast_power[0] - 1.0f) > 1e-6;
+#ifdef __SSE2__
+  const __m128 mm_zero = _mm_setzero_ps();
+  const __m128 mm_one = _mm_set1_ps(1.0);
+  const __m128 gamma_inv_RGB = _mm_set1_ps(1.0f/2.2f);
+  const __m128 lift = _mm_load_ps(lift_);
+  const __m128 gamma_inv = _mm_load_ps(gamma_inv_);
+  const __m128 gain = _mm_load_ps(gain_);
+  const __m128 contrast = _mm_load_ps(contrast_power);
+  for(size_t k = 0; k < npixels; k++)
+  {
+    // transform the pixel to sRGB:
+    // Lab -> XYZ
+    __m128 XYZ = dt_Lab_to_XYZ_sse2(_mm_load_ps(in + 4*k));
+    // XYZ -> sRGB
+    __m128 rgb = dt_XYZ_to_prophotoRGB_sse2(XYZ);
 
+    __m128 luma;
+
+    // adjust main saturation input
+    if(run_saturation)
+    {
+      luma = _mm_set1_ps(XYZ[1]); // the Y channel is the relative luminance
+      rgb = luma + saturation * (rgb - luma);
+    }
+
+    // RGB gamma adjustment
+    rgb = _mm_pow_ps(_mm_max_ps(rgb, mm_zero), gamma_inv_RGB);
+
+    // regular lift gamma gain
+    rgb = ((rgb - mm_one) * lift + mm_one) * gain;
+    rgb = _mm_max_ps(rgb, mm_zero);
+    rgb = _mm_pow_ps(rgb, gamma_inv);
+
+    // adjust main saturation output
+    if(run_saturation_out)
+    {
+      XYZ = dt_prophotoRGB_to_XYZ_sse2(rgb);
+      luma = _mm_set1_ps(XYZ[1]); // the Y channel is the relative luminance
+      rgb = luma + saturation_out * (rgb - luma);
+    }
+
+    // fulcrum contrast
+    if(run_contrast)
+    {
+      rgb = _mm_max_ps(rgb, mm_zero);
+      rgb = _mm_pow_ps(rgb / grey, contrast) * grey;
+    }
+
+    // transform the result back to Lab
+    // sRGB -> XYZ
+    XYZ = dt_prophotoRGB_to_XYZ_sse2(rgb);
+    // XYZ -> Lab
+    _mm_stream_ps(out + 4*k, dt_XYZ_to_Lab_sse2(XYZ));
+  }
+#else
   if(!run_saturation && !run_saturation_out && !run_contrast)
   {
     // fully neutral settings, only apply the curves
@@ -484,6 +543,7 @@ static void _process_lgg(const dt_aligned_pixel_t in,
     dt_prophotorgb_to_Lab(rgb, res);
     copy_pixel_nontemporal(out + 4*k, res);
   }
+#endif /* __SSE2__ */
 }
 
 static void _process_sop(const dt_aligned_pixel_t in,
@@ -501,7 +561,58 @@ static void _process_sop(const dt_aligned_pixel_t in,
   const int run_saturation = fabsf(saturation - 1.0f) > 1e-6;
   const int run_saturation_out = fabsf(saturation_out - 1.0f) > 1e-6;
   const int run_contrast = fabsf(contrast_amt - 1.0f) > 1e-6;
+#ifdef __SSE2__
+  const __m128 mm_zero = _mm_setzero_ps();
+  const __m128 lift4 = _mm_load_ps(lift);
+  const __m128 gamma4 = _mm_load_ps(gamma);
+  const __m128 gain4 = _mm_load_ps(gain);
+  const __m128 contrast = _mm_load_ps(contrast_power);
+  for(size_t k = 0; k < npixels; k++)
+  {
+    // transform the pixel to sRGB:
+    // Lab -> XYZ
+    __m128 XYZ = dt_Lab_to_XYZ_sse2(_mm_load_ps(in + 4*k));
+    // XYZ -> sRGB
+    __m128 rgb = dt_XYZ_to_prophotoRGB_sse2(XYZ);
 
+    __m128 luma;
+
+    // adjust main saturation
+    if(run_saturation)
+    {
+      luma = _mm_set1_ps(XYZ[1]); // the Y channel is the relative luminance
+      rgb = luma + saturation * (rgb - luma);
+    }
+
+    // slope offset
+    rgb = rgb * gain4 + lift4;
+
+    //power
+    rgb = _mm_max_ps(rgb, mm_zero);
+    rgb = _mm_pow_ps(rgb, gamma4);
+
+    // adjust main saturation output
+    if(run_saturation_out)
+    {
+      XYZ = dt_prophotoRGB_to_XYZ_sse2(rgb);
+      luma = _mm_set1_ps(XYZ[1]); // the Y channel is the relative luminance
+      rgb = luma + saturation_out * (rgb - luma);
+    }
+
+    // fulcrum contrast
+    if(run_contrast)
+    {
+      rgb = _mm_max_ps(rgb, mm_zero);
+      rgb = _mm_pow_ps(rgb / grey, contrast) * grey;
+    }
+
+    // transform the result back to Lab
+    // sRGB -> XYZ
+    XYZ = dt_prophotoRGB_to_XYZ_sse2(rgb);
+    // XYZ -> Lab
+    _mm_stream_ps(out + 4*k, dt_XYZ_to_Lab_sse2(XYZ));
+  }
+#else
   if(!run_saturation && !run_saturation_out && !run_contrast)
   {
     // fully neutral settings, only apply the curves
@@ -560,6 +671,7 @@ static void _process_sop(const dt_aligned_pixel_t in,
     dt_prophotorgb_to_Lab(rgb , res);
     copy_pixel_nontemporal(out + 4*k, res);
   }
+#endif /* __SSE2__ */
 }
 
 // see http://www.brucelindbloom.com/Eqn_RGB_XYZ_Matrix.html for the transformation matrices
@@ -1685,11 +1797,7 @@ static void _configure_slider_blocks(gpointer instance, dt_iop_module_t *self)
   if(old_container) gtk_widget_show(new_container);
 }
 
-static void _cycle_layout_callback(GtkGestureSingle *gesture,
-                                    gint n_press,
-                                    gdouble x,
-                                    gdouble y,
-                                    dt_iop_module_t *self)
+static gboolean _cycle_layout_callback(GtkWidget *label, GdkEventButton *event, dt_iop_module_t *self)
 {
   gchar *layout = dt_conf_get_string("plugins/darkroom/colorbalance/layout");
 
@@ -1700,6 +1808,7 @@ static void _cycle_layout_callback(GtkGestureSingle *gesture,
   g_free(layout);
 
   _configure_slider_blocks(NULL, self);
+  return TRUE;
 }
 
 #define HSL_CALLBACK(which)                                                             \
@@ -1789,7 +1898,7 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->main_label, _("click to cycle layout"));
   GtkWidget *main_label_box = gtk_event_box_new();
   gtk_container_add(GTK_CONTAINER(main_label_box), g->main_label);
-  dt_gui_connect_click(main_label_box, NULL, _cycle_layout_callback, self);
+  g_signal_connect(G_OBJECT(main_label_box), "button-release-event", G_CALLBACK(_cycle_layout_callback), self);
 
   g->main_box = gtk_event_box_new(); // is filled in _configure_slider_blocks
 

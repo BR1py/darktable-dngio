@@ -18,9 +18,104 @@
 
 #pragma once
 
-#include "common/math.h"
+#include "common/math.h" // also loads darkable.h, sse.h, <xmmintrin.h>
 #include "common/colorspaces.h"
 #include "common/dttypes.h"
+
+#ifdef __SSE2__
+static inline __m128 lab_f_inv_m(const __m128 x)
+{
+  const __m128 epsilon = _mm_set1_ps(0.20689655172413796f); // cbrtf(216.0f/24389.0f);
+  const __m128 kappa_rcp_x16 = _mm_set1_ps(16.0f * 27.0f / 24389.0f);
+  const __m128 kappa_rcp_x116 = _mm_set1_ps(116.0f * 27.0f / 24389.0f);
+
+  // x > epsilon
+  const __m128 res_big = x * x * x;
+  // x <= epsilon
+  const __m128 res_small = kappa_rcp_x116 * x - kappa_rcp_x16;
+
+  // blend results according to whether each component is > epsilon or not
+  const __m128 mask = _mm_cmpgt_ps(x, epsilon);
+  return _mm_or_ps(_mm_and_ps(mask, res_big), _mm_andnot_ps(mask, res_small));
+}
+
+/** uses D50 white point. */
+static inline __m128 dt_Lab_to_XYZ_sse2(const __m128 Lab)
+{
+  const __m128 d50 = _mm_set_ps(0.0f, 0.8249f, 1.0f, 0.9642f);
+  const __m128 coef = _mm_set_ps(0.0f, -1.0f / 200.0f, 1.0f / 116.0f, 1.0f / 500.0f);
+  const __m128 offset = _mm_set1_ps(0.137931034f);
+
+  // last component ins shuffle taken from 1st component of Lab to make sure it is not nan, so it will become
+  // 0.0f in f
+  const __m128 f = _mm_shuffle_ps(Lab, Lab, _MM_SHUFFLE(0, 2, 0, 1)) * coef;
+
+  return d50 * lab_f_inv_m(f + _mm_shuffle_ps(f, f, _MM_SHUFFLE(1, 1, 3, 1)) + offset);
+}
+
+static inline __m128 lab_f_m_sse2(const __m128 x)
+{
+  const __m128 epsilon = _mm_set1_ps(216.0f / 24389.0f);
+  const __m128 kappa = _mm_set1_ps(24389.0f / 27.0f);
+
+  // calculate as if x > epsilon : result = cbrtf(x)
+  // approximate cbrtf(x):
+  const __m128 a = _mm_castsi128_ps(
+      _mm_add_epi32(_mm_cvtps_epi32(_mm_div_ps(_mm_cvtepi32_ps(_mm_castps_si128(x)), _mm_set1_ps(3.0f))),
+                    _mm_set1_epi32(709921077)));
+  const __m128 a3 = a * a * a;
+  const __m128 res_big = a * (a3 + x + x) / (a3 + a3 + x);
+
+  // calculate as if x <= epsilon : result = (kappa*x+16)/116
+  const __m128 res_small = (kappa * x + _mm_set1_ps(16.0f)) / _mm_set1_ps(116.0f);
+
+  // blend results according to whether each component is > epsilon or not
+  const __m128 mask = _mm_cmpgt_ps(x, epsilon);
+  return _mm_or_ps(_mm_and_ps(mask, res_big), _mm_andnot_ps(mask, res_small));
+}
+
+/** uses D50 white point. */
+static inline __m128 dt_XYZ_to_Lab_sse2(const __m128 XYZ)
+{
+  const __m128 d50 = _mm_set_ps(1.0f, 1.0f / 0.8249f, 1.0f, 1.0f / 0.9642f);
+  const __m128 coef = _mm_set_ps(0.0f, 200.0f, 500.0f, 116.0f);
+  const __m128 f = lab_f_m_sse2(XYZ * d50);
+  // because d50_inv.z is 0.0f, lab_f(0) == 16/116, so Lab[0] = 116*f[0] - 16 equal to 116*(f[0]-f[3])
+  return coef * (_mm_shuffle_ps(f, f, _MM_SHUFFLE(3, 1, 0, 1)) - _mm_shuffle_ps(f, f, _MM_SHUFFLE(3, 2, 1, 3)));
+}
+
+/** uses D50 white point. */
+// see http://www.brucelindbloom.com/Eqn_RGB_XYZ_Matrix.html for the transformation matrices
+static inline __m128 dt_XYZ_to_prophotoRGB_sse2(__m128 XYZ)
+{
+  // XYZ -> prophotoRGB matrix, D50
+  const __m128 xyz_to_rgb_0 = _mm_setr_ps( 1.3459433f, -0.5445989f, 0.0000000f, 0.0f);
+  const __m128 xyz_to_rgb_1 = _mm_setr_ps(-0.2556075f,  1.5081673f, 0.0000000f, 0.0f);
+  const __m128 xyz_to_rgb_2 = _mm_setr_ps(-0.0511118f,  0.0205351f,  1.2118128f, 0.0f);
+
+  __m128 rgb
+      = xyz_to_rgb_0 * _mm_shuffle_ps(XYZ, XYZ, _MM_SHUFFLE(0, 0, 0, 0)) +
+        xyz_to_rgb_1 * _mm_shuffle_ps(XYZ, XYZ, _MM_SHUFFLE(1, 1, 1, 1)) +
+        xyz_to_rgb_2 * _mm_shuffle_ps(XYZ, XYZ, _MM_SHUFFLE(2, 2, 2, 2));
+  return rgb;
+}
+
+/** uses D50 white point. */
+// see http://www.brucelindbloom.com/Eqn_RGB_XYZ_Matrix.html for the transformation matrices
+static inline __m128 dt_prophotoRGB_to_XYZ_sse2(__m128 rgb)
+{
+  // prophotoRGB -> XYZ matrix, D50
+  const __m128 rgb_to_xyz_0 = _mm_setr_ps(0.7976749f, 0.2880402f, 0.0000000f, 0.0f);
+  const __m128 rgb_to_xyz_1 = _mm_setr_ps(0.1351917f, 0.7118741f, 0.0000000f, 0.0f);
+  const __m128 rgb_to_xyz_2 = _mm_setr_ps(0.0313534f, 0.0000857f, 0.8252100f, 0.0f);
+
+  __m128 XYZ
+      = rgb_to_xyz_0 * _mm_shuffle_ps(rgb, rgb, _MM_SHUFFLE(0, 0, 0, 0)) +
+        rgb_to_xyz_1 * _mm_shuffle_ps(rgb, rgb, _MM_SHUFFLE(1, 1, 1, 1)) +
+        rgb_to_xyz_2 * _mm_shuffle_ps(rgb, rgb, _MM_SHUFFLE(2, 2, 2, 2));
+  return XYZ;
+}
+#endif
 
 DT_OMP_DECLARE_SIMD(aligned(in,out : 16) aligned(matrix : 64))
 static inline void dt_apply_transposed_color_matrix(const dt_aligned_pixel_t in, const dt_colormatrix_t matrix,
@@ -58,7 +153,7 @@ static inline void dt_XYZ_to_Lab(const dt_aligned_pixel_t XYZ, dt_aligned_pixel_
   for_each_channel(i)
   {
     const float x = XYZ[i] * d50_inv[i];
-    f[i] = x > epsilon ? cbrtf(x) : (kappa * x + 16.0f) * (1.0f / 116.0f);
+    f[i] = x > epsilon ? cbrtf(x) : (kappa * x + 16.0f) / 116.0f;
   }
 //  Lab[0] = 116.0f * f[1] - 16.0f;
 //  Lab[1] = 500.0f * (f[0] - f[1]);
@@ -88,8 +183,8 @@ DT_OMP_DECLARE_SIMD(simdlen(4))
 static inline float lab_f_inv(const float x)
 {
   const float epsilon = 0.20689655172413796f; // cbrtf(216.0f/24389.0f);
-  const float ikappa = 0x1.22354Ep-10; // 27.0f / 24389.0f;
-  return (x > epsilon) ? x * x * x : (116.0f * x - 16.0f) * ikappa;
+  const float kappa = 24389.0f / 27.0f;
+  return (x > epsilon) ? x * x * x : (116.0f * x - 16.0f) / kappa;
 }
 
 /** uses D50 white point. */
@@ -154,7 +249,7 @@ static inline void dt_D65_XYZ_to_xyY(const dt_aligned_pixel_t sXYZ, dt_aligned_p
   dt_aligned_pixel_t XYZ;
   dt_vector_max(XYZ, sXYZ, zero);
 
-  const float sum = sum3f(XYZ);
+  const float sum = XYZ[0] + XYZ[1] + XYZ[2];
   xyY[0] = (sum > 0.0f) ? XYZ[0] / sum : (float)D65xyY.x;
   xyY[1] = (sum > 0.0f) ? XYZ[1] / sum : (float)D65xyY.y;
   xyY[2] = XYZ[1];
@@ -167,7 +262,7 @@ static inline void dt_D50_XYZ_to_xyY(const dt_aligned_pixel_t sXYZ, dt_aligned_p
   dt_aligned_pixel_t XYZ;
   dt_vector_max(XYZ, sXYZ, zero);
 
-  const float sum = sum3f(XYZ);
+  const float sum = XYZ[0] + XYZ[1] + XYZ[2];
   xyY[0] = (sum > 0.0f) ? XYZ[0] / sum : D50xyY.x;
   xyY[1] = (sum > 0.0f) ? XYZ[1] / sum : D50xyY.y;
   xyY[2] = XYZ[1];
@@ -233,7 +328,7 @@ static inline void dt_xyY_to_Luv(const dt_aligned_pixel_t xyY, dt_aligned_pixel_
 static inline void dt_Luv_to_Lch(const dt_aligned_pixel_t Luv, dt_aligned_pixel_t Lch)
 {
   Lch[0] = Luv[0];                 // L stays L
-  Lch[1] = dt_fast_hypotf(Luv[2], Luv[1]); // chroma radius
+  Lch[1] = hypotf(Luv[2], Luv[1]); // chroma radius
   Lch[2] = atan2f(Luv[2], Luv[1]); // hue angle
   Lch[2] = (Lch[2] < 0.f) ? DT_2PI_F + Lch[2] : Lch[2]; // ensure angle is positive modulo 2 pi
 }
@@ -276,7 +371,7 @@ static inline void dt_Luv_to_xyY(const dt_aligned_pixel_t Luv, dt_aligned_pixel_
 
   // We assume Yn == 1 == peak luminance
   static const float threshold = 8.0f;
-  uvY[2] = (Luv[0] <= threshold) ? Luv[0] * cbf(3.f / 29.f) : cbf((Luv[0] + 16.f) * (1.f / 116.f));
+  uvY[2] = (Luv[0] <= threshold) ? Luv[0] * cbf(3.f / 29.f) : cbf((Luv[0] + 16.f) / 116.f);
 
   static const float D50[2] DT_ALIGNED_PIXEL = { 0.20915914598542354f, 0.488075320769787f };
   uvY[0] = Luv[1] / (Luv[0] * 13.f) + D50[0];  // u' = u* / 13 L + u_n
@@ -528,10 +623,8 @@ static inline float _dt_RGB_2_Hue(const dt_aligned_pixel_t RGB, const float max,
 
   hue /= 6.0f;
 
-  // restrict to [0, 1), handling hue < 0 and hue >= 1. A hue just below 0
-  // rounds to 1.0f, which _dt_Hue_2_RGB() would take as a seventh sector
-  const float h = hue - floorf(hue);
-  return h < 1.0f ? h : 0.0f;
+  // restrict to [0, 1), handling hue < 0 and hue >= 1
+  return hue - floorf(hue);
 }
 
 DT_OMP_DECLARE_SIMD(aligned(RGB: 16))
@@ -697,7 +790,7 @@ static inline void dt_Lab_2_LCH(const dt_aligned_pixel_t Lab, dt_aligned_pixel_t
     var_H = 1.0f - fabsf(var_H) / DT_2PI_F;
 
   LCH[0] = Lab[0];
-  LCH[1] = dt_fast_hypotf(Lab[1], Lab[2]);
+  LCH[1] = hypotf(Lab[1], Lab[2]);
   LCH[2] = var_H;
 }
 
@@ -752,25 +845,6 @@ static inline void dt_XYZ_D65_2_XYZ_D50(const dt_aligned_pixel_t XYZ_D65, dt_ali
  *  https://www.osapublishing.org/oe/fulltext.cfm?uri=oe-25-13-15131&id=368272
  */
 
-/* x^k - y^k, given y^k, y and (x - y), without ever forming the two powers and
- * subtracting them. y^k is passed in because callers already have it.
- *
- * pow() is exact to within an ulp of a *large* value here: the JzAzBz PQ
- * exponent is 134.034375, so the results are O(1) numbers whose difference,
- * for two nearby inputs, is many orders of magnitude smaller than either. The
- * subtraction then keeps almost none of the digits it was given. log1p/expm1
- * are accurate near zero, which is exactly where this operates, so the
- * difference comes out with full relative precision.
- *
- * Requires y > 0 and x > 0; callers check. */
-static inline float _dt_pow_diff(const float pow_y_k,
-                                 const float k,
-                                 const float y,
-                                 const float x_minus_y)
-{
-  return pow_y_k * expm1f(k * log1pf(x_minus_y / y));
-}
-
 DT_OMP_DECLARE_SIMD(aligned(XYZ_D65, JzAzBz: 16))
 static inline void dt_XYZ_2_JzAzBz(const dt_aligned_pixel_t XYZ_D65, dt_aligned_pixel_t JzAzBz)
 {
@@ -801,97 +875,18 @@ static inline void dt_XYZ_2_JzAzBz(const dt_aligned_pixel_t XYZ_D65, dt_aligned_
   XYZ[1] = g * XYZ_D65[1] - (g - 1.0f) * XYZ_D65[0];
   XYZ[2] = XYZ_D65[2];
 
-  // X'Y'Z -> LMS
+  // X'Y'Z -> L'M'S'
   dt_aligned_pixel_t LMS = { 0.0f, 0.0f, 0.0f, 0.0f };
   dt_apply_transposed_color_matrix(XYZ, M_transposed, LMS);
-
-  // the paper's 1/10000 nit scaling, written as a multiply: 1e-4f is not the
-  // exact reciprocal, but the extra rounding is far below what the difference
-  // machinery below resolves, and multiplies are cheaper on CPU and GPU alike
-  const float l = LMS[0] * 1e-4f;
-  const float m = LMS[1] * 1e-4f;
-  const float s = LMS[2] * 1e-4f;
-
-  /* Az and Bz are differences of near-equal numbers, and are computed as such.
-   *
-   * The A matrix rows for az and bz each sum to zero -- az is
-   * 3.524L' - 4.066708M' + 0.542708S' -- so for a near-neutral colour, where
-   * L', M' and S' are nearly the same O(1) number, the result is what is left
-   * after almost everything cancels. It is also the *only* input to hue, since
-   * hz = atan2(Bz, Az). Meanwhile the PQ exponent 134 multiplies any relative
-   * error in its argument by 134, so a single ulp anywhere upstream arrives
-   * here magnified. Evaluated directly, Az and Bz keep barely any correct
-   * digits for neutral colours, and no two float32 implementations agree --
-   * which is why the CPU and OpenCL paths render such pixels differently.
-   *
-   * Rewriting az and bz over the *differences* L'-M', S'-M' and L'-S' is
-   * algebraically identical (it is the same zero-sum rows, regrouped), and
-   * each difference is carried through the two power laws and the rational PQ
-   * step without ever subtracting two computed values -- so nothing cancels
-   * anywhere and the result has full relative precision.
-   *
-   * The rewrite needs every LMS component strictly positive, which is the
-   * common case; out-of-gamut inputs that clamp to zero take the direct path,
-   * where cancellation is not a concern because the components are no longer
-   * near-equal. */
-  if(l > 0.0f && m > 0.0f && s > 0.0f)
+  DT_OMP_SIMD(aligned(LMS, XYZ:16))
+  for(int i = 0; i < 3; i++)
   {
-    // the raw differences, taken from the matrix rows rather than from the
-    // computed LMS, so they too are exact rather than cancelled
-    const float d_lm = ((M_transposed[0][0] - M_transposed[0][1]) * XYZ[0]
-                      + (M_transposed[1][0] - M_transposed[1][1]) * XYZ[1]
-                      + (M_transposed[2][0] - M_transposed[2][1]) * XYZ[2]) * 1e-4f;
-    const float d_sm = ((M_transposed[0][2] - M_transposed[0][1]) * XYZ[0]
-                      + (M_transposed[1][2] - M_transposed[1][1]) * XYZ[1]
-                      + (M_transposed[2][2] - M_transposed[2][1]) * XYZ[2]) * 1e-4f;
-    const float d_ls = ((M_transposed[0][0] - M_transposed[0][2]) * XYZ[0]
-                      + (M_transposed[1][0] - M_transposed[1][2]) * XYZ[1]
-                      + (M_transposed[2][0] - M_transposed[2][2]) * XYZ[2]) * 1e-4f;
-
-    // ... through x^n
-    const float t_l = powf(l, n), t_m = powf(m, n), t_s = powf(s, n);
-    const float dt_lm = _dt_pow_diff(t_m, n, m, d_lm);
-    const float dt_sm = _dt_pow_diff(t_m, n, m, d_sm);
-    const float dt_ls = _dt_pow_diff(t_s, n, s, d_ls);
-
-    // ... through y = (c1 + c2 t) / (1 + c3 t), whose difference is exact in
-    // this form: y_a - y_b = (c2 - c1 c3)(t_a - t_b) / ((1 + c3 t_a)(1 + c3 t_b))
-    const float k = c2 - c1 * c3;
-    const float q_l = 1.0f + c3 * t_l, q_m = 1.0f + c3 * t_m, q_s = 1.0f + c3 * t_s;
-    const float y_l = (c1 + c2 * t_l) / q_l;
-    const float y_m = (c1 + c2 * t_m) / q_m;
-    const float y_s = (c1 + c2 * t_s) / q_s;
-    const float dy_lm = k * dt_lm / (q_l * q_m);
-    const float dy_sm = k * dt_sm / (q_s * q_m);
-    const float dy_ls = k * dt_ls / (q_l * q_s);
-
-    // ... and through y^p, giving L'-M', S'-M', L'-S' directly. M' feeds Iz
-    // below as well, so each power is computed once
-    const float Lp = powf(y_l, p);
-    const float Mp = powf(y_m, p);
-    const float Sp = powf(y_s, p);
-    const float d_LM = _dt_pow_diff(Mp, p, y_m, dy_lm);
-    const float d_SM = _dt_pow_diff(Mp, p, y_m, dy_sm);
-    const float d_LS = _dt_pow_diff(Sp, p, y_s, dy_ls);
-
-    // Iz is a sum, not a difference, so it is computed the plain way
-    JzAzBz[0] = 0.5f * Lp + 0.5f * Mp;
-    JzAzBz[1] = 3.524000f * d_LM + 0.542708f * d_SM;
-    JzAzBz[2] = 0.199076f * d_LS - 1.096799f * d_SM;
-    JzAzBz[3] = 0.0f;
-  }
-  else
-  {
-    dt_aligned_pixel_t LMSp = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for(int i = 0; i < 3; i++)
-    {
-      LMSp[i] = powf(fmaxf(LMS[i] / 10000.f, 0.0f), n);
-      LMSp[i] = powf((c1 + c2 * LMSp[i]) / (1.0f + c3 * LMSp[i]), p);
-    }
-    // L'M'S' -> Izazbz
-    dt_apply_transposed_color_matrix(LMSp, A_transposed, JzAzBz);
+    LMS[i] = powf(fmaxf(LMS[i] / 10000.f, 0.0f), n);
+    LMS[i] = powf((c1 + c2 * LMS[i]) / (1.0f + c3 * LMS[i]), p);
   }
 
+  // L'M'S' -> Izazbz
+  dt_apply_transposed_color_matrix(LMS, A_transposed, JzAzBz);
   // Iz -> Jz
   JzAzBz[0] = fmaxf(((1.0f + d) * JzAzBz[0]) / (1.0f + d * JzAzBz[0]) - d0, 0.f);
 }
@@ -901,7 +896,7 @@ static inline void dt_JzAzBz_2_JzCzhz(const dt_aligned_pixel_t JzAzBz, dt_aligne
 {
   float var_H = atan2f(JzAzBz[2], JzAzBz[1]) / DT_2PI_F;
   JzCzhz[0] = JzAzBz[0];
-  JzCzhz[1] = dt_fast_hypotf(JzAzBz[1], JzAzBz[2]);
+  JzCzhz[1] = hypotf(JzAzBz[1], JzAzBz[2]);
   JzCzhz[2] = var_H >= 0.0f ? var_H : 1.0f + var_H;
 }
 
@@ -1060,7 +1055,7 @@ static inline void LMS_to_Yrg(const dt_aligned_pixel_t LMS, dt_aligned_pixel_t Y
   const float Y = 0.68990272f * LMS[0] + 0.34832189f * LMS[1];
 
   // normalize LMS
-  const float a = sum3f(LMS);
+  const float a = LMS[0] + LMS[1] + LMS[2];
   dt_aligned_pixel_t lms = { 0.f };
   for_four_channels(c, aligned(LMS, lms : 16)) lms[c] = (a == 0.f) ? 0.f : LMS[c] / a;
 

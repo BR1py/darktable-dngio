@@ -63,6 +63,7 @@ typedef dt_iop_nlmeans_params_t dt_iop_nlmeans_data_t;
 
 typedef struct dt_iop_nlmeans_global_data_t
 {
+  int kernel_nlmeans_init;
   int kernel_nlmeans_dist;
   int kernel_nlmeans_horiz;
   int kernel_nlmeans_vert;
@@ -197,9 +198,10 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     .sharpness = sharpness,
     .patch_radius = P,
     .search_radius = K,
-    .decimate = dt_pipe_is_preview(piece->pipe) || dt_pipe_is_thumb(piece->pipe),
+    .decimate = 0,
     .norm = norm2,
     .pipetype = piece->pipe->type,
+    .kernel_init = gd->kernel_nlmeans_init,
     .kernel_dist = gd->kernel_nlmeans_dist,
     .kernel_horiz = gd->kernel_nlmeans_horiz,
     .kernel_vert = gd->kernel_nlmeans_vert,
@@ -226,16 +228,11 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   cl_mem dev_U2 = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * width * height);
   if(dev_U2 == NULL) goto error;
 
-  // the patch distances are computed over the image extended by mirroring, as on the CPU
-  const int border = K + P;
-  const int pwidth = width + 2 * border;
-  const int pheight = height + 2 * border;
-
   cl_mem buckets[NUM_BUCKETS] = { NULL };
   unsigned int state = 0;
   for(int k = 0; k < NUM_BUCKETS; k++)
   {
-    buckets[k] = dt_opencl_alloc_device_buffer(devid, sizeof(float) * pwidth * pheight);
+    buckets[k] = dt_opencl_alloc_device_buffer(devid, sizeof(float) * width * height);
     if(buckets[k] == NULL) goto error;
   }
 
@@ -264,53 +261,55 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   size_t sizesl[2];
   size_t local[2];
 
-  err = dt_opencl_fill_buffer(devid, dev_U2, (size_t)width * height, 4, 0.0f);
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_nlmeans_init, width, height,
+          CLARG(dev_U2), CLARG(width), CLARG(height));
   if(err != CL_SUCCESS) goto error;
 
-  const size_t bwidth = ROUNDUP(pwidth, hblocksize);
-  const size_t bheight = ROUNDUP(pheight, vblocksize);
+  const size_t bwidth = ROUNDUP(width, hblocksize);
+  const size_t bheight = ROUNDUP(height, vblocksize);
 
-  // each pass also adds the mirrored offset -q, so the row j = 0 stops at
-  // i = 0: its right half is the mirror of its left half
   for(int j = -K; j <= 0; j++)
-    for(int i = -K; i <= (j < 0 ? K : 0); i++)
+    for(int i = -K; i <= K; i++)
     {
       const int q[2] = { i, j };
 
       cl_mem dev_U4 = buckets[bucket_next(&state, NUM_BUCKETS)];
 
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_nlmeans_dist, pwidth, pheight,
+      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_nlmeans_dist, width, height,
         CLARG(dev_in), CLARG(dev_U4), CLARG(width),
-        CLARG(height), CLARG(q), CLARG(nL2), CLARG(nC2), CLARG(border));
+        CLARG(height), CLARG(q), CLARG(nL2), CLARG(nC2));
       if(err != CL_SUCCESS) goto error;
 
       sizesl[0] = bwidth;
-      sizesl[1] = ROUNDUPDHT(pheight, devid);
+      sizesl[1] = ROUNDUPDHT(height, devid);
       local[0] = hblocksize;
       local[1] = 1;
       cl_mem dev_U4_t = buckets[bucket_next(&state, NUM_BUCKETS)];
       err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_nlmeans_horiz, sizesl, local,
-        CLARG(dev_U4), CLARG(dev_U4_t), CLARG(pwidth),
-        CLARG(pheight), CLARG(q), CLARG(P), CLLOCAL((hblocksize + 2 * P) * sizeof(float)));
+        CLARG(dev_U4), CLARG(dev_U4_t), CLARG(width),
+        CLARG(height), CLARG(q), CLARG(P), CLLOCAL((hblocksize + 2 * P) * sizeof(float)));
       if(err != CL_SUCCESS) goto error;
 
 
-      sizesl[0] = ROUNDUPDWD(pwidth, devid);
+      sizesl[0] = ROUNDUPDWD(width, devid);
       sizesl[1] = bheight;
       local[0] = 1;
       local[1] = vblocksize;
       cl_mem dev_U4_tt = buckets[bucket_next(&state, NUM_BUCKETS)];
       err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_nlmeans_vert, sizesl, local,
         CLARG(dev_U4_t), CLARG(dev_U4_tt),
-        CLARG(pwidth), CLARG(pheight), CLARG(q), CLARG(P), CLARG(sharpness), CLLOCAL((vblocksize + 2 * P) * sizeof(float)));
+        CLARG(width), CLARG(height), CLARG(q), CLARG(P), CLARG(sharpness), CLLOCAL((vblocksize + 2 * P) * sizeof(float)));
       if(err != CL_SUCCESS) goto error;
 
       err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_nlmeans_accu, width, height,
         CLARG(dev_in), CLARG(dev_U2), CLARG(dev_U4_tt),
-        CLARG(width), CLARG(height), CLARG(q), CLARG(border), CLARGINT(1));
+        CLARG(width), CLARG(height), CLARG(q));
       if(err != CL_SUCCESS) goto error;
 
       dt_opencl_finish_sync_pipe(devid, piece->pipe->type);
+
+      // indirectly give gpu some air to breathe (and to do display related stuff)
+      dt_opencl_micro_nap(devid);
     }
 
   // normalize and blend
@@ -337,7 +336,7 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   const int P = ceilf(d->radius * fmin(roi_in->scale, 2.0f) / fmax(piece->iscale, 1.0f)); // pixel filter size
   const int K = ceilf(7 * fmin(roi_in->scale, 2.0f) / fmax(piece->iscale, 1.0f));         // nbhood
 
-  tiling->factor = 4.0f + 1.0f + 0.25 * NUM_BUCKETS; // in + out + tmp + mirror-extended in and out
+  tiling->factor = 2.0f + 1.0f + 0.25 * NUM_BUCKETS; // in + out + tmp
   tiling->maxbuf = 1.0f;
   tiling->overhead = 0;
   tiling->overlap = P + K;
@@ -390,6 +389,7 @@ void init_global(dt_iop_module_so_t *self)
   const int program = 5; // nlmeans.cl, from programs.conf
   dt_iop_nlmeans_global_data_t *gd = malloc(sizeof(dt_iop_nlmeans_global_data_t));
   self->data = gd;
+  gd->kernel_nlmeans_init = dt_opencl_create_kernel(program, "nlmeans_init");
   gd->kernel_nlmeans_dist = dt_opencl_create_kernel(program, "nlmeans_dist");
   gd->kernel_nlmeans_horiz = dt_opencl_create_kernel(program, "nlmeans_horiz");
   gd->kernel_nlmeans_vert = dt_opencl_create_kernel(program, "nlmeans_vert");
@@ -400,6 +400,7 @@ void init_global(dt_iop_module_so_t *self)
 void cleanup_global(dt_iop_module_so_t *self)
 {
   dt_iop_nlmeans_global_data_t *gd = self->data;
+  dt_opencl_free_kernel(gd->kernel_nlmeans_init);
   dt_opencl_free_kernel(gd->kernel_nlmeans_dist);
   dt_opencl_free_kernel(gd->kernel_nlmeans_horiz);
   dt_opencl_free_kernel(gd->kernel_nlmeans_vert);

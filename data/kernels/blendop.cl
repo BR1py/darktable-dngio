@@ -171,8 +171,6 @@ typedef enum dt_dev_pixelpipe_display_mask_t
 } dt_dev_pixelpipe_display_mask_t;
 
 
-#pragma OPENCL FP_CONTRACT ON
-
 float
 blendif_factor_Lab(const float4 input, const float4 output,
                    const unsigned int blendif, global const float *parameters,
@@ -436,8 +434,8 @@ blendop_mask_Lab(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_
   if(x >= width || y >= height) return;
 
   float4 a = readpixel(in_a, x+offs.x, y+offs.y); // see comment in blend.c:dt_develop_blend_process_cl()
-  float4 b = Areadpixel(in_b, x, y);
-  float form = Areadsingle(mask_in, x, y);
+  float4 b = readpixel(in_b, x, y);
+  float form = readsingle(mask_in, x, y);
 
   float conditional = blendif_factor_Lab(a, b, blendif, blendif_parameters, mask_mode, mask_combine);
 
@@ -456,7 +454,7 @@ blendop_mask_RAW(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_
   const int y = get_global_id(1);
 
   if(x >= width || y >= height) return;
-  float form = Areadsingle(mask_in, x, y);
+  float form = readsingle(mask_in, x, y);
 
   float opacity = (mask_combine & DEVELOP_COMBINE_INV) ? 1.0f - form : form;
 
@@ -474,8 +472,8 @@ blendop_mask_rgb_hsl(__read_only image2d_t in_a, __read_only image2d_t in_b, __r
   if(x >= width || y >= height) return;
 
   float4 a = readpixel(in_a, x+offs.x, y+offs.y); // see comment in blend.c:dt_develop_blend_process_cl()
-  float4 b = Areadpixel(in_b, x, y);
-  float form = Areadsingle(mask_in, x, y);
+  float4 b = readpixel(in_b, x, y);
+  float form = readsingle(mask_in, x, y);
 
   const unsigned int invert_mask = (blendif >> 16) ^ (mask_combine & DEVELOP_COMBINE_INCL ? 0 : DEVELOP_BLENDIF_RGB_MASK);
 
@@ -498,8 +496,8 @@ blendop_mask_rgb_jzczhz(__read_only image2d_t in_a, __read_only image2d_t in_b, 
   if(x >= width || y >= height || use_work_profile == 0) return;
 
   float4 a = readpixel(in_a, x+offs.x, y+offs.y); // see comment in blend.c:dt_develop_blend_process_cl()
-  float4 b = Areadpixel(in_b, x, y);
-  float form = Areadsingle(mask_in, x, y);
+  float4 b = readpixel(in_b, x, y);
+  float form = readsingle(mask_in, x, y);
 
   const unsigned int invert_mask = (blendif >> 16) ^ (mask_combine & DEVELOP_COMBINE_INCL ? 0 : DEVELOP_BLENDIF_RGB_MASK);
 
@@ -528,14 +526,14 @@ blendop_Lab(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only 
   if((blend_mode & DEVELOP_BLEND_REVERSE) == DEVELOP_BLEND_REVERSE)
   {
     b = readpixel(in_a, x+offs.x, y+offs.y);
-    a = Areadpixel(in_b, x, y);
+    a = readpixel(in_b, x, y);
   }
   else
   {
     a = readpixel(in_a, x+offs.x, y+offs.y);
-    b = Areadpixel(in_b, x, y);
+    b = readpixel(in_b, x, y);
   }
-  float opacity = Areadsingle(mask, x, y);
+  float opacity = readsingle(mask, x, y);
 
   /* scale L down to [0; 1] and a,b to [-1; 1] */
   const float4 scale = (float4)(100.0f, 128.0f, 128.0f, 1.0f);
@@ -584,7 +582,7 @@ blendop_Lab(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only 
       break;
 
     case DEVELOP_BLEND_AVERAGE:
-      o =  clamp(a * (1.0f - opacity) + (a + b)*0.5f * opacity, min, max);
+      o =  clamp(a * (1.0f - opacity) + (a + b)/2.0f * opacity, min, max);
       break;
 
     case DEVELOP_BLEND_ADD:
@@ -601,7 +599,7 @@ blendop_Lab(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only 
 
     case DEVELOP_BLEND_DIFFERENCE2:
       to = fabs(a - b) / fabs(max - min);
-      to.x = fmax3(to);
+      to.x = fmax(to.x, fmax(to.y, to.z));
       o = clamp(la * (1.0f - opacity) + to * opacity, lmin, lmax);
       o.y = o.z = 0.0f;
       break;
@@ -815,14 +813,14 @@ blendop_RAW(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only 
   if((blend_mode & DEVELOP_BLEND_REVERSE) == DEVELOP_BLEND_REVERSE)
   {
     b = readsingle(in_a, x+offs.x, y+offs.y);
-    a = Areadsingle(in_b, x, y);
+    a = readsingle(in_b, x, y);
   }
   else
   {
     a = readsingle(in_a, x+offs.x, y+offs.y);
-    b = Areadsingle(in_b, x, y);
+    b = readsingle(in_b, x, y);
   }
-  float opacity = Areadsingle(mask, x, y);
+  float opacity = readsingle(mask, x, y);
 
   const float min = 0.0f;
   const float max = 1.0f;
@@ -852,7 +850,7 @@ blendop_RAW(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only 
       break;
 
     case DEVELOP_BLEND_AVERAGE:
-      o = clamp(a * (1.0f - opacity) + (a + b)*0.5f * opacity, min, max);
+      o = clamp(a * (1.0f - opacity) + (a + b)/2.0f * opacity, min, max);
       break;
 
     case DEVELOP_BLEND_ADD:
@@ -961,15 +959,15 @@ blendop_RAW4(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only
   if((blend_mode & DEVELOP_BLEND_REVERSE) == DEVELOP_BLEND_REVERSE)
   {
     b = readpixel(in_a, x+offs.x, y+offs.y);
-    a = Areadpixel(in_b, x, y);
+    a = readpixel(in_b, x, y);
   }
   else
   {
     a = readpixel(in_a, x+offs.x, y+offs.y);
-    b = Areadpixel(in_b, x, y);
+    b = readpixel(in_b, x, y);
   }
 
-  float4 opacity = Areadsingle(mask, x, y);
+  float4 opacity = readsingle(mask, x, y);
 
   const float4 min = 0.0f;
   const float4 max = 1.0f;
@@ -999,7 +997,7 @@ blendop_RAW4(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only
       break;
 
     case DEVELOP_BLEND_AVERAGE:
-      o = clamp(a * (1.0f - opacity) + (a + b)*0.5f * opacity, min, max);
+      o = clamp(a * (1.0f - opacity) + (a + b)/2.0f * opacity, min, max);
       break;
 
     case DEVELOP_BLEND_ADD:
@@ -1111,14 +1109,14 @@ blendop_rgb_hsl(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_o
   if((blend_mode & DEVELOP_BLEND_REVERSE) == DEVELOP_BLEND_REVERSE)
   {
     b = readpixel(in_a, x+offs.x, y+offs.y);
-    a = Areadpixel(in_b, x, y);
+    a = readpixel(in_b, x, y);
   }
   else
   {
     a = readpixel(in_a, x+offs.x, y+offs.y);
-    b = Areadpixel(in_b, x, y);
+    b = readpixel(in_b, x, y);
   }
-  float opacity = Areadsingle(mask, x, y);
+  float opacity = readsingle(mask, x, y);
 
   const float4 min = (float4)(0.0f, 0.0f, 0.0f, 1.0f);
   const float4 max = (float4)(1.0f, 1.0f, 1.0f, 1.0f);
@@ -1148,7 +1146,7 @@ blendop_rgb_hsl(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_o
       break;
 
     case DEVELOP_BLEND_AVERAGE:
-      o =  clamp(a * (1.0f - opacity) + (a + b)*0.5f * opacity, min, max);
+      o =  clamp(a * (1.0f - opacity) + (a + b)/2.0f * opacity, min, max);
       break;
 
     case DEVELOP_BLEND_ADD:
@@ -1268,8 +1266,8 @@ blendop_rgb_hsl(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_o
       ta = RGB_2_HSV(a);
       tb = RGB_2_HSV(b);
       // blend color vectors of input and output
-      d = ta.y*cos(DT_2PI_F*ta.x) * (1.0f - opacity) + tb.y*cos(DT_2PI_F*tb.x) * opacity;
-      s = ta.y*sin(DT_2PI_F*ta.x) * (1.0f - opacity) + tb.y*sin(DT_2PI_F*tb.x) * opacity;
+      d = ta.y*dtcl_cos(DT_2PI_F*ta.x) * (1.0f - opacity) + tb.y*dtcl_cos(DT_2PI_F*tb.x) * opacity;
+      s = ta.y*dtcl_sin(DT_2PI_F*ta.x) * (1.0f - opacity) + tb.y*dtcl_sin(DT_2PI_F*tb.x) * opacity;
       to.x = fmod(atan2(s, d)/DT_2PI_F+1.0f, 1.0f);
       to.y = dt_fast_hypot(s, d);
       to.z = ta.z;
@@ -1323,14 +1321,14 @@ blendop_rgb_jzczhz(__read_only image2d_t in_a, __read_only image2d_t in_b, __rea
   if((blend_mode & DEVELOP_BLEND_REVERSE) == DEVELOP_BLEND_REVERSE)
   {
     b = readpixel(in_a, x+offs.x, y+offs.y);
-    a = Areadpixel(in_b, x, y);
+    a = readpixel(in_b, x, y);
   }
   else
   {
     a = readpixel(in_a, x+offs.x, y+offs.y);
-    b = Areadpixel(in_b, x, y);
+    b = readpixel(in_b, x, y);
   }
-  float opacity = Areadsingle(mask, x, y);
+  float opacity = readsingle(mask, x, y);
   float norm_a;
   float norm_b;
 
@@ -1363,14 +1361,14 @@ blendop_rgb_jzczhz(__read_only image2d_t in_a, __read_only image2d_t in_b, __rea
       break;
 
     case DEVELOP_BLEND_LIGHTNESS:
-      norm_a = fmax(dtcl_sqrt(a.x * a.x + a.y * a.y + a.z * a.z), 1e-6f);
-      norm_b = fmax(dtcl_sqrt(b.x * b.x + b.y * b.y + b.z * b.z), 1e-6f);
+      norm_a = fmax(sqrt(a.x * a.x + a.y * a.y + a.z * a.z), 1e-6f);
+      norm_b = fmax(sqrt(b.x * b.x + b.y * b.y + b.z * b.z), 1e-6f);
       o = a * (1.0f - opacity) + a * norm_b / norm_a * opacity;
       break;
 
     case DEVELOP_BLEND_CHROMA:
-      norm_a = fmax(dtcl_sqrt(a.x * a.x + a.y * a.y + a.z * a.z), 1e-6f);
-      norm_b = fmax(dtcl_sqrt(b.x * b.x + b.y * b.y + b.z * b.z), 1e-6f);
+      norm_a = fmax(sqrt(a.x * a.x + a.y * a.y + a.z * a.z), 1e-6f);
+      norm_b = fmax(sqrt(b.x * b.x + b.y * b.y + b.z * b.z), 1e-6f);
       o = a * (1.0f - opacity) + b * norm_a / norm_b * opacity;
       break;
 
@@ -1401,7 +1399,7 @@ blendop_rgb_jzczhz(__read_only image2d_t in_a, __read_only image2d_t in_b, __rea
       break;
 
     case DEVELOP_BLEND_GEOMETRIC_MEAN:
-      o = a * (1.0f - opacity) + dtcl_sqrt(fmax(a * b, 0.0f)) * opacity;
+      o = a * (1.0f - opacity) + sqrt(fmax(a * b, 0.0f)) * opacity;
       break;
 
     case DEVELOP_BLEND_HARMONIC_MEAN:
@@ -1439,7 +1437,7 @@ blendop_mask_tone_curve(__read_only image2d_t mask_in,
 
   if (x >= width || y >= height) return;
 
-  float opacity = Areadsingle(mask_in, x, y);
+  float opacity = readsingle(mask_in, x, y);
   float scaled_opacity = 2.f * opacity / gopacity - 1.f;
   if (1.f - brightness <= 0.f)
     scaled_opacity = opacity <= mask_epsilon ? -1.f : 1.f;
@@ -1462,6 +1460,18 @@ blendop_mask_tone_curve(__read_only image2d_t mask_in,
 
 
 __kernel void
+blendop_set_mask (__write_only image2d_t mask, const int width, const int height, const float value)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+
+  if(x >= width || y >= height) return;
+
+  write_imagef(mask, (int2)(x, y), value);
+}
+
+
+__kernel void
 blendop_display_channel(__read_only image2d_t in_a, __read_only image2d_t in_b, __read_only image2d_t mask,
                         __write_only image2d_t out, const int width, const int height, const int2 offs,
                         const int mask_display, constant float *boost_factors,
@@ -1476,8 +1486,8 @@ blendop_display_channel(__read_only image2d_t in_a, __read_only image2d_t in_b, 
   if(x >= width || y >= height) return;
 
   float4 a = readpixel(in_a, x+offs.x, y+offs.y); // see comment in blend.c:dt_develop_blend_process_cl()
-  float4 b = Areadpixel(in_b, x, y);
-  float opacity = Areadsingle(mask, x, y);
+  float4 b = readpixel(in_b, x, y);
+  float opacity = readsingle(mask, x, y);
 
   float c;
   float4 LCH;
@@ -1647,7 +1657,7 @@ blendop_display_channel(__read_only image2d_t in_a, __read_only image2d_t in_b, 
     float4 xyz;
     if(use_work_profile)
     {
-      xyz = rgb_matrix_to_xyz(a, work_profile_info, work_profile_info->matrix_in, work_profile_lut);
+      xyz = rgb_matrix_to_xyz(a, work_profile_info, profile_info->matrix_in, work_profile_lut);
     }
     else
     {
@@ -1660,14 +1670,12 @@ blendop_display_channel(__read_only image2d_t in_a, __read_only image2d_t in_b, 
   write_imagef(out, (int2)(x, y), a);
 }
 
-#pragma OPENCL FP_CONTRACT OFF
-
 static inline float calcBlendFactor(float val, float threshold)
 {
     // sigmoid function
     // result is in ]0;1] range
     // inflexion point is at (x, y) (threshold, 0.5)
-    return dtcl_recip(1.0f + dt_fast_expf(16.0f - threshold * val));
+    return 1.0f / (1.0f + dt_fast_expf(16.0f - (16.0f / threshold) * val));
 }
 
 __kernel void calc_Y0_mask(global float *mask,
@@ -1682,7 +1690,7 @@ __kernel void calc_Y0_mask(global float *mask,
   const int idx = mad24(row, w, col);
 
   const float4 pt = wb * fmax(0.0f, Areadpixel(in, col, row));
-  mask[idx] = sqrt_refined(mean3(pt));
+  mask[idx] = dtcl_sqrt((pt.x + pt.y + pt.z) / 3.0f);
 }
 
 __kernel void calc_scharr_mask(global float *in, global float *out, const int w, const int height)
@@ -1696,7 +1704,7 @@ __kernel void calc_scharr_mask(global float *in, global float *out, const int w,
   const int inrow = clamp(row, 1, height -2);
   const int idx = mad24(inrow, w, incol);
   const float gradient_magnitude = scharr_gradient(in, idx, w);
-  out[oidx] = clipf(0.0625f * gradient_magnitude);
+  out[oidx] = clipf(gradient_magnitude / 16.0f);
 }
 
 __kernel void calc_detail_blend(global float *in, global float *out, const int w, const int height, const float threshold, const int detail)

@@ -16,12 +16,9 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-#include "common/gdk_event_utils.h"
-
 #include "libs/collect.h"
 #include "bauhaus/bauhaus.h"
 #include "common/collection.h"
-#include "common/collection_navigation.h"
 #include "common/darktable.h"
 #include "common/datetime.h"
 #include "common/debug.h"
@@ -39,15 +36,9 @@
 #include "libs/lib.h"
 #include "libs/lib_api.h"
 #include "views/view.h"
-
-#include <glib-2.0/gio/gmenu.h>
-#include <glib-2.0/glib-object.h>
-#include <glib-2.0/glib.h>
-
 #ifndef _WIN32
 #include <gio/gunixmounts.h>
 #endif
-
 #ifdef GDK_WINDOWING_QUARTZ
 #include "osx/osx.h"
 #endif
@@ -75,9 +66,6 @@ typedef struct dt_lib_collect_rule_t
   GtkWidget *text;
   GtkWidget *button;
   gboolean typing;
-  // set when the entry was filled by a row selection or loaded from settings instead of typing;
-  // keeps plain refreshes from filtering the display on that value until the user actually types
-  gboolean skip_display_filter;
   gchar *searchstring;
   gboolean startwildcard;
   gboolean sensitive;
@@ -107,10 +95,7 @@ typedef struct dt_lib_collect_t
 
   gboolean inited;
 
-  GtkWidget *history_box, *history_button;
-  GtkWidget *back, *forward;
-
-  GSimpleActionGroup *action_group;
+  GtkWidget *history_box;
 } dt_lib_collect_t;
 
 typedef struct dt_lib_collect_params_rule_t
@@ -391,7 +376,6 @@ int set_params(dt_lib_module_t *self,
                const int size)
 {
   /* update conf settings from params */
-  dt_lib_collect_t *d = (dt_lib_collect_t *)self->data;
   dt_lib_collect_params_t *p = (dt_lib_collect_params_t *)params;
   char confname[200] = { 0 };
 
@@ -426,18 +410,12 @@ int set_params(dt_lib_module_t *self,
   /* set number of rules */
   g_strlcpy(confname, "plugins/lighttable/collect/num_rules", sizeof(confname));
   dt_conf_set_int(confname, p->rules);
-  d->view_rule = -1;
 
   /* update internal params */
   _lib_collect_update_params(self->data);
 
   /* update ui */
   _lib_collect_gui_update(self);
-
-  // a preset is an explicit search choice, unlike text restored at startup, so
-  // let its strings filter the tree and list as if they had been typed
-  for(uint32_t i = 0; i < p->rules && i < MAX_RULES; i++)
-    d->rule[i].skip_display_filter = FALSE;
 
   /* update view */
   dt_collection_update_query(darktable.collection,
@@ -457,11 +435,10 @@ uint32_t container(dt_lib_module_t *self)
   return DT_UI_CONTAINER_PANEL_LEFT_CENTER;
 }
 
-static void _view_popup_menu_onSearchFilmroll(GSimpleAction *action,
-                                              GVariant *parameter,
-                                              gpointer user_data)
+static void view_popup_menu_onSearchFilmroll(GtkWidget *menuitem,
+                                             gpointer userdata)
 {
-  GtkTreeView *treeview = GTK_TREE_VIEW(user_data);
+  GtkTreeView *treeview = GTK_TREE_VIEW(userdata);
   GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
 
   GtkTreeSelection *selection;
@@ -571,11 +548,10 @@ error:
   g_free(new_path);
 }
 
-static void _view_popup_menu_onRemove(GSimpleAction *action,
-                                      GVariant *parameter,
-                                      gpointer user_data)
+static void view_popup_menu_onRemove(GtkWidget *menuitem,
+                                     gpointer userdata)
 {
-  GtkTreeView *treeview = GTK_TREE_VIEW(user_data);
+  GtkTreeView *treeview = GTK_TREE_VIEW(userdata);
 
   GtkTreeSelection *selection;
   GtkTreeIter iter, model_iter;
@@ -632,191 +608,57 @@ static void _view_popup_menu_onRemove(GSimpleAction *action,
   }
 }
 
-static void _view_popup_menu(GtkWidget *treeview,
-                             GtkTreePath *path,
-                             dt_lib_collect_t *d)
+static void view_popup_menu(GtkWidget *treeview,
+                            GdkEventButton *event,
+                            dt_lib_collect_t *d)
 {
-  GActionGroup *action_group = gtk_widget_get_action_group(treeview, "collections");
-  if(action_group == NULL)
-  {
-    GActionEntry action_entries[] =
-    {
-      { "update", _view_popup_menu_onSearchFilmroll, NULL, NULL },
-      { "remove", _view_popup_menu_onRemove,         NULL, NULL }
-    };
+  GtkWidget *menu, *menuitem;
 
-    action_group = G_ACTION_GROUP(g_simple_action_group_new());
-    g_action_map_add_action_entries(G_ACTION_MAP(action_group),
-                                    action_entries,
-                                    G_N_ELEMENTS(action_entries),
-                                    treeview);
-    gtk_widget_insert_action_group(treeview, 
-                                   "collections",
-                                   G_ACTION_GROUP(action_group));
-    g_object_unref(action_group);
-  }
+  menu = gtk_menu_new();
 
-  GMenu *menu = g_menu_new();
-  g_menu_append(menu, _("update path to files..."), "collections.update");
-  g_menu_append(menu, _("remove..."), "collections.remove");
+  menuitem = gtk_menu_item_new_with_label(_("update path to files..."));
+  g_signal_connect(menuitem, "activate",
+                   G_CALLBACK(view_popup_menu_onSearchFilmroll), treeview);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), menuitem);
 
-  // popup the menu
-  GtkWidget *popover_menu = dt_gui_popover_menu_from_model(GTK_WIDGET(treeview), menu);
-  g_object_unref(menu);
-  if(path)
-  {
-    GdkRectangle rect;
-    GtkTreeViewColumn *column = gtk_tree_view_get_column(GTK_TREE_VIEW(treeview), 0);
-    gtk_tree_view_get_background_area(GTK_TREE_VIEW(treeview), path, column, &rect);
-    gtk_popover_set_pointing_to(GTK_POPOVER(popover_menu), &rect);
-  }
-  gtk_popover_popup(GTK_POPOVER(popover_menu));
+  menuitem = gtk_menu_item_new_with_label(_("remove..."));
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), menuitem);
+  g_signal_connect(menuitem, "activate",
+                   G_CALLBACK(view_popup_menu_onRemove), treeview);
+
+  gtk_widget_show_all(GTK_WIDGET(menu));
+
+  gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent *)event);
 }
 
-/* Claim the press only when the collections handler fully owns it, so a
- * plain click still reaches the treeview's internal bubble-phase gesture:
- * single-click expander toggles, focus grab and cursor placement keep
- * working (the pre-migration button-press-event handler returned FALSE for
- * those presses).  The presses that must claim are the ones the handler
- * resolves itself and that the internal gesture would fight: modifier
- * presses (ctrl/shift selection, shift-range, ctrl+shift view switch),
- * single-click mode, the MONTH rule's single-press activation, and the
- * folder/filmroll context menu.  Same selective pattern as in
- * gui/accelerators.c. */
-static void _gesture_begin_claim(GtkGesture *gesture,
-                                 GdkEventSequence *sequence,
-                                 gpointer user_data)
+static gboolean view_onButtonPressed(GtkWidget *treeview,
+                                     GdkEventButton *event,
+                                     dt_lib_collect_t *d)
 {
-  const dt_lib_collect_t *d = user_data;
-
-  const GdkModifierType state =
-    dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
-
-  const gboolean modifier = dt_modifier_is(state, GDK_SHIFT_MASK)
-    || dt_modifier_is(state, GDK_CONTROL_MASK)
-    || dt_modifier_is(state, GDK_SHIFT_MASK | GDK_CONTROL_MASK);
-  const guint button = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture));
-  const gboolean folder_menu
-    = (d->view_rule == DT_COLLECTION_PROP_FOLDERS
-       || d->view_rule == DT_COLLECTION_PROP_FILMROLL)
-      && button == GDK_BUTTON_SECONDARY && !modifier;
-
-  if(modifier || d->singleclick || d->view_rule == DT_COLLECTION_PROP_MONTH || folder_menu)
-    gtk_gesture_set_sequence_state(gesture, sequence, GTK_EVENT_SEQUENCE_CLAIMED);
-}
-
-/* Replicates GTK's private coords_are_over_arrow(): TRUE when the bin-window
- * coordinates hit the expander arrow of a parent row.  Needed to tell apart
- * a double-click on the arrow (the treeview's internal gesture toggles it on
- * every primary release, so ours must claim the second press and not add a
- * third toggle) from a double-click on the row body (the internal gesture
- * does not toggle there, ours must). */
-static gboolean _coords_are_over_arrow(GtkTreeView *view, gint bin_x, gint bin_y)
-{
-  GtkTreePath *path = NULL;
-  GtkTreeViewColumn *column = NULL;
-  gint cell_x, cell_y;
-
-  if(!gtk_tree_view_get_path_at_pos(view, bin_x, bin_y, &path, &column, &cell_x, &cell_y))
-    return FALSE;
-
-  GtkTreeIter iter;
-  GtkTreeModel *model = gtk_tree_view_get_model(view);
-  const gboolean over_parent = gtk_tree_model_get_iter(model, &iter, path)
-    && gtk_tree_model_iter_has_child(model, &iter);
-  const gboolean in_expander_column = column == gtk_tree_view_get_expander_column(view);
-  if(!over_parent || !in_expander_column)
-  {
-    gtk_tree_path_free(path);
-    return FALSE;
-  }
-
-  gboolean indent_expanders = TRUE;
-  gint expander_size = 12, horizontal_separator = 0;
-  gtk_widget_style_get(GTK_WIDGET(view),
-                       "indent-expanders", &indent_expanders,
-                       "horizontal-separator", &horizontal_separator,
-                       "expander-size", &expander_size, NULL);
-
-  /* GTK draws the arrow one expander width in per tree level below the
-   * top level when indent-expanders is set: gtk_tree_view_get_arrow_xrange
-   * offsets by expander_size * (rbtree_depth - 1) (the root rbtree has
-   * depth 0), and the rbtree depth is path depth - 1. */
-  const gint depth = gtk_tree_path_get_depth(path);
-  const gint x = indent_expanders ? expander_size * (depth - 1) : 0;
-  const gint x1 = x + horizontal_separator / 2;
-  const gint x2 = x + expander_size;
-  gtk_tree_path_free(path);
-
-  return cell_x >= x1 && cell_x < x2;
-}
-
-static void view_onButtonPressed_cb(GtkGestureSingle *gesture, int n_press,
-                                        double x, double y,
-                                        dt_lib_collect_t *d)
-{
-  GtkWidget *treeview = dt_gui_get_widget(gesture);
-  static GdkModifierType last_mod_state = 0;
-
-  const GdkEvent *event = gtk_gesture_get_last_event(GTK_GESTURE(gesture), NULL);
-
-  /* gesture coordinates are relative to the widget allocation, while
-   * gtk_tree_view_get_path_at_pos() expects bin-window coordinates */
-  gint bin_x, bin_y;
-  gtk_tree_view_convert_widget_to_bin_window_coords(GTK_TREE_VIEW(treeview),
-                                                    (gint)x, (gint)y, &bin_x, &bin_y);
-
   /* Get tree path for row that was clicked */
   GtkTreePath *path = NULL;
   const gboolean get_path = gtk_tree_view_get_path_at_pos(GTK_TREE_VIEW(treeview),
-                                                          bin_x, bin_y,
+                                                          (gint)event->x, (gint)event->y,
                                                           &path, NULL, NULL, NULL);
 
-  const GdkModifierType mod_state =
-    dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
-  const guint button = gtk_gesture_single_get_current_button(gesture);
-  const gboolean modifier = dt_modifier_is(mod_state, GDK_SHIFT_MASK)
-    || dt_modifier_is(mod_state, GDK_CONTROL_MASK)
-    || dt_modifier_is(mod_state, GDK_SHIFT_MASK | GDK_CONTROL_MASK);
-
-  const gboolean plain_primary
-    = button == GDK_BUTTON_PRIMARY && !modifier && !d->singleclick
-      && d->view_rule != DT_COLLECTION_PROP_MONTH;
-  const gboolean over_arrow = path && _coords_are_over_arrow(GTK_TREE_VIEW(treeview), bin_x, bin_y);
-
-  /* the treeview's internal gesture toggles the expander on every primary
-   * release over the arrow, so it owns all arrow toggles; ours must not add
-   * a toggle for any n_press >= 2 primary press on the arrow (a double
-   * click would otherwise get release1 + press2 + release2 = 3 toggles).
-   * Only the second press of a fast pair is claimed, so the internal
-   * gesture never sees it: a double-click then toggles exactly once (on the
-   * first release) with no flicker, while every later press of a longer
-   * burst is still handled by the internal gesture and keeps responding. */
-  const gboolean arrow_second_press = n_press == 2 && plain_primary && over_arrow;
-  if(arrow_second_press)
+  if(event->type == GDK_DOUBLE_BUTTON_PRESS || d->singleclick)
   {
-    GdkEventSequence *sequence = gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(gesture));
-    gtk_gesture_set_sequence_state(GTK_GESTURE(gesture), sequence, GTK_EVENT_SEQUENCE_CLAIMED);
-  }
-
-  if((n_press >= 2 || d->singleclick) && path && !(n_press >= 2 && plain_primary && over_arrow))
-  {
-    if(mod_state == last_mod_state)
+    if(event->state == last_state && path)
     {
       if(gtk_tree_view_row_expanded(GTK_TREE_VIEW(treeview), path))
         gtk_tree_view_collapse_row(GTK_TREE_VIEW(treeview), path);
       else
         gtk_tree_view_expand_row(GTK_TREE_VIEW(treeview), path, FALSE);
     }
-    last_mod_state = mod_state;
+    last_state = event->state;
   }
 
   // case of a range selection
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(treeview));
-  if(get_path && dt_modifier_is(mod_state, GDK_SHIFT_MASK)
+  if(get_path && dt_modifier_is(event->state, GDK_SHIFT_MASK)
      && gtk_tree_selection_count_selected_rows(selection) > 0
      && (d->view_rule == DT_COLLECTION_PROP_DAY
-         || d->view_rule == DT_COLLECTION_PROP_MONTH
+         || d->view_rule == DT_COLLECTION_PROP_MONTH 
          || _is_time_property(d->view_rule)
          || d->view_rule == DT_COLLECTION_PROP_APERTURE
          || d->view_rule == DT_COLLECTION_PROP_FOCAL_LENGTH
@@ -835,10 +677,10 @@ static void view_onButtonPressed_cb(GtkGestureSingle *gesture, int n_press,
       gtk_tree_selection_select_range(selection, path2, path);
     g_list_free_full(sels, (GDestroyNotify)gtk_tree_path_free);
 
-    row_activated_with_event(GTK_TREE_VIEW(treeview), path, NULL, (GdkEventButton *)event, d);
+    row_activated_with_event(GTK_TREE_VIEW(treeview), path, NULL, event, d);
 
     gtk_tree_path_free(path);
-    return;
+    return TRUE;
   }
 
   if(path)
@@ -850,31 +692,34 @@ static void view_onButtonPressed_cb(GtkGestureSingle *gesture, int n_press,
   // case of a context-menu (folder/filmroll)
   if(((d->view_rule == DT_COLLECTION_PROP_FOLDERS)
       || (d->view_rule == DT_COLLECTION_PROP_FILMROLL))
-     && (n_press == 1 && button == GDK_BUTTON_SECONDARY)
-     && !(dt_modifier_is(mod_state, GDK_SHIFT_MASK)
-          || dt_modifier_is(mod_state, GDK_CONTROL_MASK)))
+     && (event->type == GDK_BUTTON_PRESS && event->button == GDK_BUTTON_SECONDARY)
+     && !(dt_modifier_is(event->state, GDK_SHIFT_MASK)
+          || dt_modifier_is(event->state, GDK_CONTROL_MASK)))
   {
-    row_activated_with_event(GTK_TREE_VIEW(treeview), path, NULL, (GdkEventButton *)event, d);
-    _view_popup_menu(treeview, path, d);
+    row_activated_with_event(GTK_TREE_VIEW(treeview), path, NULL, event, d);
+    view_popup_menu(treeview, event, d);
 
     if(path) gtk_tree_path_free(path);
-    return;
+    return TRUE;
   }
 
   // case of a activation
-  if((!d->singleclick && n_press >= 2 && button == GDK_BUTTON_PRIMARY)
-     || (d->singleclick && n_press == 1 && button == GDK_BUTTON_PRIMARY)
-     || (!d->singleclick && n_press == 1 && button == GDK_BUTTON_PRIMARY && modifier)
+  if((!d->singleclick && event->type == GDK_2BUTTON_PRESS && event->button == GDK_BUTTON_PRIMARY)
+     || (d->singleclick && event->type == GDK_BUTTON_PRESS && event->button == GDK_BUTTON_PRIMARY)
+     || (!d->singleclick && event->type == GDK_BUTTON_PRESS && event->button == GDK_BUTTON_PRIMARY
+         && (dt_modifier_is(event->state, GDK_SHIFT_MASK)
+             || dt_modifier_is(event->state, GDK_CONTROL_MASK)))
      || (d->view_rule == DT_COLLECTION_PROP_MONTH
-         && n_press == 1 && button == GDK_BUTTON_PRIMARY))
+         && event->type == GDK_BUTTON_PRESS && event->button == GDK_BUTTON_PRIMARY))
   {
-    row_activated_with_event(GTK_TREE_VIEW(treeview), path, NULL, (GdkEventButton *)event, d);
+    row_activated_with_event(GTK_TREE_VIEW(treeview), path, NULL, event, d);
 
     if(path) gtk_tree_path_free(path);
-    return;
+    return TRUE;
   }
 
   if(path) gtk_tree_path_free(path);
+  return FALSE;
 }
 
 static gboolean view_onPopupMenu(GtkWidget *treeview, dt_lib_collect_t *d)
@@ -884,7 +729,7 @@ static gboolean view_onPopupMenu(GtkWidget *treeview, dt_lib_collect_t *d)
     return FALSE;
   }
 
-  _view_popup_menu(treeview, NULL, d);
+  view_popup_menu(treeview, NULL, d);
 
   return TRUE; /* we handled this */
 }
@@ -1188,45 +1033,52 @@ static gboolean tree_match_string(GtkTreeModel *model,
 {
   dt_lib_collect_rule_t *dr = (dt_lib_collect_rule_t *)data;
   gchar *str = NULL;
-  gboolean visible;
+  gboolean cur_state, visible;
 
-  gtk_tree_model_get(model, iter, DT_LIB_COLLECT_COL_PATH, &str, -1);
+  gtk_tree_model_get(model, iter,
+                     DT_LIB_COLLECT_COL_PATH, &str,
+                     DT_LIB_COLLECT_COL_VISIBLE, &cur_state, -1);
 
-  // the entry holds a typed search string or a selected node; both filter the
-  // display, so a plain refresh must not restore previously hidden rows
-  gchar *haystack = dr->sensitive ? g_strdup(str) : g_utf8_strdown(str, -1);
-  const int property = _combo_get_active_collection(dr->combo);
-  if(_is_time_property(property) || property == DT_COLLECTION_PROP_DAY)
+  if(dr->typing == FALSE && !cur_state)
   {
-    // handle of numeric value, which can have some operator before the text
     visible = TRUE;
-    if(dr->datetime_range.nb1)
-    {
-      const GTimeSpan nb = dt_datetime_exif_to_gtimespan(haystack);
-
-      if(!dr->datetime_range.operator)
-        visible = (nb >= dr->datetime_range.nb1 && nb <= dr->datetime_range.nb2);
-      else if(strcmp(dr->datetime_range.operator, ">") == 0)
-        visible = (nb > dr->datetime_range.nb1);
-      else if(strcmp(dr->datetime_range.operator, ">=") == 0)
-        visible = (nb >= dr->datetime_range.nb1);
-      else if(strcmp(dr->datetime_range.operator, "<") == 0)
-        visible = (nb < dr->datetime_range.nb1);
-      else if(strcmp(dr->datetime_range.operator, "<=") == 0)
-        visible = (nb <= dr->datetime_range.nb1);
-      else if(strcmp(dr->datetime_range.operator, "<>") == 0)
-        visible = (nb != dr->datetime_range.nb1);
-      else if(dr->datetime_range.nb2)
-        visible = (nb >= dr->datetime_range.nb1 && nb <= dr->datetime_range.nb2);
-    }
   }
-  else if(!dr->searchstring || !dr->searchstring[0])
-    visible = TRUE;
-  else if(dr->startwildcard)
-    visible = g_strrstr(haystack, dr->searchstring) != NULL;
   else
-    visible = g_str_has_prefix(haystack, dr->searchstring);
-  g_free(haystack);
+  {
+    gchar *haystack = dr->sensitive ? g_strdup(str) : g_utf8_strdown(str, -1);
+    const int property = _combo_get_active_collection(dr->combo);
+    if(_is_time_property(property) || property == DT_COLLECTION_PROP_DAY)
+    {
+      // handle of numeric value, which can have some operator before the text
+      visible = TRUE;
+      if(dr->datetime_range.nb1)
+      {
+        const GTimeSpan nb = dt_datetime_exif_to_gtimespan(haystack);
+
+        if(!dr->datetime_range.operator)
+          visible = (nb >= dr->datetime_range.nb1 && nb <= dr->datetime_range.nb2);
+        else if(strcmp(dr->datetime_range.operator, ">") == 0)
+          visible = (nb > dr->datetime_range.nb1);
+        else if(strcmp(dr->datetime_range.operator, ">=") == 0)
+          visible = (nb >= dr->datetime_range.nb1);
+        else if(strcmp(dr->datetime_range.operator, "<") == 0)
+          visible = (nb < dr->datetime_range.nb1);
+        else if(strcmp(dr->datetime_range.operator, "<=") == 0)
+          visible = (nb <= dr->datetime_range.nb1);
+        else if(strcmp(dr->datetime_range.operator, "<>") == 0)
+          visible = (nb != dr->datetime_range.nb1);
+        else if(dr->datetime_range.nb2)
+          visible = (nb >= dr->datetime_range.nb1 && nb <= dr->datetime_range.nb2);
+      }
+    }
+    else if(!dr->searchstring || !dr->searchstring[0])
+      visible = TRUE;
+    else if(dr->startwildcard)
+      visible = g_strrstr(haystack, dr->searchstring) != NULL;
+    else
+      visible = g_str_has_prefix(haystack, dr->searchstring);
+    g_free(haystack);
+  }
 
   g_free(str);
 
@@ -1529,25 +1381,6 @@ static void _expand_select_tree_path(GtkTreePath *path1,
 
 static const char *UNCATEGORIZED_TAG = N_("uncategorized");
 
-static void _update_parent_count(GtkTreeModel *model,
-                                 GtkTreeIter *iter,
-                                 const int count)
-{
-  GtkTreeIter parent = *iter;
-  GtkTreeIter child;
-  guint parentcount;
-
-  do
-  {
-    gtk_tree_model_get(model, &parent,
-                       DT_LIB_COLLECT_COL_COUNT, &parentcount, -1);
-
-    gtk_tree_store_set(GTK_TREE_STORE(model), &parent,
-                       DT_LIB_COLLECT_COL_COUNT, parentcount + count, -1);
-    child = parent;
-  } while (gtk_tree_model_iter_parent(model, &parent, &child));
-}
-
 static void _tree_view(dt_lib_collect_rule_t *dr)
 {
   // update related list
@@ -1840,7 +1673,6 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
       char *name = tuple->name;
       const int count = tuple->count;
       const int status = tuple->status;
-
       if(name == NULL) continue; // safeguard against degenerated db entries
 
       // this is just for tags
@@ -1895,8 +1727,7 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
 
         if(tokens != NULL)
         {
-          // find the number of common parts at the beginning of tokens and
-          // last_tokens
+          // find the number of common parts at the beginning of tokens and last_tokens
           GtkTreeIter parent = last_parent;
           const int tokens_length = string_array_length(tokens);
           int common_length = 0;
@@ -1908,6 +1739,7 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
             {
               common_length++;
             }
+
             // point parent iter to where the entries should be added
             for(int i = common_length; i < last_tokens_length; i++)
             {
@@ -1924,15 +1756,6 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
 #endif
           for(int i = 0; i < common_length; i++)
             dt_util_str_cat(&pth, format_separator, tokens[i]);
-
-          // if we are at the end of the path, and this is a folder, we need to
-          // add the count to all parents. common_length == 0 means 'parent' was
-          // never set to a valid node, and there is no node to update anyway.
-          if(common_length > 0 && !tokens[common_length]
-             && property == DT_COLLECTION_PROP_FOLDERS)
-          {
-            _update_parent_count(model, &parent, count);
-          }
 
           for(char **token = &tokens[common_length]; *token; token++)
           {
@@ -1953,15 +1776,19 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
             index++;
             // also add the item count to parents
             if((property == DT_COLLECTION_PROP_DAY
-                || property == DT_COLLECTION_PROP_FOLDERS
                 || _is_time_property(property)) && !*(token + 1))
             {
-              GtkTreeIter p;
-              // a top-level node has no parent: gtk_tree_model_iter_parent
-              // then returns FALSE and leaves 'p' uninitialized, so passing it
-              // on would cause a crash when dereferenced later
-              if(gtk_tree_model_iter_parent(model, &p, &iter))
-                _update_parent_count(model, &p, count);
+              guint parentcount;
+              GtkTreeIter parent2, child = iter;
+
+              while(gtk_tree_model_iter_parent(model, &parent2, &child))
+              {
+                gtk_tree_model_get(model, &parent2,
+                                   DT_LIB_COLLECT_COL_COUNT, &parentcount, -1);
+                gtk_tree_store_set(GTK_TREE_STORE(model), &parent2,
+                                   DT_LIB_COLLECT_COL_COUNT, count + parentcount, -1);
+                child = parent2;
+              }
             }
 
             common_length++;
@@ -2028,20 +1855,14 @@ static void _tree_view(dt_lib_collect_rule_t *dr)
     ? g_strdup(gtk_entry_get_text(GTK_ENTRY(dr->text)))
     : g_utf8_strdown(gtk_entry_get_text(GTK_ENTRY(dr->text)), -1);
 
-  // selected nodes carry sub-hierarchy suffixes (`*`, `|%`) which the query
-  // expands; strip them for display matching, which uses prefix/substring
-  if(g_str_has_suffix(needle, "|%"))
-    needle[strlen(needle) - 2] = '\0';
-  else if(g_str_has_suffix(needle, "*") || g_str_has_suffix(needle, "%"))
+  if(g_str_has_suffix(needle, "%"))
     needle[strlen(needle) - 1] = '\0';
   dr->startwildcard = needle[0] == '%';
   dr->searchstring =  needle[0] == '%' ? &needle[1] : needle;
   dr->expanded_path = NULL;
 
-  // restrict the tree to matching entries; filter if the user is typing or if
-  // the entry was not auto-filled (a row selection or restart loads text but
-  // should not collapse the tree to a single entry)
-  if(dr->typing || !dr->skip_display_filter)
+  // if needed, we restrict the tree to matching entries
+  if(dr->typing)
     tree_set_visibility(model, dr);
 
   if(!needle[0]) {} // do nothing
@@ -2507,7 +2328,7 @@ static void _list_view(dt_lib_collect_rule_t *dr)
     if(strlen(query) > 0)
     {
       DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
-
+      
       GList *rows = NULL;
 
       while(sqlite3_step(stmt) == SQLITE_ROW)
@@ -2617,11 +2438,11 @@ static void _list_view(dt_lib_collect_rule_t *dr)
       {
         const gboolean sort_by_import_time =
           dt_conf_is_equal("plugins/collect/filmroll_sort", "import time");
-        const gboolean sort_by_folder_name =
+        const gboolean sort_by_folder_name = 
           dt_conf_is_equal("plugins/collect/filmroll_sort", "folder name");
-
+      
         if(sort_by_import_time)
-        {
+        {      
           rows = g_list_sort(rows, _sort_filmroll_by_id);
         }
         else if(sort_by_folder_name)
@@ -2632,21 +2453,21 @@ static void _list_view(dt_lib_collect_rule_t *dr)
         {
           rows = g_list_sort(rows, _sort_filmroll_by_display_name);
         }
-
+      
         if(sort_descending)
           rows = g_list_reverse(rows);
-
+      
         for(GList *l = rows; l; l = l->next)
         {
           filmroll_row_t *r = l->data;
-
+      
           gchar *text = g_strdup(r->value);
           gchar *ptr = text;
           while(!g_utf8_validate(ptr, -1, (const gchar **)&ptr))
             ptr[0] = '?';
-
+      
           gchar *escaped_text = g_markup_escape_text(text, -1);
-
+      
           gtk_list_store_insert_with_values(GTK_LIST_STORE(model), NULL, -1,
                                             DT_LIB_COLLECT_COL_TEXT, r->folder,
                                             DT_LIB_COLLECT_COL_ID, r->id,
@@ -2656,14 +2477,14 @@ static void _list_view(dt_lib_collect_rule_t *dr)
                                             DT_LIB_COLLECT_COL_COUNT, r->count,
                                             DT_LIB_COLLECT_COL_UNREACHABLE, r->status,
                                             -1);
-
+      
           g_free(text);
           g_free(escaped_text);
           g_free(r->folder);
           g_free(r->value);
           g_free(r);
         }
-
+      
         g_list_free(rows);
         rows = NULL;
       }
@@ -2700,27 +2521,25 @@ static void _list_view(dt_lib_collect_rule_t *dr)
   }
 
   // if needed, we restrict the tree to matching entries
-  if(property == DT_COLLECTION_PROP_CAMERA
-     || property == DT_COLLECTION_PROP_FILENAME
-     || property == DT_COLLECTION_PROP_FILMROLL
-     || property == DT_COLLECTION_PROP_LENS
-     || property == DT_COLLECTION_PROP_APERTURE
-     || property == DT_COLLECTION_PROP_FOCAL_LENGTH
-     || property == DT_COLLECTION_PROP_ISO
-     || property == DT_COLLECTION_PROP_MODULE
-     || property == DT_COLLECTION_PROP_ORDER
-     || property == DT_COLLECTION_PROP_RATING
-     || property >= DT_COLLECTION_PROP_METADATA_OFFSET)
+  if(dr->typing
+     && (property == DT_COLLECTION_PROP_CAMERA
+         || property == DT_COLLECTION_PROP_FILENAME
+         || property == DT_COLLECTION_PROP_FILMROLL
+         || property == DT_COLLECTION_PROP_LENS
+         || property == DT_COLLECTION_PROP_APERTURE
+         || property == DT_COLLECTION_PROP_FOCAL_LENGTH
+         || property == DT_COLLECTION_PROP_ISO
+         || property == DT_COLLECTION_PROP_MODULE
+         || property == DT_COLLECTION_PROP_ORDER
+         || property == DT_COLLECTION_PROP_RATING
+         || property >= DT_COLLECTION_PROP_METADATA_OFFSET))
   {
     gchar *needle = g_utf8_strdown(gtk_entry_get_text(GTK_ENTRY(dr->text)), -1);
     if(g_str_has_suffix(needle, "%"))
       needle[strlen(needle) - 1] = '\0';
 
     dr->searchstring = needle;
-    // filter if the user is typing or if the entry was not auto-filled (a row
-    // selection or restart loads text but should not collapse the list to one row)
-    if(dr->typing || !dr->skip_display_filter)
-      gtk_tree_model_foreach(model, (GtkTreeModelForeachFunc)list_match_string, dr);
+    gtk_tree_model_foreach(model, (GtkTreeModelForeachFunc)list_match_string, dr);
     dr->searchstring = NULL;
     g_free(needle);
   }
@@ -2862,7 +2681,7 @@ void view_enter(struct dt_lib_module_t *self, struct dt_view_t *old_view, struct
 {
   dt_lib_collect_t *d = self->data;
   const gboolean hide = dt_lib_is_visible(darktable.view_manager->proxy.module_recentcollect.module);
-  gtk_widget_set_visible(d->history_button, !hide);
+  gtk_widget_set_visible(d->history_box, !hide);
 }
 
 void gui_update(dt_lib_module_t *self)
@@ -2907,12 +2726,6 @@ static void _lib_collect_gui_update(dt_lib_module_t *self)
       g_signal_handlers_block_matched(d->rule[i].text,
                                       G_SIGNAL_MATCH_FUNC, 0, 0, NULL,
                                       entry_changed, NULL);
-      // content replaced from settings (import, history) was not typed, so it
-      // must not filter the display; gui_init() and set_params() override this
-      // for a restored or preset search. Unchanged content keeps its provenance
-      // so a darkroom roundtrip preserves the filter on typed text
-      if(g_strcmp0(gtk_entry_get_text(GTK_ENTRY(d->rule[i].text)), text) != 0)
-        d->rule[i].skip_display_filter = TRUE;
       gtk_entry_set_text(GTK_ENTRY(d->rule[i].text), text);
       gtk_editable_set_position(GTK_EDITABLE(d->rule[i].text), -1);
       g_signal_handlers_unblock_matched(d->rule[i].text,
@@ -2973,207 +2786,18 @@ void gui_reset(dt_lib_module_t *self)
                              DT_COLLECTION_PROP_UNDEF, NULL);
 }
 
-// Returns TRUE if the folder still corresponds to at least one film roll,
-// either directly or as an ancestor of one. This mirrors the folders tree,
-// where a node exists as long as a film roll lives at or below it.
-static gboolean _folder_exists(const char *folder)
-{
-  if(!folder || !*folder) return FALSE;
-
-  gboolean exists = FALSE;
-  sqlite3_stmt *stmt = NULL;
-  gchar *child = g_strconcat(folder, G_DIR_SEPARATOR_S, "%", NULL);
-  DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
-     "SELECT 1 FROM main.film_rolls WHERE folder = ?1 OR folder LIKE ?2 LIMIT 1",
-     -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, folder, -1, SQLITE_TRANSIENT);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, child, -1, SQLITE_TRANSIENT);
-  if(sqlite3_step(stmt) == SQLITE_ROW) exists = TRUE;
-  sqlite3_finalize(stmt);
-  g_free(child);
-  return exists;
-}
-
-// Resolve a folder path to the film roll that best corresponds to it, so
-// that switching from the folders to the film roll view keeps the user near
-// where they were instead of forcing them to retraverse the tree.
-// Returns a newly allocated film roll folder path, or NULL if none exists.
-// Preference order: an exact match (1:1), else the closest film roll that
-// contains the folder (nearest ancestor), else the closest film roll
-// contained in the folder (nearest descendant).
-static gchar *_filmroll_for_folder(const char *folder)
-{
-  if(!folder || !*folder) return NULL;
-
-  gchar *result = NULL;
-  sqlite3_stmt *stmt = NULL;
-
-  // 1:1 exact match
-  DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
-     "SELECT folder FROM main.film_rolls WHERE folder = ?1", -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, folder, -1, SQLITE_TRANSIENT);
-  if(sqlite3_step(stmt) == SQLITE_ROW)
-    result = g_strdup((const char *)sqlite3_column_text(stmt, 0));
-  sqlite3_finalize(stmt);
-  if(result) return result;
-
-  // closest containing film roll (nearest ancestor)
-  DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
-     "SELECT folder FROM main.film_rolls"
-     " WHERE ?1 LIKE folder || ?2"
-     " ORDER BY LENGTH(folder) DESC LIMIT 1", -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, folder, -1, SQLITE_TRANSIENT);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, G_DIR_SEPARATOR_S "%", -1, SQLITE_TRANSIENT);
-  if(sqlite3_step(stmt) == SQLITE_ROW)
-    result = g_strdup((const char *)sqlite3_column_text(stmt, 0));
-  sqlite3_finalize(stmt);
-  if(result) return result;
-
-  // closest contained film roll (nearest descendant)
-  gchar *child_pattern = g_strconcat(folder, G_DIR_SEPARATOR_S, "%", NULL);
-  DT_DEBUG_SQLITE3_PREPARE_V2
-    (dt_database_get(darktable.db),
-     "SELECT folder FROM main.film_rolls"
-     " WHERE folder LIKE ?1"
-     " ORDER BY LENGTH(folder) ASC LIMIT 1", -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, child_pattern, -1, SQLITE_TRANSIENT);
-  if(sqlite3_step(stmt) == SQLITE_ROW)
-    result = g_strdup((const char *)sqlite3_column_text(stmt, 0));
-  sqlite3_finalize(stmt);
-  g_free(child_pattern);
-
-  return result;
-}
-
-// Strip the folders-collection suffixes (`*`, `|%`, trailing separator or
-// `%`) from a rule value to recover a plain filesystem path. Returns a
-// newly allocated string.
-static gchar *_folder_plain_path(const char *text)
-{
-  gchar *folder = g_strdup(text ? text : "");
-  size_t len = strlen(folder);
-  if(len && folder[len - 1] == '*') folder[--len] = '\0';
-  if(len >= 2 && g_str_has_suffix(folder, "|%")) { len -= 2; folder[len] = '\0'; }
-  while(len && (folder[len - 1] == G_DIR_SEPARATOR || folder[len - 1] == '%'))
-    folder[--len] = '\0';
-  return folder;
-}
-
-// When a filesystem operation (move/delete/erase) removes the film roll or
-// folder the active rule points at, repoint it at the closest still existing
-// entry instead of letting the collection module collapse back to the tree
-// root. Selections whose target still exists, and free-form search strings
-// that are no path at all, are left untouched.
-// Returns TRUE if the rule's stored value was changed.
-static gboolean _fixup_stale_selection(dt_lib_collect_t *d)
-{
-  const int active = d->active_rule;
-  const int property = _combo_get_active_collection(d->rule[active].combo);
-
-  if(property != DT_COLLECTION_PROP_FILMROLL
-     && property != DT_COLLECTION_PROP_FOLDERS)
-    return FALSE;
-
-  char confname[200] = { 0 };
-  snprintf(confname, sizeof(confname),
-           "plugins/lighttable/collect/string%1d", active);
-  gchar *text = dt_conf_get_string(confname);
-  if(!text || !text[0])
-  {
-    g_free(text);
-    return FALSE;
-  }
-
-  // a restored rule may have changed property before the combobox refreshes
-  char itemname[200];
-  snprintf(itemname, sizeof(itemname), "plugins/lighttable/collect/item%1d", active);
-  if(property != dt_conf_get_int(itemname))
-  {
-    g_free(text);
-    return FALSE;
-  }
-
-  gchar *folder = _folder_plain_path(text);
-
-  // a free-form search string with a wildcard (e.g. "%007") is no path; only
-  // selections from the tree store absolute paths
-  if(!g_path_is_absolute(folder))
-  {
-    g_free(folder);
-    g_free(text);
-    return FALSE;
-  }
-
-  gboolean changed = FALSE;
-
-  // a folder node survives as long as a film roll lives at or under it, so we
-  // only repoint when it has vanished entirely; film rolls are an exact match
-  // and _filmroll_for_folder() returns the path unchanged while it exists.
-  if(property != DT_COLLECTION_PROP_FOLDERS || !_folder_exists(folder))
-  {
-    gchar *closest = _filmroll_for_folder(folder);
-    if(g_strcmp0(closest, folder) != 0)
-    {
-      dt_conf_set_string(confname, closest ? closest : "");
-      changed = TRUE;
-    }
-    g_free(closest);
-  }
-
-  g_free(folder);
-  g_free(text);
-  return changed;
-}
-
 static void combo_changed(GtkWidget *combo,
                           dt_lib_collect_rule_t *d)
 {
   DT_GUARD_GUI_UPDATE();
+  g_signal_handlers_block_matched(d->text, G_SIGNAL_MATCH_FUNC, 0, 0, NULL,
+                                  entry_changed, NULL);
+  gtk_entry_set_text(GTK_ENTRY(d->text), "");
+  g_signal_handlers_unblock_matched(d->text, G_SIGNAL_MATCH_FUNC, 0, 0, NULL,
+                                    entry_changed, NULL);
   dt_lib_collect_t *c = get_collect(d);
   c->active_rule = d->num;
   const int property = _combo_get_active_collection(d->combo);
-
-  // When switching between the film roll and folders views, both store the
-  // full folder path as their value, so we carry the current selection over
-  // instead of forcing the user to retraverse the tree to find where they
-  // were.
-  // - film roll -> folders: keep the path verbatim (same exact-match query,
-  //   the displayed collection is left unchanged and the tree opens there).
-  // - folders -> film roll: resolve the folder to the closest film roll
-  //   (1:1 match, else nearest containing/contained film roll).
-  char confname[200] = { 0 };
-  snprintf(confname, sizeof(confname),
-           "plugins/lighttable/collect/item%1d", d->num);
-  const int prev_property = dt_conf_get_int(confname);
-  const gchar *cur_text = gtk_entry_get_text(GTK_ENTRY(d->text));
-  const gboolean has_text = cur_text && cur_text[0];
-
-  const gboolean keep_path = prev_property == DT_COLLECTION_PROP_FILMROLL
-                             && property == DT_COLLECTION_PROP_FOLDERS
-                             && has_text;
-
-  gchar *resolved_filmroll = NULL;
-  if(prev_property == DT_COLLECTION_PROP_FOLDERS
-     && property == DT_COLLECTION_PROP_FILMROLL
-     && has_text)
-  {
-    gchar *folder = _folder_plain_path(cur_text);
-    resolved_filmroll = _filmroll_for_folder(folder);
-    g_free(folder);
-  }
-
-  g_signal_handlers_block_matched(d->text, G_SIGNAL_MATCH_FUNC, 0, 0, NULL,
-                                  entry_changed, NULL);
-  if(resolved_filmroll)
-    gtk_entry_set_text(GTK_ENTRY(d->text), resolved_filmroll);
-  else if(!keep_path)
-    gtk_entry_set_text(GTK_ENTRY(d->text), "");
-  g_signal_handlers_unblock_matched(d->text, G_SIGNAL_MATCH_FUNC, 0, 0, NULL,
-                                    entry_changed, NULL);
-  g_free(resolved_filmroll);
 
   if(property == DT_COLLECTION_PROP_FOLDERS
      || property == DT_COLLECTION_PROP_TAG
@@ -3189,6 +2813,8 @@ static void combo_changed(GtkWidget *combo,
   gchar *order = NULL;
   if(c->active_rule == 0)
   {
+    const int prev_property = dt_conf_get_int("plugins/lighttable/collect/item0");
+
     if(prev_property != DT_COLLECTION_PROP_TAG
        && property == DT_COLLECTION_PROP_TAG)
     {
@@ -3249,7 +2875,7 @@ static void row_activated_with_event(GtkTreeView *view,
 
   if(text && strlen(text) > 0)
   {
-    if(dt_modifier_is(dt_gdk_event_get_state(event), GDK_SHIFT_MASK | GDK_CONTROL_MASK))
+    if(dt_modifier_is(event->state, GDK_SHIFT_MASK | GDK_CONTROL_MASK))
     {
       if(item == DT_COLLECTION_PROP_FILMROLL)
       {
@@ -3301,7 +2927,7 @@ static void row_activated_with_event(GtkTreeView *view,
       {
         /* if a tag has children, ctrl-clicking on a parent node
          * should display all images under this hierarchy. */
-        if(dt_modifier_is(dt_gdk_event_get_state(event), GDK_CONTROL_MASK))
+        if(dt_modifier_is(event->state, GDK_CONTROL_MASK))
         {
           gchar *n_text = g_strconcat(text, "|%", NULL);
           g_free(text);
@@ -3309,7 +2935,7 @@ static void row_activated_with_event(GtkTreeView *view,
         }
         /* if a tag has children, left-clicking on a parent node
          * should display all images in and under this hierarchy. */
-        else if(!dt_modifier_is(dt_gdk_event_get_state(event), GDK_SHIFT_MASK))
+        else if(!dt_modifier_is(event->state, GDK_SHIFT_MASK))
         {
           gchar *n_text = g_strconcat(text, "*", NULL);
           g_free(text);
@@ -3336,11 +2962,6 @@ static void row_activated_with_event(GtkTreeView *view,
   g_signal_handlers_unblock_matched(d->rule[active].text,
                                     G_SIGNAL_MATCH_FUNC, 0, 0, NULL, entry_changed, NULL);
   g_free(text);
-
-  // the entry was just filled from the selected row, not typed; keep the
-  // display unfiltered until the user actually types, so a later refresh
-  // (e.g. returning from darkroom) does not collapse the list to one row
-  d->rule[active].skip_display_filter = TRUE;
 
   if(item == DT_COLLECTION_PROP_TAG
      || (item == DT_COLLECTION_PROP_FOLDERS && !force_update_view)
@@ -3370,24 +2991,6 @@ static void row_activated_with_event(GtkTreeView *view,
   dt_control_queue_redraw_center();
 }
 
-// keep a typed operator (>=1, [1;5], >=1/125); the row text is only the value.
-static gboolean _entry_is_operator_expression(const int property,
-                                              const gchar *text)
-{
-  gchar *operator = NULL, *number1 = NULL, *number2 = NULL;
-
-  if(property == DT_COLLECTION_PROP_EXPOSURE)
-    dt_collection_split_operator_exposure(text, &number1, &number2, &operator);
-  else
-    dt_collection_split_operator_number(text, &number1, &number2, &operator);
-
-  const gboolean is_op = (operator != NULL);
-  g_free(operator);
-  g_free(number1);
-  g_free(number2);
-  return is_op;
-}
-
 static void entry_activated(GtkWidget *entry,
                             dt_lib_collect_rule_t *d)
 {
@@ -3412,9 +3015,7 @@ static void entry_activated(GtkWidget *entry,
     rows = gtk_tree_model_iter_n_children(model, NULL);
 
     // if only one row, press enter in entry box to fill it with the row value
-    // keep a typed operator (>=1, [1;5], >=1/125); the row text is only the value.
-    if(rows == 1
-       && !_entry_is_operator_expression(property, gtk_entry_get_text(GTK_ENTRY(d->text))))
+    if(rows == 1)
     {
       GtkTreeIter iter;
       if(gtk_tree_model_get_iter_first(model, &iter))
@@ -3453,8 +3054,6 @@ static void entry_changed(GtkEntry *entry,
                           dt_lib_collect_rule_t *dr)
 {
   dr->typing = TRUE;
-  // the entry now holds user-typed text, so plain refreshes may filter on it
-  dr->skip_display_filter = FALSE;
   update_view(dr);
 }
 
@@ -3463,8 +3062,9 @@ int position(const dt_lib_module_t *self)
   return 400;
 }
 
-static void entry_focus_in_callback(GtkEventController *controller,
-                                    dt_lib_collect_rule_t *d)
+static gboolean entry_focus_in_callback(GtkWidget *w,
+                                        GdkEventFocus *event,
+                                        dt_lib_collect_rule_t *d)
 {
   dt_lib_collect_t *c = get_collect(d);
   if(c->active_rule != d->num)
@@ -3472,43 +3072,13 @@ static void entry_focus_in_callback(GtkEventController *controller,
     c->active_rule = d->num;
     update_view(c->rule + c->active_rule);
   }
+
+  return FALSE;
 }
 
-static gboolean _process_variant_params(GVariant *parameter,
-                                        gpointer userdata,
-                                        dt_lib_collect_mode_t *mode,
-                                        dt_lib_collect_rule_t **d)
+static void menuitem_mode(GtkMenuItem *menuitem,
+                          dt_lib_collect_rule_t *d)
 {
-  const gsize nb = g_variant_n_children(parameter);
-
-  if(nb != 2)
-    return FALSE;
-
-  dt_lib_collect_t *m = (dt_lib_collect_t *)userdata;
-
-  GVariant *v = g_variant_get_child_value(parameter, 0);
-  *mode = g_variant_get_int32(v);
-  g_variant_unref(v);
-  
-  v = g_variant_get_child_value(parameter, 1);
-  const int rule_index = g_variant_get_int32(v);
-  g_variant_unref(v);
-
-  *d = &m->rule[rule_index];
-
-  return TRUE;
-}
-
-static void _menuitem_mode(GSimpleAction *action,
-                           GVariant *parameter,
-                           gpointer userdata)
-{
-  dt_lib_collect_mode_t mode;
-  dt_lib_collect_rule_t *d = NULL;
-
-  if(!_process_variant_params(parameter, userdata, &mode, &d))
-    return;
-
   // add next row with and operator
   const int _a = dt_conf_get_int("plugins/lighttable/collect/num_rules");
   const int active = CLAMP(_a, 1, MAX_RULES);
@@ -3517,6 +3087,8 @@ static void _menuitem_mode(GSimpleAction *action,
   {
     char confname[200] = { 0 };
     snprintf(confname, sizeof(confname), "plugins/lighttable/collect/mode%1d", active);
+    const dt_lib_collect_mode_t mode =
+      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(menuitem), "menuitem_mode"));
 
     dt_conf_set_int(confname, mode);
     snprintf(confname, sizeof(confname), "plugins/lighttable/collect/string%1d", active);
@@ -3531,22 +3103,17 @@ static void _menuitem_mode(GSimpleAction *action,
                              DT_COLLECTION_PROP_UNDEF, NULL);
 }
 
-static void _menuitem_mode_change(GSimpleAction *action,
-                                  GVariant *parameter,
-                                  gpointer userdata)
+static void menuitem_mode_change(GtkMenuItem *menuitem,
+                                 dt_lib_collect_rule_t *d)
 {
-  dt_lib_collect_mode_t mode;
-  dt_lib_collect_rule_t *d = NULL;
-
-  if(!_process_variant_params(parameter, userdata, &mode, &d))
-    return;
-
   // add next row with and operator
   const int num = d->num + 1;
   if(num < MAX_RULES && num > 0)
   {
     char confname[200] = { 0 };
     snprintf(confname, sizeof(confname), "plugins/lighttable/collect/mode%1d", num);
+    const dt_lib_collect_mode_t mode =
+      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(menuitem), "menuitem_mode"));
     dt_conf_set_int(confname, mode);
   }
   dt_lib_collect_t *c = get_collect(d);
@@ -3554,34 +3121,6 @@ static void _menuitem_mode_change(GSimpleAction *action,
   dt_collection_update_query(darktable.collection,
                              DT_COLLECTION_CHANGE_NEW_QUERY,
                              DT_COLLECTION_PROP_UNDEF, NULL);
-}
-
-static void _navigation_update(dt_lib_collect_t *d)
-{
-  gtk_widget_set_sensitive(d->back, dt_collection_navigation_available(-1));
-  gtk_widget_set_sensitive(d->forward, dt_collection_navigation_available(1));
-}
-
-static void _navigation_changed(gpointer instance,
-                                 const dt_collection_change_t query_change,
-                                 const dt_collection_properties_t changed_property,
-                                 gpointer imgs,
-                                 const int next,
-                                 gpointer self)
-{
-  _navigation_update(((dt_lib_module_t *)self)->data);
-}
-
-static void _navigation_back(GtkWidget *widget, gpointer user_data)
-{
-  dt_collection_navigation_go(-1);
-  _navigation_update(((dt_lib_module_t *)user_data)->data);
-}
-
-static void _navigation_forward(GtkWidget *widget, gpointer user_data)
-{
-  dt_collection_navigation_go(1);
-  _navigation_update(((dt_lib_module_t *)user_data)->data);
 }
 
 static void collection_updated(gpointer instance,
@@ -3598,14 +3137,9 @@ static void collection_updated(gpointer instance,
   d->view_rule = -1;
   d->rule[d->active_rule].typing = FALSE;
 
-  // if a move/delete/erase removed the selected film roll/folder, repoint the
-  // rule at the closest survivor so we don't collapse back to the tree root
-  const gboolean repointed = _fixup_stale_selection(d);
-
   // determine if we want to refresh the tree or not
   gboolean refresh = TRUE;
-  if(!repointed
-     && query_change == DT_COLLECTION_CHANGE_RELOAD
+  if(query_change == DT_COLLECTION_CHANGE_RELOAD
      && changed_property != DT_COLLECTION_PROP_UNDEF)
   {
     // if we only reload the collection, that means that we don't
@@ -3625,19 +3159,6 @@ static void collection_updated(gpointer instance,
 
   if(refresh)
     _lib_collect_gui_update(self);
-
-  if(repointed)
-  {
-    // the collection was queried from the now-stale rule; re-run it from the
-    // corrected value so the displayed images follow the new selection. Block
-    // ourselves to avoid recursing through this same handler.
-    dt_control_signal_block_by_func(darktable.signals, G_CALLBACK(collection_updated),
-                                    darktable.view_manager->proxy.module_collect.module);
-    dt_collection_update_query(darktable.collection, DT_COLLECTION_CHANGE_NEW_QUERY,
-                               DT_COLLECTION_PROP_UNDEF, NULL);
-    dt_control_signal_unblock_by_func(darktable.signals, G_CALLBACK(collection_updated),
-                                      darktable.view_manager->proxy.module_collect.module);
-  }
 }
 
 
@@ -3815,15 +3336,9 @@ static void _metadata_changed(gpointer instance,
   }
 }
 
-static void _menuitem_clear(GSimpleAction *simple,
-                            GVariant *parameter,
-                            gpointer userdata)
+static void menuitem_clear(GtkMenuItem *menuitem,
+                           dt_lib_collect_rule_t *d)
 {
-  dt_lib_collect_t *m = (dt_lib_collect_t*) userdata;
-
-  const int index = g_variant_get_int32(parameter);
-  dt_lib_collect_rule_t *d = &m->rule[index];
-
   // remove this row, or if 1st, clear text entry box
   const int _a = dt_conf_get_int("plugins/lighttable/collect/num_rules");
   const int active = CLAMP(_a, 1, MAX_RULES);
@@ -3839,7 +3354,6 @@ static void _menuitem_clear(GSimpleAction *simple,
     dt_conf_set_int("plugins/lighttable/collect/item0", 0);
     dt_conf_set_string("plugins/lighttable/collect/string0", "");
     d->typing = FALSE;
-    d->skip_display_filter = FALSE;
   }
   // move up all still active rules by one.
   for(int i = d->num; i < MAX_RULES - 1; i++)
@@ -3859,22 +3373,9 @@ static void _menuitem_clear(GSimpleAction *simple,
       dt_conf_set_int(confname, item);
       snprintf(confname, sizeof(confname), "plugins/lighttable/collect/string%1d", i);
       dt_conf_set_string(confname, string);
-      // the flag travels with its content, like the conf values above
-      m->rule[i].skip_display_filter = m->rule[i + 1].skip_display_filter;
-      // the entry still shows the text of the removed rule; sync it with the
-      // moved value, or a later refresh would read the mismatch as a new
-      // search and overwrite the flag that just moved here
-      g_signal_handlers_block_matched(m->rule[i].text, G_SIGNAL_MATCH_FUNC, 0, 0, NULL,
-                                      entry_changed, NULL);
-      gtk_entry_set_text(GTK_ENTRY(m->rule[i].text), string);
-      gtk_editable_set_position(GTK_EDITABLE(m->rule[i].text), -1);
-      g_signal_handlers_unblock_matched(m->rule[i].text, G_SIGNAL_MATCH_FUNC, 0, 0, NULL,
-                                        entry_changed, NULL);
       g_free(string);
     }
   }
-  // the vacated top slot gets no content; start neutral
-  m->rule[MAX_RULES - 1].skip_display_filter = FALSE;
 
   c->view_rule = -1;
   dt_collection_update_query(darktable.collection,
@@ -3882,71 +3383,74 @@ static void _menuitem_clear(GSimpleAction *simple,
                              DT_COLLECTION_PROP_UNDEF, NULL);
 }
 
-static gboolean _popup_menu_idle(gpointer user_data)
+static gboolean popup_button_callback(GtkWidget *widget,
+                                      GdkEventButton *event,
+                                      dt_lib_collect_rule_t *d)
 {
-  gtk_popover_popup(GTK_POPOVER(user_data));
-  return G_SOURCE_REMOVE;
-}
+  if(event->button != 1)
+    return FALSE;
 
-static void popup_button_callback_cb(GtkGestureSingle *gesture,
-                                     int n_press,
-                                     double x,
-                                     double y,
-                                     dt_lib_collect_rule_t *d)
-{
-  if(gtk_gesture_single_get_current_button(gesture) != GDK_BUTTON_PRIMARY)
-    return;
-
-  GMenu *menu = g_menu_new();
+  GtkWidget *menu = gtk_menu_new();
+  GtkWidget *mi;
   const int _a = dt_conf_get_int("plugins/lighttable/collect/num_rules");
   const int active = CLAMP(_a, 1, MAX_RULES);
 
-  gchar *action;
-  
-  action = g_strdup_printf("collect.clear(%d)", d->num);
-  g_menu_append(menu, _("clear this rule"), action);
-  g_free(action);
-  
+  mi = gtk_menu_item_new_with_label(_("clear this rule"));
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+  g_signal_connect(G_OBJECT(mi), "activate", G_CALLBACK(menuitem_clear), d);
+
   if(d->num == active - 1)
   {
-    const char *fmt = "collect.mode((%d,%d))";
+    mi = gtk_menu_item_new_with_label(_("narrow down search"));
+    g_object_set_data(G_OBJECT(mi), "menuitem_mode",
+                      GINT_TO_POINTER(DT_LIB_COLLECT_MODE_AND));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+    g_signal_connect(G_OBJECT(mi), "activate",
+                     G_CALLBACK(menuitem_mode), d);
 
-    action = g_strdup_printf(fmt, DT_LIB_COLLECT_MODE_AND, d->num);
-    g_menu_append(menu, _("narrow down search"), action);
-    g_free(action);
+    mi = gtk_menu_item_new_with_label(_("add more images"));
+    g_object_set_data(G_OBJECT(mi), "menuitem_mode",
+                      GINT_TO_POINTER(DT_LIB_COLLECT_MODE_OR));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+    g_signal_connect(G_OBJECT(mi), "activate",
+                     G_CALLBACK(menuitem_mode), d);
 
-    action = g_strdup_printf(fmt, DT_LIB_COLLECT_MODE_OR, d->num);
-    g_menu_append(menu, _("add more images"), action);
-    g_free(action);
-
-    action = g_strdup_printf(fmt, DT_LIB_COLLECT_MODE_AND_NOT, d->num);
-    g_menu_append(menu, _("exclude images"), action);
-    g_free(action);
+    mi = gtk_menu_item_new_with_label(_("exclude images"));
+    g_object_set_data(G_OBJECT(mi), "menuitem_mode",
+                      GINT_TO_POINTER(DT_LIB_COLLECT_MODE_AND_NOT));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+    g_signal_connect(G_OBJECT(mi), "activate",
+                     G_CALLBACK(menuitem_mode), d);
   }
   else if(d->num < active - 1)
   {
-    const char *fmt = "collect.modechange((%d,%d))";
+    mi = gtk_menu_item_new_with_label(_("change to: and"));
+    g_object_set_data(G_OBJECT(mi), "menuitem_mode",
+                      GINT_TO_POINTER(DT_LIB_COLLECT_MODE_AND));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+    g_signal_connect(G_OBJECT(mi), "activate",
+                     G_CALLBACK(menuitem_mode_change), d);
 
-    action = g_strdup_printf(fmt, DT_LIB_COLLECT_MODE_AND, d->num);
-    g_menu_append(menu, _("change to: and"), action);
-    g_free(action);
+    mi = gtk_menu_item_new_with_label(_("change to: or"));
+    g_object_set_data(G_OBJECT(mi), "menuitem_mode",
+                      GINT_TO_POINTER(DT_LIB_COLLECT_MODE_OR));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+    g_signal_connect(G_OBJECT(mi), "activate",
+                     G_CALLBACK(menuitem_mode_change), d);
 
-    action = g_strdup_printf(fmt, DT_LIB_COLLECT_MODE_OR, d->num);
-    g_menu_append(menu, _("change to: or"), action);
-    g_free(action);
-
-    action = g_strdup_printf(fmt, DT_LIB_COLLECT_MODE_AND_NOT, d->num);
-    g_menu_append(menu, _("change to: except"), action);
-    g_free(action);
+    mi = gtk_menu_item_new_with_label(_("change to: except"));
+    g_object_set_data(G_OBJECT(mi), "menuitem_mode",
+                      GINT_TO_POINTER(DT_LIB_COLLECT_MODE_AND_NOT));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+    g_signal_connect(G_OBJECT(mi), "activate",
+                     G_CALLBACK(menuitem_mode_change), d);
   }
 
-  GtkWidget *popover_menu = dt_gui_popover_menu_from_model(d->button, menu);
-  g_object_unref(menu);
+  gtk_widget_show_all(GTK_WIDGET(menu));
 
-  // the click gesture still holds the implicit grab while this handler runs,
-  // which would keep the popover from taking its own grab; defer the popup
-  // to the next main loop iteration
-  g_idle_add(_popup_menu_idle, popover_menu);
+  gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent *)event);
+
+  return TRUE;
 }
 
 static void view_set_click(gpointer instance,
@@ -4020,9 +3524,8 @@ static void _populate_collect_combo(GtkWidget *w)
 #undef ADD_COLLECT_ENTRY
 }
 
-static void _menuitem_preferences(GSimpleAction *action,
-                                  GVariant *parameter,
-                                  gpointer user_data)
+void _menuitem_preferences(GtkMenuItem *menuitem,
+                           dt_lib_module_t *self)
 {
   GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
   GtkWidget *dialog = gtk_dialog_new_with_buttons
@@ -4032,7 +3535,7 @@ static void _menuitem_preferences(GSimpleAction *action,
      _("_save"), GTK_RESPONSE_ACCEPT, NULL);
   gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
   dt_prefs_init_dialog_collect(dialog);
-  dt_gui_connect_key(dialog, dt_handle_dialog_enter, NULL);
+  g_signal_connect(dialog, "key-press-event", G_CALLBACK(dt_handle_dialog_enter), NULL);
 
 #ifdef GDK_WINDOWING_QUARTZ
   dt_osx_disallow_fullscreen(dialog);
@@ -4045,12 +3548,12 @@ static void _menuitem_preferences(GSimpleAction *action,
                              DT_COLLECTION_PROP_UNDEF, NULL);
 }
 
-void set_preferences(GMenu *menu, GActionGroup *action_group, dt_lib_module_t *self)
+void set_preferences(void *menu,
+                     dt_lib_module_t *self)
 {
-  GSimpleAction *action = g_simple_action_new("preferences", NULL);
-  g_signal_connect(action, "activate", G_CALLBACK(_menuitem_preferences), self);
-  g_action_map_add_action(G_ACTION_MAP(action_group), G_ACTION(action));
-  g_menu_append(menu, _("preferences..."), "presets.preferences");
+  GtkWidget *mi = gtk_menu_item_new_with_label(_("preferences..."));
+  g_signal_connect(G_OBJECT(mi), "activate", G_CALLBACK(_menuitem_preferences), self);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
 }
 
 static gint _sort_model_func(GtkTreeModel *model,
@@ -4065,12 +3568,12 @@ static gint _sort_model_func(GtkTreeModel *model,
 }
 
 #ifdef _WIN32
-static void _mount_changed(GVolumeMonitor *volume_monitor,
-                           GMount *mount,
-                           dt_lib_module_t *self)
+void _mount_changed(GVolumeMonitor *volume_monitor,
+                    GMount *mount,
+                    dt_lib_module_t *self)
 #else
-static void _mount_changed(GUnixMountMonitor *monitor,
-                           dt_lib_module_t *self)
+void _mount_changed(GUnixMountMonitor *monitor,
+                    dt_lib_module_t *self)
 #endif
 {
   dt_lib_collect_t *d = self->data;
@@ -4095,12 +3598,11 @@ static void _mount_changed(GUnixMountMonitor *monitor,
   }
 }
 
-static void _history_apply(GSimpleAction *action,
-                           GVariant *parameter,
-                           gpointer user_data)
+static void _history_apply(GtkWidget *widget,
+                           dt_lib_module_t *self)
 {
-  const int hid = g_variant_get_int32(parameter);
-  
+  const int hid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "history"));
+
   if(hid < 0
      || hid >= dt_conf_get_int("plugins/lighttable/collect/history_max"))
     return;
@@ -4167,7 +3669,7 @@ static void _history_pretty_print(const char *buf,
     {
       if(k > 0)
       {
-        c = g_strlcpy(out, "   ", outsize);
+        c = g_strlcpy(out, "<i>   ", outsize);
         out += c;
         outsize -= c;
         switch(mode)
@@ -4188,7 +3690,7 @@ static void _history_pretty_print(const char *buf,
             outsize -= c;
             break;
         }
-        c = g_strlcpy(out, "   ", outsize);
+        c = g_strlcpy(out, "   </i>", outsize);
         out += c;
         outsize -= c;
       }
@@ -4202,9 +3704,9 @@ static void _history_pretty_print(const char *buf,
       else if(item == DT_COLLECTION_PROP_FILMROLL)
         pretty = g_strdup(dt_image_film_roll_name(str));
       else
-        pretty = g_strdup(str);
+        pretty = g_markup_escape_text(str, -1);
 
-      c = snprintf(out, outsize, "%s: %s",
+      c = snprintf(out, outsize, "<b>%s</b> %s",
                    item < DT_COLLECTION_PROP_LAST ? dt_collection_name(item) : "???",
                    pretty);
       g_free(pretty);
@@ -4219,27 +3721,9 @@ static void _history_pretty_print(const char *buf,
 static void _history_show(GtkWidget *widget,
                           dt_lib_module_t *self)
 {
-  GActionGroup *action_group = gtk_widget_get_action_group(widget, "history");
-  if(action_group == NULL)
-  {
-    GActionEntry action_entries[] =
-    {
-      { "activate", _history_apply, "i", NULL }
-    };
-
-    action_group = G_ACTION_GROUP(g_simple_action_group_new());
-    g_action_map_add_action_entries(G_ACTION_MAP(action_group),
-                                    action_entries,
-                                    G_N_ELEMENTS(action_entries),
-                                    self);
-    gtk_widget_insert_action_group(widget, 
-                                   "history",
-                                   G_ACTION_GROUP(action_group));
-    g_object_unref(action_group);
-  }
-
   // we show a popup with all the history entries
-  GMenu *menu = g_menu_new();
+  GtkMenuShell *pop = GTK_MENU_SHELL(gtk_menu_new());
+  gtk_widget_set_size_request(GTK_WIDGET(pop), 200, -1);
 
   const int maxitems = dt_conf_get_int("plugins/lighttable/collect/history_max");
 
@@ -4252,20 +3736,19 @@ static void _history_show(GtkWidget *widget,
     {
       char str[2048] = { 0 };
       _history_pretty_print(line, str, sizeof(str));
-      gchar *action = g_strdup_printf("history.activate(%i)", i);
-      gchar *label = dt_str_unmnemonic(str);
-      g_menu_append(menu, label, action);
-      g_free(label);
-      g_free(action);
+      GtkWidget *smt = gtk_menu_item_new_with_label(str);
+      gtk_widget_set_tooltip_markup(smt, str);
+      GtkWidget *child = gtk_bin_get_child(GTK_BIN(smt));
+      gtk_label_set_use_markup(GTK_LABEL(child), TRUE);
+      g_object_set_data(G_OBJECT(smt), "history", GINT_TO_POINTER(i));
+      g_signal_connect(G_OBJECT(smt), "activate", G_CALLBACK(_history_apply), self);
+      gtk_menu_shell_append(pop, smt);
     }
     else
       break;
   }
 
-  // popup the menu
-  GtkWidget *popover_menu = dt_gui_popover_menu_from_model(GTK_WIDGET(widget), menu);
-  g_object_unref(menu);
-  gtk_popover_popup(GTK_POPOVER(popover_menu));
+  dt_gui_menu_popup(GTK_MENU(pop), widget, GDK_GRAVITY_SOUTH, GDK_GRAVITY_NORTH);
 }
 
 static void _history_previous(dt_action_t *action)
@@ -4317,33 +3800,12 @@ GtkWidget *gui_tool_box(dt_lib_module_t *self)
   return sortb;
 }
 
-// a row selection writes a plain value, or a node path with a `*` or `|%`
-// suffix; a `%` anywhere else can only have been typed
-static gboolean _is_typed_search(const char *text)
-{
-  if(!text) return FALSE;
-  size_t len = strlen(text);
-  if(g_str_has_suffix(text, "|%")) len -= 2;
-  return memchr(text, '%', len) != NULL;
-}
-
 void gui_init(dt_lib_module_t *self)
 {
   dt_lib_collect_t *d = self->data = calloc(1, sizeof(dt_lib_collect_t));
 
   self->widget = dt_gui_vbox();
   dt_gui_add_class(self->widget, "dt_spacing_sw");
-
-  // setup the actions for this module
-  const GActionEntry entries[] = {
-    { "clear",       _menuitem_clear,       "i"    },
-    { "mode",        _menuitem_mode,        "(ii)" },
-    { "modechange",  _menuitem_mode_change, "(ii)" }
-  };
-
-  d->action_group = g_simple_action_group_new();
-  g_action_map_add_action_entries(G_ACTION_MAP(d->action_group), entries, G_N_ELEMENTS(entries), d);
-  gtk_widget_insert_action_group(self->widget, "collect", G_ACTION_GROUP(d->action_group));
 
   d->active_rule = 0;
   d->nb_rules = 0;
@@ -4368,14 +3830,17 @@ void gui_init(dt_lib_module_t *self)
 
     d->rule[i].text = w = dt_ui_entry_new(10);
     gtk_widget_add_events(w, GDK_FOCUS_CHANGE_MASK | GDK_KEY_PRESS_MASK);
-    dt_gui_connect_focus(w, entry_focus_in_callback, NULL, d->rule + i);
+    g_signal_connect(G_OBJECT(w), "focus-in-event",
+                     G_CALLBACK(entry_focus_in_callback), d->rule + i);
     g_signal_connect(G_OBJECT(w), "changed", G_CALLBACK(entry_changed), d->rule + i);
     g_signal_connect(G_OBJECT(w), "activate", G_CALLBACK(entry_activated), d->rule + i);
     gtk_entry_set_width_chars(GTK_ENTRY(w), 5);
 
     d->rule[i].button = w = dtgtk_button_new(dtgtk_cairo_paint_presets, 0, NULL);
     dt_gui_add_class(GTK_WIDGET(w), "dt_big_btn_canvas");
-    dt_gui_connect_click(w, popup_button_callback_cb, NULL, d->rule + i);
+    gtk_widget_set_events(w, GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(G_OBJECT(w), "button-press-event",
+                     G_CALLBACK(popup_button_callback), d->rule + i);
 
     d->rule[i].hbox = dt_gui_hbox(d->rule[i].combo, dt_gui_expand(d->rule[i].text), d->rule[i].button);
     gtk_widget_set_name(d->rule[i].hbox, "lib-dtbutton");
@@ -4386,17 +3851,8 @@ void gui_init(dt_lib_module_t *self)
   d->view_rule = -1;
   d->view = view;
   gtk_tree_view_set_headers_visible(view, FALSE);
-  /* the treeview owns an internal bubble-phase GtkGestureMultiPress that
-   * would fight our own selection handling: use a CAPTURE-phase gesture
-   * that claims the sequence, replicating the event consumption of the
-   * pre-migration button-press-event handler */
-  GtkGesture *gesture = gtk_gesture_multi_press_new(GTK_WIDGET(view));
-  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(gesture),
-                                             GTK_PHASE_CAPTURE);
-  dt_gui_add_controller(GTK_WIDGET(view), gesture);
-  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gesture), 0);
-  g_signal_connect(gesture, "pressed", G_CALLBACK(view_onButtonPressed_cb), d);
-  g_signal_connect(gesture, "begin", G_CALLBACK(_gesture_begin_claim), d);
+  g_signal_connect(G_OBJECT(view), "button-press-event",
+                   G_CALLBACK(view_onButtonPressed), d);
   g_signal_connect(G_OBJECT(view), "popup-menu", G_CALLBACK(view_onPopupMenu), d);
 
   GtkTreeViewColumn *col = gtk_tree_view_column_new();
@@ -4429,33 +3885,17 @@ void gui_init(dt_lib_module_t *self)
                                            DT_LIB_COLLECT_COL_VISIBLE);
   g_object_unref(treemodel);
 
-  // the bottom buttons for the rules. the actions keep their names for
-  // shortcuts; the buttons show the symbols, which need no translation
-  d->back = dt_action_button_new(self,
-                                 N_("back"),
-                                 G_CALLBACK(_navigation_back), self,
-                                 _("go back to the previous collection"),
-                                 0, 0);
-  gtk_button_set_label(GTK_BUTTON(d->back), "<");
-  d->forward = dt_action_button_new(self,
-                                    N_("forward"),
-                                    G_CALLBACK(_navigation_forward), self,
-                                    _("go forward to the next collection"),
-                                    0, 0);
-  gtk_button_set_label(GTK_BUTTON(d->forward), ">");
-  dt_collection_navigation_record_current();
-  _navigation_update(d);
-
-  d->history_button = dt_action_button_new(self,
-                                           N_("history"),
-                                           G_CALLBACK(_history_show), self,
-                                           _("revert to a previous set of rules"),
-                                           GDK_KEY_k, GDK_CONTROL_MASK);
-  // homogeneous halves align the history button with those in filtering lib
-  d->history_box = dt_gui_hbox(dt_gui_hbox(d->back, d->forward), d->history_button);
+  // the bottom buttons for the rules
+  GtkWidget *btn = dt_action_button_new(self,
+                                        N_("history"),
+                                        G_CALLBACK(_history_show), self,
+                                        _("revert to a previous set of rules"),
+                                        GDK_KEY_k, GDK_CONTROL_MASK);
+  // dummy widget just to ensure alignment of history button with those in filtering lib
+  d->history_box = dt_gui_hbox(dt_gui_expand(gtk_drawing_area_new()), btn);
   gtk_box_set_homogeneous(GTK_BOX(d->history_box), TRUE);
   gtk_widget_show_all(d->history_box);
-  gtk_widget_set_no_show_all(d->history_button, TRUE);
+  gtk_widget_set_no_show_all(d->history_box, TRUE);
 
   dt_gui_box_add(self->widget, dt_ui_resize_wrap(GTK_WIDGET(view), 200,
                                                  "plugins/lighttable/collect/windowheight"),
@@ -4466,16 +3906,6 @@ void gui_init(dt_lib_module_t *self)
   darktable.view_manager->proxy.module_collect.update = _lib_collect_gui_update;
 
   _lib_collect_gui_update(self);
-
-  // filling the entries from settings marks every rule as auto-filled; a
-  // restored search must still filter, while a restored row selection must not
-  char confname[200] = { 0 };
-  for(int i = 0; i < d->nb_rules; i++)
-  {
-    snprintf(confname, sizeof(confname), "plugins/lighttable/collect/string%1d", i);
-    d->rule[i].skip_display_filter =
-      !_is_typed_search(dt_conf_get_string_const(confname));
-  }
 
   if(_combo_get_active_collection(d->rule[0].combo) == DT_COLLECTION_PROP_TAG)
   {
@@ -4504,7 +3934,6 @@ void gui_init(dt_lib_module_t *self)
                                DT_COLLECTION_PROP_MODULE, NULL);
 
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_COLLECTION_CHANGED, collection_updated);
-  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_COLLECTION_CHANGED, _navigation_changed);
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_FILMROLLS_CHANGED, filmrolls_updated);
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_PREFERENCES_CHANGE, preferences_changed);
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_FILMROLLS_IMPORTED, filmrolls_imported);
@@ -4531,8 +3960,6 @@ void gui_cleanup(dt_lib_module_t *self)
   g_object_unref(d->treefilter);
   g_object_unref(d->listfilter);
   g_object_unref(d->vmonitor);
-
-  g_object_unref(d->action_group);
 
   /* TODO: Make sure we are cleaning up all allocations */
 
@@ -4735,9 +4162,7 @@ void init(struct dt_lib_module_t *self)
   luaA_enum_value(L, dt_collection_properties_t, DT_COLLECTION_PROP_LOCAL_COPY);
   luaA_enum_value(L, dt_collection_properties_t, DT_COLLECTION_PROP_MODULE);
   luaA_enum_value(L, dt_collection_properties_t, DT_COLLECTION_PROP_ORDER);
-  luaA_enum_value(L, dt_collection_properties_t, DT_COLLECTION_PROP_DUPLICATES);
   luaA_enum_value(L, dt_collection_properties_t, DT_COLLECTION_PROP_MONTH);
-  luaA_enum_value(L, dt_collection_properties_t, DT_COLLECTION_PROP_DIMENSIONS);
 }
 #endif
 #undef MAX_RULES

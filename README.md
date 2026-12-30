@@ -3,131 +3,53 @@
 
 darktable is an open source photography workflow application and non-destructive raw developer - a virtual lighttable and darkroom for photographers. It manages your digital negatives in a database, lets you view them through a zoomable lighttable and enables you to develop raw images, enhance them and export them to local or remote storage.
 
-![screenshot_lighttable](.github/screenshot_lighttable.jpg)
+![screenshot_lighttable](https://user-images.githubusercontent.com/45535283/148689197-e53dd75f-32f1-4297-9a0f-a9547fd4e7c7.jpg)
 
 darktable is **not** a free Adobe® Lightroom® replacement.
 
 [https://www.darktable.org/](https://www.darktable.org/ "darktable homepage")
 
-## DNGIO
-
-This fork adds DNG import and export features to darktable 5.8.0. The current
-development version is `5.8.0-dngio.6`. This build uses libdngio 1.0.0.
-BR1py developed the DNGIO extension in collaboration with AI coding assistants.
-
-For export settings, sidecar behavior, and batch conversion examples, see the
-[DNGIO feature guide for 5.8.0-dngio.6](doc/dngio/features.md).
-
-### DNG patent notice
-
-> This product includes DNG technology under license by Adobe.
-
-See [Adobe's DNG Specification patent license](https://helpx.adobe.com/camera-raw/desktop/dng-and-file-formats/digital-negative.html#dng-specification-patent-license).
-
-### Import DNG files
-
-Use the usual darktable import workflow. Builds configured with
-`-DDNG_NATIVE_SOURCE_DIR=/path/to/libdngio` can decode supported files through
-LibRaw and libdngio on the CPU.
-
-- JPEG XL mosaics include lossless Bayer and X-Trans as well as tiled and
-  single-strip lossy Bayer.
-- LinearRaw includes integer JPEG XL and legacy lossy JPEG. Apple ProRAW
-  support includes JPEG XL, lossless JPEG, and uncompressed 16-bit files
-  within the native decoder's supported corrections.
-
-libdngio applies supported Stage 1 and Stage 2 opcodes during import. It
-also applies Stage 3 corrections to LinearRaw. Darktable applies a supported
-full-frame Stage 3 GainMap in its demosaic module. For supported mosaics
-that require the full Stage 3 pipeline, libdngio demosaics and applies the
-corrections during import. These files enter the pixelpipe as linear camera RGB.
-
-### Export DNG files
-
-Select **DNG** in the export panel to convert a supported 16-bit Bayer or
-X-Trans raw file or to transcode an existing DNG. The target version controls
-which compression modes are available.
-
-| Compression | DNG 1.1 | DNG 1.4 | DNG 1.7.1 |
-| --- | --- | --- | --- |
-| Uncompressed | Yes | Yes | Yes |
-| Lossless | Lossless JPEG | Lossless JPEG | Lossless JPEG XL |
-| Lossy mosaic | — | — | Tiled JPEG XL, plus single-strip JPEG XL for Bayer |
-| Lossy linear raw | — | JPEG | JPEG XL |
-
-Lossy mosaic export requires Bayer input. LinearRaw input can be written
-uncompressed, lossless, or as lossy LinearRaw. Use **clone XMP sidecar** to carry darkroom
-edits alongside the exported file, or choose a rendered format such as TIFF
-to export the edited appearance. You can also embed a JPEG preview, export
-the raw area covered by the current crop, and add the output to the catalog
-after a successful **file on disk** export.
-
-With an installed DNGIO build, the `.dng` extension selects the exporter
-from the command line.
-
-```bash
-darktable-cli input.ARW output.dng
-```
-
-### Build and test DNGIO
-
-On Linux, fetch the [submodules](#get-submodules), install the
-[build dependencies](#dependencies), and run `tools/build-dngio.sh`.
-The script uses a sibling `libdngio` checkout by default, applies its
-LibRaw patch, and configures `USE_DNGIO=ON`.
-Set the environment variable `DNG_NATIVE_SOURCE_DIR` if libdngio is
-elsewhere. libdngio requires libjxl and libjxl_threads 0.11 or later,
-libjpeg, and Exiv2 for source metadata transfer.
-
-To configure manually, apply `patches/libraw.patch` from libdngio to the
-bundled LibRaw and pass `-DUSE_DNGIO=ON`.
-Use `-DDNG_NATIVE_SOURCE_DIR=/path/to/libdngio` if needed.
-
-The integration tests require cmocka, Python 3 with Pillow, and ExifTool.
-Pass `-DDNGIO_FIXTURE_DIR=/path/to/fixtures` to include the camera RAW and
-DNG round-trip tests.
-
 ## Table of Contents
 
-1. [Documentation and Website](#documentation-and-website)
-2. [Resources](#resources)
+1. [Documentation](#documentation)
+2. [Website](#website)
 3. [Requirements](#requirements)
-    - [Supported platforms](#supported-platforms)
-    - [Hardware](#hardware)
-    - [AI features (optional)](#ai-features-optional )
+   - [Supported platforms](#supported-platforms)
+   - [Hardware](#hardware)
+   - [AI features (optional)](#ai-features-optional )
 4. [Installing](#installing)
-    - [Latest release](#latest-release)
-    - [Development snapshot](#development-snapshot)
+   - [Latest release](#latest-release)
+   - [Development snapshot](#development-snapshot)
 5. [Updating from older versions](#updating-from-older-versions)
-6. [extensions](#extensions)
+6. [Obtaining extensions](#obtaining-extensions)
 7. [Building](#building)
-    - [Dependencies](#dependencies)
-    - [Get the source](#get-the-source)
-    - [Get submodules](#get-submodules)
-    - [Compile](#compile)
-    - [Further reading](#further-reading)
+   - [Dependencies](#dependencies)
+   - [Get the source](#get-the-source)
+   - [Get submodules](#get-submodules)
+   - [Compile](#compile)
+   - [Further reading](#further-reading)
 8. [Using](#using)
-    - [Test/unstable version](#testunstable-version)
-    - [Regular/stable version](#regularstable-version)
+   - [Test/unstable version](#testunstable-version)
+   - [Regular/stable version](#regularstable-version)
 9. [Contributing](#contributing)
-10. [Community](#community)
+10. [FAQ](#faq)
+   - [Why is my camera not detected when plugged-in ?](#why-is-my-camera-not-detected-when-plugged-in-)
+   - [Why is my lens not detected/corrected in darkroom ?](#why-is-my-lens-not-detectedcorrected-in-darkroom-)
+   - [Why do the thumbnails in the lighttable view look different to the preview in the darkroom view ?](#why-do-the-thumbnails-in-the-lighttable-view-look-different-to-the-preview-in-the-darkroom-view-)
+11. [Wiki](#wiki)
+12. [Community](#community)
 
-Documentation and Website
--------------------------
+Documentation
+-------------
 
-The darktable [user manual](https://docs.darktable.org/usermanual/stable/en) is maintained in the [dtdocs](https://github.com/darktable-org/dtdocs) repository.
+The darktable user manual is maintained in the [dtdocs](https://github.com/darktable-org/dtdocs) repository.
 
-[The Lua API documentation](https://docs.darktable.org/lua/stable/) is maintained in the [luadocs](https://github.com/darktable-org/luadocs) repository.
+Lua API documentation is maintained in the [luadocs](https://github.com/darktable-org/luadocs) repository.
+
+Website
+-------
 
 The website ([https://www.darktable.org/](https://www.darktable.org/)) is maintained in the [dtorg](https://github.com/darktable-org/dtorg) repository.
-
-Resources
----------
-
-* [Overview on darktable.org](https://www.darktable.org/resources/)
-* [FAQ on darktable.org](https://www.darktable.org/about/faq/)
-* [GitHub wiki](https://github.com/darktable-org/darktable/wiki "github wiki")
-* [Developer wiki](https://github.com/darktable-org/darktable/wiki/Developer's-guide "darktable developer wiki")
 
 Requirements
 ------------
@@ -139,15 +61,17 @@ Requirements
 * NetBSD
 * OpenBSD
 * Windows 10 and later
-* Apple Silicon Macs running macOS 15 and later
+* Apple Silicon Macs running macOS 14 and later
+* Intel Macs running macOS 15 and later
 
 *Big-endian platforms are not supported.*
 
 *32-bit platforms are not officially supported - they might or might not work.*
 
-*Both darktable and the libraries it uses are developed on Linux; therefore,
-the code on this platform is the most comprehensively tested by developers.
-So, if you have the option to choose a platform, we recommend darktable on Linux.*
+*Both darktable and the libraries it uses are developed on the Linux platform.
+Therefore, other platforms MAY have additional bugs that are not present in the Linux version.
+In addition, for example, on the Windows platform, printing support is not currently implemented.
+So we recommend, if you have a choice of platform, to use darktable on Linux.*
 
 ### Hardware
 
@@ -160,19 +84,68 @@ So, if you have the option to choose a platform, we recommend darktable on Linux
 *darktable can run on lightweight configurations (even on a Raspberry Pi), but expect modules like denoise, local contrast,
 contrast equalizer, retouch or liquify to be slow beyond usable.*
 
-*A GPU is not mandatory but is strongly recommended for a smoother experience.*
+*A GPU is not mandatory but is strongly recommended for a smoother experience.
+Nvidia GPUs are recommended for safety because some AMD drivers behave unreliably with some modules (e.g. local contrast).*
 
 ### AI features (optional)
 
-darktable includes optional AI features such as object masks, denoise and upscale. They are included in all
-official builds (Windows installer, macOS disk image, AppImage) and in the [Flatpak](https://flathub.org/en/apps/org.darktable.Darktable), but are disabled by default.
-Enable them and download models in the [AI preferences](https://docs.darktable.org/usermanual/stable/en/preferences-settings/ai/).
+Darktable includes optional AI-powered features such as object masks, denoise and upscale.
+These require building with `-DUSE_AI=ON` (off by default), or `--enable-ai` when building
+with the build helper script `build.sh`. AI features are disabled by default in preferences
+and must be enabled by the user. Models are downloaded from the AI tab in preferences
+(default repository: [darktable-org/darktable-ai](https://github.com/darktable-org/darktable-ai)).
 
-When building yourself, enable them with `-DUSE_AI=ON`, or `--enable-ai` with `build.sh`.
+**CPU inference** is bundled and works out of the box - no additional software is needed.
+On macOS (Apple Silicon), CoreML acceleration and on Windows, DirectML GPU acceleration
+are also bundled by default. Processing on CPU is slower than GPU but requires no
+special hardware.
 
-Inference runs on the CPU without additional software, and DirectML on Windows and CoreML on macOS are bundled.
-For GPU acceleration on Linux and Windows (NVIDIA, AMD, Intel), see [GPU acceleration](https://docs.darktable.org/usermanual/stable/en/special-topics/ai/gpu-acceleration/)
-in the user manual.
+**GPU acceleration** significantly speeds up AI inference but requires installing a
+GPU-enabled build of [ONNX Runtime](https://onnxruntime.ai/) separately:
+
+* **NVIDIA (CUDA):** Linux and Windows.
+  * Supported NVIDIA GPU with up-to-date drivers (Maxwell or newer)
+  * [CUDA Toolkit 12](https://developer.nvidia.com/cuda-12-0-0-download-archive) or [CUDA Toolkit 13](https://developer.nvidia.com/cuda-13-0-0-download-archive)
+  * [cuDNN 9.x](https://developer.nvidia.com/cudnn-downloads)
+* **AMD (ROCm):** Linux only.
+  * Supported AMD GPU with up-to-date drivers (RDNA2/CDNA or newer), see [compatibility matrix](https://rocm.docs.amd.com/en/latest/compatibility/compatibility-matrix.html)
+  * [ROCm 6+](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/)
+  * [MIGraphX](https://rocm.docs.amd.com/projects/AMDMIGraphX/en/latest/install/install-migraphx.html) (may require separate install, e.g. `apt install migraphx migraphx-dev` on Ubuntu)
+* **Intel (OpenVINO):** Linux and Windows.
+  * Supported Intel GPU with up-to-date drivers (integrated Gen9+, discrete Arc, or NPU Meteor Lake+)
+  * [Intel OpenCL](https://www.intel.com/content/www/us/en/developer/articles/tool/opencl-drivers.html) or/and [Level Zero runtime](https://www.intel.com/content/www/us/en/docs/dpcpp-cpp-compiler/developer-guide-reference/2025-2/intel-oneapi-level-zero.html) (included with drivers on Windows; on Linux may need `intel-opencl-icd` or `level-zero`)
+  * On Windows, requires [OpenVINO Toolkit](https://docs.openvino.ai/2026/get-started/install-openvino/install-openvino-windows.html) installation
+* **Windows (DirectML):** bundled, works with any DirectX 12 compatible GPU (NVIDIA, AMD, Intel).
+  No extra install needed.
+  * Windows 10 1903+ (DirectML is a system component)
+* **macOS (CoreML):** bundled, uses Apple Neural Engine automatically.
+  No extra install needed.
+  * macOS 11+ (Big Sur)
+  * Apple Silicon (M1+)
+
+**GPU memory:** 4 GB VRAM minimum. If GPU inference fails (out of memory, unsupported op,
+EP crash), darktable automatically retries on CPU and continues.
+
+**AMD first-run latency:** on AMD GPUs the first inference per model is significantly
+slower because ROCm/MIGraphX compiles the model graph on the fly. The compiled graph
+is cached, so subsequent runs of the same model are fast.
+
+To enable GPU acceleration, run one of the install scripts:
+
+Linux:
+```bash
+curl -fsSL https://raw.githubusercontent.com/darktable-org/darktable/HEAD/tools/ai/install-ort-gpu.sh | bash
+```
+
+Windows (PowerShell):
+```powershell
+irm https://raw.githubusercontent.com/darktable-org/darktable/HEAD/tools/ai/install-ort-gpu.ps1 | iex
+```
+
+Then point darktable at the installed library via the **AI** tab in preferences
+(click **detect**). See [tools/ai/README.md](tools/ai/README.md) for flags,
+prerequisites, manual install, and troubleshooting. Verify the active provider
+with `darktable -d ai`.
 
 Installing
 ----------
@@ -185,11 +158,10 @@ you can build the software yourself following the instructions [below](#building
 5.6.2 (stable)
 
 * [Download package for Windows](https://github.com/darktable-org/darktable/releases/download/release-5.6.2/darktable-5.6.2-win64.exe)
-* [Download package for Windows on Arm](https://github.com/darktable-org/darktable/releases/download/release-5.6.2/darktable-5.6.2-woa64.exe)
 * [Download disk image for macOS on Apple Silicon](https://github.com/darktable-org/darktable/releases/download/release-5.6.2/darktable-5.6.2-arm64.dmg)
+* [Download disk image for macOS on Intel](https://github.com/darktable-org/darktable/releases/download/release-5.6.2/darktable-5.6.2-x86_64.dmg)
 * [Download AppImage for Linux](https://github.com/darktable-org/darktable/releases/download/release-5.6.2/Darktable-5.6.2-x86_64.AppImage)
-* [Download AppImage for Linux on ARM64](https://github.com/darktable-org/darktable/releases/download/release-5.6.2/Darktable-5.6.2-aarch64.AppImage)
-* [Install native packages or add a third-party repository for Linux distros](https://software.opensuse.org/download.html?project=graphics:darktable&package=darktable)
+* [Install native packages or add a third-party repository for Linux distros](https://software.opensuse.org/download.html?project=graphics:darktable:stable&package=darktable)
 * [Install Flatpak package for Linux](https://flathub.org/apps/details/org.darktable.Darktable)
 * [More information about installing darktable on any system](https://www.darktable.org/install/)
 
@@ -221,7 +193,7 @@ Newer versions are always compatible with older edits, but newer edits are gener
 not compatible with older versions.
 
 darktable automatically backs up the library database when a new version causes it to be upgraded
-(in `~/.config/darktable/library.db-pre-5.6.2` for example), so
+(in `~/.config/darktable/library.db-pre-3.0.0` for example), so
 you can revert to the previous release by restoring this backup if needed
 (simply rename it to `library.db`).
 
@@ -236,13 +208,14 @@ modules or new modules, but those image editing parts will be discarded and you 
 If you plan to move regularly between two versions (new/unstable and old/stable) see [below](#testunstable-version)
 for details of how to do it safely.
 
-extensions
-----------
+Obtaining extensions
+--------------------
 
-darktable can be expanded through the Lua scripting language. A collection of official and contributed
-scripts is bundled with darktable and maintained through the [lua-scripts](https://github.com/darktable-org/lua-scripts) repository.
+Extensions and plugins use the Lua scripting language and can be downloaded [here](https://github.com/darktable-org/lua-scripts). Lua support is optional in darktable, so make sure you have the `lua` interpreter and its development files (package
+`lua-dev` or `lua-devel`, depending on distributions) installed on your system
+while building or ensure the package you are using has been built with this library.
 
-These scripts allow exporting for various media and websites, merge/stack/blend HDR, panoramas or focus bracketing,
+Extensions allow exporting for various media and websites, merge/stack/blend HDR, panoramas or focus bracketing,
 apply AI-based facial recognition, manage tags and GPS data, etc.
 
 Building
@@ -266,7 +239,6 @@ Required dependencies (minimum version):
 * Exiv2 0.27.2 *(but at least 0.27.4 built with ISO BMFF support needed for Canon CR3 raw import)*
 * potrace 1.16
 * pugixml 1.8
-* libarchive 3.8.5 *(for the `.dtdata` sidecar; also used for AI models download)*
 
 Required dependencies (no version requirement):
 * Lensfun *(for automatic lens correction)* (Note: alpha 0.3.95 and git master branch are not supported)
@@ -284,11 +256,10 @@ Optional dependencies (minimum version):
 * Imath 3.1.0 *(for 16-bit "half" float TIFF export and faster import)*
 * libavif 0.9.3 *(for AVIF import & export)*
 * ONNX Runtime 1.18 *(for AI inference)*
+* libarchive 3.8.5 *(for AI models download)*
 * libheif 1.13.0 *(for HEIF import & export; also for AVIF import if no libavif)*
 * libjxl 0.7.0 *(for JPEG XL import & export)*
 * WebP 0.3.0 *(for WebP import & export)*
-* libwayland-client 1.20 *(for wide gamut and HDR display on Wayland)*
-* OpenCV 4 or 5 — only a few modules: core, imgproc, flann plus features2d and calib3d (OpenCV 4) or features and geometry (OpenCV 5) *(for HDR exposure-bracket auto-alignment)*
 
 Optional dependencies (no version requirement):
 * colord, Xatom *(for fetching the system display color profile)*
@@ -355,22 +326,22 @@ After backing up your `~/.config/darktable` directory and the sidecar .XMP files
 with the master branch, you may obtain the source as follows:
 
 ```bash
-git clone --recurse-submodules https://github.com/darktable-org/darktable.git
+git clone --recurse-submodules --depth 1 https://github.com/darktable-org/darktable.git
 cd darktable
 ```
 
-See [Using](#using) for how to start a test install of the unstable version without damaging your regular stable install and files.
+See below (in "Using") how to start a test install of the unstable version without damaging your regular stable install and files.
 
 #### Latest stable release
 
-5.6.2 (stable)
+5.6.2
 
-The darktable project releases two major versions every year, on Summer and Winter Solstices, tagged with even numbers (e.g. 5.2, 5.4, 5.6, 5.8).
-Minor revisions are tagged with a third digit (e.g. 5.6.1, 5.6.2) and mostly provide bug fixes and camera support.
+The darktable project releases two major versions every year, on Summer and Winter Solstices, tagged with even numbers (e.g. 4.2, 4.4, 4.6, 4.8).
+Minor revisions are tagged with a third digit (e.g. 4.4.1, 4.4.2) and mostly provide bug fixes and camera support.
 You may want to compile these stable releases yourself to get better performance for your particular computer:
 
 ```bash
-git clone --recurse-submodules https://github.com/darktable-org/darktable.git
+git clone --recurse-submodules --depth 1 https://github.com/darktable-org/darktable.git
 cd darktable
 git fetch --tags
 git checkout tags/release-5.6.2
@@ -378,7 +349,11 @@ git checkout tags/release-5.6.2
 
 ### Get submodules
 
-If you cloned without `--recurse-submodules`, fetch the submodules with `git submodule update --init`.
+Note that [libxcf](https://github.com/houz/libxcf.git), [OpenCL](https://github.com/KhronosGroup/OpenCL-Headers.git), [RawSpeed](https://github.com/darktable-org/rawspeed), [whereami](https://github.com/gpakosz/whereami) and [LibRaw](https://github.com/LibRaw/LibRaw) are tracked via git submodules, so after checking-out darktable, you need to update/checkout the submodules too:
+
+```bash
+git submodule update --init
+```
 
 ### Compile
 
@@ -409,16 +384,13 @@ This builds the software for your architecture only, with:
 * OpenCL support (GPU offloading) if detected,
 * Lua scripting support if detected.
 
-#### System Integration / fixing missing icon on wayland
-
-To display darktable alongside your installed applications, and to ensure darktable's application icon is displayed in wayland sessions, add these two symbolic links:
+If you want to have dartkable displayed along your other applications, you only need to add a symbolic link:
 
 ```bash
-sudo ln -s /opt/darktable/share/applications/org.darktable.darktable.desktop /usr/share/applications/org.darktable.darktable.desktop
-sudo ln -s /opt/darktable/share/icons/hicolor/scalable/apps/darktable.svg /usr/share/pixmaps/darktable.svg
+ln -s /opt/darktable/share/applications/org.darktable.darktable.desktop /usr/share/applications/org.darktable.darktable.desktop
 ```
 
-Signing out and into your session may be required for this to take effect.
+Now, your custom-built darktable is ready to be used just like any pre-packaged software.
 
 #### Manual way
 
@@ -442,42 +414,99 @@ See [Homebrew](packaging/macosx/BUILD_hb.txt) or [MacPorts](packaging/macosx/BUI
 
 See [these instructions](packaging/windows/README.md).
 
+### Using
+
+#### Test/unstable version
+
+To use a test version of darktable without damaging your regular/stable version's files and database, start darktable in a terminal with:
+
+```bash
+/opt/darktable-test/bin/darktable --configdir "~/.config/darktable-test"
+```
+
+and ensure that you set the option "create XMP files" to "never" in preferences -> storage -> XMP sidecar files. This way,
+your regular/stable version will save its configuration files in `~/.config/darktable`, as usual,
+the test/unstable one will save in `~/.config/darktable-test`, and the two versions will not produce database conflicts.
+
+#### Regular/stable version
+
+Simply launch it from your desktop application menu or, from a terminal, run `darktable` or `/opt/darktable/bin/darktable`. If the installation did not create a launcher in your applications menu, run:
+
+```bash
+sudo ln -s /opt/darktable/share/applications/org.darktable.darktable.desktop /usr/share/applications/org.darktable.darktable.desktop
+```
+
+You may find darktable configuration files in `~/.config/darktable`.
+If you experience crashes at startup, try launching darktable from a terminal with OpenCL disabled using `darktable --disable-opencl`.
+
 ### Further reading
 
 There is a comprehensive list of build instructions for [Ubuntu/Debian related distributions](https://github.com/darktable-org/darktable/wiki/Build-instructions-for-Ubuntu) or for [Fedora and related distributions](https://github.com/darktable-org/darktable/wiki/Build-Instructions-for-Fedora). These build instructions can be easily adapted to many other Linux distributions.
 
-For contributors who prefer a **container-based build environment** that mirrors CI, see [.devcontainer/README.md](.devcontainer/README.md). It works with Docker or Podman alone (no IDE required), or with any [Dev Container-compatible IDE](https://containers.dev/supporting). This is particularly useful on immutable/atomic Linux systems, for infrequent contributors, or when reproducing a CI failure locally.
-
-Using
------
-
-### Test/unstable version
-
-To use a test version of darktable without damaging your regular/stable version's files and database some precautions are required, see the [guide in the manual](https://docs.darktable.org/usermanual/development/en/special-topics/test-environment/).
-
-### Regular/stable version
-
-Simply launch it from your desktop application menu or, for Linux, from a terminal, run `darktable` or `/opt/darktable/bin/darktable`. If the installation did not create a launcher in your applications menu see the explanations [above](#system-integration--fixing-missing-icon-on-wayland).
-
-You may find darktable configuration files in the [configuration directory](https://docs.darktable.org/usermanual/stable/en/preferences-settings/config-directory/) specific to your OS.
-
-If you experience crashes at startup, try launching darktable from a terminal with OpenCL disabled using `darktable --disable-opencl`.
 
 Contributing
 ------------
 
 There are many ways you can contribute to the darktable project:
 
-* Be part of the [community](#community)
 * Write a blog about darktable
 * Create a tutorial for darktable
-* Help expand the [user manual](https://github.com/darktable-org/dtdocs)
+* Help expand the [user wiki](https://github.com/darktable-org/darktable/wiki) or [user manual](https://github.com/darktable-org/dtdocs)
 * Answer questions on the [user Matrix room](https://matrix.to/#/#darktable-user:matrix.org) or the [pixls.us forum](https://discuss.pixls.us/c/software/darktable/19)
 * Share your ideas on the [developer Matrix room](https://matrix.to/#/#darktable-dev:matrix.org)
 * Test [releases](https://www.darktable.org/install/)
-* [Translate](https://github.com/darktable-org/darktable/blob/master/doc/TRANSLATORS.md) darktable. French Translations are facilitated through [Weblate](https://hosted.weblate.org/projects/darktable/darktable-ui/fr/).
-* Review [pull requests](https://github.com/darktable-org/darktable/pulls) and work on [issues](https://github.com/darktable-org/darktable/issues)
-* Start [hacking on darktable](https://www.darktable.org/development/) and see [developer's guide](https://github.com/darktable-org/darktable/wiki/Developer's-guide) and [contributing.md](https://github.com/darktable-org/darktable/blob/master/CONTRIBUTING.md)
+* Review [pull requests](https://github.com/darktable-org/darktable/pulls)
+* Start [hacking on darktable](https://www.darktable.org/development/) and see [developer's guide](https://github.com/darktable-org/darktable/wiki/Developer's-guide)
+
+
+FAQ
+---
+
+### Why is my camera not detected when plugged-in ?
+
+Check that you have the latest [gphoto2 library](http://www.gphoto.org/ "gphoto2 homepage") installed in order to support the newest cameras.
+
+### Why is my lens not detected/corrected in darkroom ?
+
+Lens correction profiles are provided by Lensfun, which has 2 parts: a program and a database.
+Most Linux distributions provide a recent enough version of the program,
+but provide an outdated version of the database. If
+[Lensfun](https://lensfun.github.io/) is correctly installed, then update its database in a terminal by running:
+
+```bash
+lensfun-update-data
+```
+
+or alternatively
+
+```bash
+/usr/bin/g-lensfun-update-data
+```
+
+### Why do the thumbnails in the lighttable view look different to the preview in the darkroom view ?
+
+For RAW files that have never been edited in darktable (when you have just imported them), the lighttable view, by default, shows
+the JPEG preview placed into the RAW file by your camera. Loading this JPEG file is faster and makes the
+lighttable view more responsive when importing large collections of images.
+
+However, this JPEG thumbnail is processed by the firmware of the camera, with proprietary algorithms,
+and colors, sharpness and contrast that might not look the same as
+darktable processing (which is what you see when opening the image in the darkroom view).
+Camera manufacturers don't publish details of the pixel processing they perform in their firmware
+so their look is not exactly or easily reproducible by other software.
+
+However, once RAW images have been edited in darktable,
+the lighttable thumbnail should exactly match the darkroom preview, as they are processed in the same way.
+
+If you never want to see the embedded JPEG thumbnail in the lighttable view, for RAW files, you should set the
+option "use raw file instead of embedded JPEG from size" to "never" in preferences -> lighttable.
+
+Wiki
+----
+
+* [GitHub wiki](https://github.com/darktable-org/darktable/wiki "github wiki")
+* [Developer wiki](https://github.com/darktable-org/darktable/wiki/Developer's-guide "darktable developer wiki")
+
 
 Community
 ---------

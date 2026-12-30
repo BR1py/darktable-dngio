@@ -15,8 +15,6 @@
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
-
-#include "common/gdk_event_utils.h"
 /** this is the view for the darkroom module.  */
 
 #include "common/extra_optimizations.h"
@@ -26,13 +24,10 @@
 #include "common/colorspaces.h"
 #include "common/darktable.h"
 #include "common/debug.h"
-#include "common/dtdata.h"
 #include "common/file_location.h"
 #include "common/focus_peaking.h"
 #include "common/history.h"
-#include "common/image.h"
 #include "common/image_cache.h"
-#include "common/metadata.h"
 #include "common/overlay.h"
 #include "common/selection.h"
 #include "common/styles.h"
@@ -55,7 +50,6 @@
 #include "gui/drag_and_drop.h"
 #include "gui/gtk.h"
 #include "gui/guides.h"
-#include "gui/presenter.h"
 #include "gui/presets.h"
 #include "gui/styles.h"
 #include "imageio/imageio_common.h"
@@ -110,81 +104,6 @@ static void _darkroom_display_second_window(dt_develop_t *dev);
 static void _darkroom_ui_second_window_write_config(GtkWidget *widget);
 static void _darkroom_ui_second_window_cleanup(dt_develop_t *dev);
 
-static gboolean _darkroom_iop_expanded(const char *op)
-{
-  char option[1024];
-  snprintf(option, sizeof(option), "plugins/darkroom/%s/expanded", op);
-  const gboolean expanded = dt_conf_get_bool(option);
-  return expanded;
-}
-// "plugins/darkroom/active" stores only the operation name, not which
-// instance was focused. When several instances exist, walking dev->iop and
-// focusing each in turn lets the last one in iop order win, even if it is
-// disabled while another instance is active. Pick one instance up front:
-// prefer enabled instances, breaking ties by lowest multi_priority (so the
-// base instance wins when enabled), and fall back to a disabled instance only
-// if none is enabled.
-static dt_iop_module_t *_find_focus_instance(const dt_develop_t *dev,
-                                             const char *op,
-                                             gboolean *found_any)
-{
-  dt_iop_module_t *best = NULL;
-  if(found_any) *found_any = FALSE;
-  if(!op) return NULL;
-
-  for(const GList *modules = dev->iop; modules; modules = g_list_next(modules))
-  {
-    dt_iop_module_t *module = modules->data;
-    if(!dt_iop_module_is(module, op)) continue;
-    if(found_any) *found_any = TRUE;
-    if(dt_iop_is_hidden(module)) continue;
-
-    if(!best
-       || (module->enabled && !best->enabled)
-       || (module->enabled == best->enabled
-           && module->multi_priority < best->multi_priority))
-    {
-      best = module;
-    }
-  }
-  return best;
-}
-
-// "plugins/darkroom/<op>/expanded" is per-operation, while focus is restored
-// onto a single instance of that operation. The expansion state was applied to
-// instance 0 regardless, so with several instances one of them came back
-// expanded and a different one focused; with "only one module expanded" that is
-// a state the user cannot produce by hand. Called once focus has been restored,
-// this hands the operation's expansion state to the instance that actually got
-// the focus. Its siblings are only collapsed in "only one module expanded"
-// mode, where two expanded instances would be just as wrong.
-static void _expand_focused_instance(dt_develop_t *dev)
-{
-  dt_iop_module_t *focused = dt_dev_gui_module();
-  if(!focused) return;
-
-  const gboolean expanded = _darkroom_iop_expanded(focused->op);
-  const gboolean single = dt_conf_get_bool("darkroom/ui/single_module");
-
-  for(const GList *modules = dev->iop; modules; modules = g_list_next(modules))
-  {
-    dt_iop_module_t *module = modules->data;
-    if(!dt_iop_module_is(module, focused->op)) continue;
-
-    const gboolean want = module == focused
-      ? expanded
-      : (single ? FALSE : module->expanded);
-
-    if(module->expanded != want)
-    {
-      module->expanded = want;
-      dt_iop_gui_update_expanded(module);
-      if(module == focused)
-        dt_iop_gui_blend_masks_panel_relocate(module);
-    }
-  }
-}
-
 const char *name(const dt_view_t *self)
 {
   return _("darkroom");
@@ -212,10 +131,10 @@ static int display_image_cb(lua_State *L)
 
 #endif
 
-// helper to let us get the pointer's zoom position only when actually
+// helpers to let us get the pointer's zoom position only when actually
 // used, while only calling the underlying function once per GUI
 // callback if it happens to be used more than once
-// the variable passed as zoom_x must be initialized to FLT_MAX as
+// the variable passed as zoom_x/zbound_x must be initialized to FLT_MAX as
 // a signal that the zoom values are not yet valid and need to be computed
 static void _get_zoom_pos(dt_dev_viewport_t *port,
                           const double x,
@@ -254,7 +173,7 @@ static void _preview_pipe_zoom_correction(dt_develop_t *dev, float *cx, float *c
   // Full-pipe viewport centre in normalised coords
   float full_pts[2] = { dev->full.zoom_x, dev->full.zoom_y };
   dt_dev_distort_transform_plus(dev, dev->full.pipe,
-                                0, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, full_pts, 1);
+                                0.0f, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, full_pts, 1);
   const float zoom_x_full = full_pts[0] / full_wd - 0.5f;
   const float zoom_y_full = full_pts[1] / full_ht - 0.5f;
 
@@ -266,12 +185,31 @@ static void _preview_pipe_zoom_correction(dt_develop_t *dev, float *cx, float *c
     dev->full.zoom_y * prev_ih / full_ih
   };
   dt_dev_distort_transform_plus(dev, dev->preview_pipe,
-                                0, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, prev_pts, 1);
+                                0.0f, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, prev_pts, 1);
   const float zoom_x_vp = prev_pts[0] / pp_wd - 0.5f;
   const float zoom_y_vp = prev_pts[1] / pp_ht - 0.5f;
 
   *cx = zoom_x_vp - zoom_x_full;
   *cy = zoom_y_vp - zoom_y_full;
+}
+
+static void _get_zoom_pos_bnd(dt_dev_viewport_t *port,
+                              const double x,
+                              const double y,
+                              float zbound_x,
+                              float zbound_y,
+                              float *zoom_x,
+                              float *zoom_y,
+                              float *zoom_scale)
+{
+  if(zbound_x == FLT_MAX)
+  {
+    dt_dev_get_pointer_zoom_pos(port, x, y, zoom_x, zoom_y, zoom_scale);
+  }
+  else
+  {
+    dt_dev_get_pointer_zoom_pos_from_bounds(port, x, y, zbound_x, zbound_y, zoom_x, zoom_y, zoom_scale);
+  }
 }
 
 void init(dt_view_t *self)
@@ -332,45 +270,23 @@ static dt_darkroom_layout_t _lib_darkroom_get_layout(dt_view_t *self)
   return DT_DARKROOM_LAYOUT_EDITING;
 }
 
-static gboolean _darkroom_module_is_active(const dt_iop_module_t *module)
+void _display_module_trouble_message_callback(gpointer instance,
+                                              dt_iop_module_t *module,
+                                              const char *const trouble_msg,
+                                              const char *const trouble_tooltip)
 {
-  // Compare module and it's gui stuff while walking the IOP list as darkroom may have
-  // freed the module while its queued signal was waiting for the GUI thread.
-  for(const GList *iter = darktable.develop->iop; iter; iter = g_list_next(iter))
-    if(iter->data == module && module->gui_data && module->widget)
-      return TRUE;
-
-  return FALSE;
-}
-
-static void _display_module_trouble_message_callback(gpointer instance,
-                                                     dt_iop_module_t *module,
-                                                     const char *const trouble_msg,
-                                                     const char *const trouble_tooltip)
-{
-  if(!module || !instance || dt_view_get_current() != DT_VIEW_DARKROOM)
-    return;
-
-  const gboolean active = _darkroom_module_is_active(module);
-  dt_print(DT_DEBUG_DEV, "%s trouble for `%s` active=%s",
-    trouble_msg ? trouble_msg : "cleared", module->name(), STR_YESNO(active));
-  if(!active)
-    return;
-
   GtkWidget *label_widget = NULL;
-  GtkWidget *module_widget = module->widget;
-  GtkWidget *module_parent = module_widget ? gtk_widget_get_parent(module_widget) : NULL;
 
-  if(module->has_trouble && module_parent && GTK_IS_CONTAINER(module_parent))
+  if(module && module->has_trouble && module->widget)
   {
-    label_widget = dt_gui_container_first_child(GTK_CONTAINER(module_parent));
-    if(!label_widget || g_strcmp0(gtk_widget_get_name(label_widget), "iop-plugin-warning"))
+    label_widget = dt_gui_container_first_child(GTK_CONTAINER(gtk_widget_get_parent(module->widget)));
+    if(g_strcmp0(gtk_widget_get_name(label_widget), "iop-plugin-warning"))
       label_widget = NULL;
   }
 
   if(trouble_msg && *trouble_msg)
   {
-    if(module_widget && module_parent && GTK_IS_BOX(module_parent))
+    if(module && module->widget)
     {
       if(label_widget)
       {
@@ -386,8 +302,9 @@ static void _display_module_trouble_message_callback(gpointer instance,
         gtk_widget_set_name(label_widget, "iop-plugin-warning");
         dt_gui_add_class(label_widget, "dt_warning");
 
-        gtk_box_pack_start(GTK_BOX(module_parent), label_widget, TRUE, TRUE, 0);
-        gtk_box_reorder_child(GTK_BOX(module_parent), label_widget, 0);
+        GtkWidget *iopw = gtk_widget_get_parent(module->widget);
+        gtk_box_pack_start(GTK_BOX(iopw), label_widget, TRUE, TRUE, 0);
+        gtk_box_reorder_child(GTK_BOX(iopw), label_widget, 0);
         gtk_widget_show(label_widget);
       }
 
@@ -554,27 +471,12 @@ static void _darkroom_pickers_draw(dt_view_t *self,
   cairo_restore(cri);
 }
 
-// the pipe's last finished run took an earlier output of its window. what
-// a run took counts, published or not, so a failed run is not tried again
-// on every redraw. a job holds the pipe's mutex from taking the output to
-// the end of the run, which raises a redraw: a busy pipe is compared then
-static gboolean _pipe_outdated(dt_dev_pixelpipe_t *pipe)
-{
-  const uint32_t serial = dt_colorspaces_get_display_serial(pipe->window);
-  if(dt_pthread_mutex_trylock(&pipe->mutex)) return FALSE;
-  const gboolean outdated = pipe->status == DT_DEV_PIXELPIPE_VALID
-                            && pipe->output.serial != serial;
-  dt_pthread_mutex_unlock(&pipe->mutex);
-  return outdated;
-}
-
 static inline gboolean _full_request(dt_develop_t *dev)
 {
   return
         dev->full.pipe->status == DT_DEV_PIXELPIPE_DIRTY
      || dev->full.pipe->status == DT_DEV_PIXELPIPE_INVALID
-     || dev->full.pipe->input_timestamp < dev->preview_pipe->input_timestamp
-     || _pipe_outdated(dev->full.pipe);
+     || dev->full.pipe->input_timestamp < dev->preview_pipe->input_timestamp;
 }
 
 static inline gboolean _preview_request(dt_develop_t *dev)
@@ -582,8 +484,7 @@ static inline gboolean _preview_request(dt_develop_t *dev)
   return
         dev->preview_pipe->status == DT_DEV_PIXELPIPE_DIRTY
      || dev->preview_pipe->status == DT_DEV_PIXELPIPE_INVALID
-     || dev->full.pipe->input_timestamp > dev->preview_pipe->input_timestamp
-     || _pipe_outdated(dev->preview_pipe);
+     || dev->full.pipe->input_timestamp > dev->preview_pipe->input_timestamp;
 }
 
 static inline gboolean _preview2_request(dt_develop_t *dev)
@@ -591,8 +492,7 @@ static inline gboolean _preview2_request(dt_develop_t *dev)
   return
      (dev->preview2.pipe->status == DT_DEV_PIXELPIPE_DIRTY
        || dev->preview2.pipe->status == DT_DEV_PIXELPIPE_INVALID
-       || dev->full.pipe->input_timestamp > dev->preview2.pipe->input_timestamp
-       || _pipe_outdated(dev->preview2.pipe))
+       || dev->full.pipe->input_timestamp > dev->preview2.pipe->input_timestamp)
      && dev->gui_attached
      && dev->preview2.widget
      && GTK_IS_WIDGET(dev->preview2.widget);
@@ -619,223 +519,17 @@ static void _view_paint_surface(cairo_t *cr,
                                 dt_dev_viewport_t *port,
                                 const dt_window_t window)
 {
-  dt_view_paint_surface(cr, width, height, port, window, NULL);
-}
+  dt_dev_pixelpipe_t *p = port->pipe;
 
-/* drag&drop hint overlays
-   When an external file drag enters the darkroom, we paint a hint on the
-   center view ("drop XMP sidecars here") and on the filmstrip ("drop images
-   here"). We can only detect the drag once its pointer enters one of our drop
-   targets (the app isn't focused when the drag starts), so the state is driven
-   by the "drag-motion"/"drag-leave" signals of those two widgets. */
-static gboolean _darkroom_dnd_active = FALSE;
-static guint _darkroom_dnd_clear_timeout = 0;
+  dt_pthread_mutex_lock(&p->backbuf_mutex);
 
-static void _darkroom_dnd_queue_redraw(void)
-{
-  gtk_widget_queue_draw(dt_ui_center(darktable.gui->ui));
-  const dt_thumbtable_t *tt = dt_ui_thumbtable(darktable.gui->ui);
-  if(tt)
-    gtk_widget_queue_draw(tt->widget);
-}
+  dt_view_paint_surface(cr, width, height,
+                        port, window,
+                        p->backbuf, p->backbuf_scale,
+                        p->backbuf_width, p->backbuf_height,
+                        p->backbuf_zoom_pos);
 
-static void _darkroom_dnd_set_active(const gboolean active)
-{
-  if(_darkroom_dnd_active == active)
-    return;
-  _darkroom_dnd_active = active;
-  _darkroom_dnd_queue_redraw();
-}
-
-static gboolean _darkroom_dnd_clear_timeout_cb(gpointer user_data)
-{
-  _darkroom_dnd_clear_timeout = 0;
-  _darkroom_dnd_set_active(FALSE);
-  return G_SOURCE_REMOVE;
-}
-
-static void _darkroom_dnd_stop(void)
-{
-  if(_darkroom_dnd_clear_timeout)
-  {
-    g_source_remove(_darkroom_dnd_clear_timeout);
-    _darkroom_dnd_clear_timeout = 0;
-  }
-  _darkroom_dnd_set_active(FALSE);
-}
-
-// whether the drag comes from outside the application (a file manager) rather
-// than being an internal thumbnail or module reorder - only external file drags
-// should trigger the hint. We key off the (absent) in-app source widget rather
-// than the offered targets, as macOS doesn't reliably expose those during
-// drag-motion (they only resolve at drop time).
-static gboolean _darkroom_dnd_is_external(GdkDragContext *context)
-{
-  return gtk_drag_get_source_widget(context) == NULL;
-}
-
-// arm the hint while a file drag hovers the center view or the filmstrip
-static gboolean _darkroom_dnd_motion(GtkWidget *widget,
-                                     GdkDragContext *context,
-                                     const gint x,
-                                     const gint y,
-                                     const guint time,
-                                     gpointer user_data)
-{
-  if(_darkroom_dnd_is_external(context))
-  {
-    if(_darkroom_dnd_clear_timeout)
-    {
-      g_source_remove(_darkroom_dnd_clear_timeout);
-      _darkroom_dnd_clear_timeout = 0;
-    }
-    _darkroom_dnd_set_active(TRUE);
-  }
-  return FALSE; // let the widget's default destination handler accept the drop
-}
-
-// disarm the hint, but with a small delay so moving the drag between the
-// center and the filmstrip (leave on one immediately followed by motion on the
-// other) doesn't make it flicker
-static void _darkroom_dnd_leave(GtkWidget *widget,
-                                GdkDragContext *context,
-                                const guint time,
-                                gpointer user_data)
-{
-  if(_darkroom_dnd_active && !_darkroom_dnd_clear_timeout)
-    _darkroom_dnd_clear_timeout = g_timeout_add(200, _darkroom_dnd_clear_timeout_cb, NULL);
-}
-
-// paint a dimmed overlay with a centered hint label
-static void
-_darkroom_draw_dnd_hint(cairo_t *cr, const int width, const int height, const char *text)
-{
-  cairo_save(cr);
-  cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.5);
-  cairo_rectangle(cr, 0, 0, width, height);
-  cairo_fill(cr);
-
-  PangoFontDescription *desc =
-    pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
-  pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
-  pango_font_description_set_absolute_size(desc, DT_PIXEL_APPLY_DPI(18) * PANGO_SCALE);
-  PangoLayout *layout = pango_cairo_create_layout(cr);
-  pango_layout_set_font_description(layout, desc);
-  pango_layout_set_text(layout, text, -1);
-  PangoRectangle ink, logical;
-  pango_layout_get_pixel_extents(layout, &ink, &logical);
-  cairo_move_to(cr, (width - logical.width) * 0.5, (height - logical.height) * 0.5);
-  cairo_set_source_rgb(cr, 0.9, 0.9, 0.9);
-  pango_cairo_show_layout(cr, layout);
-
-  pango_font_description_free(desc);
-  g_object_unref(layout);
-  cairo_restore(cr);
-}
-
-// connected (after) to the filmstrip thumbtable "draw" so the hint paints on
-// top of the thumbnails
-static gboolean _darkroom_filmstrip_draw_hint(GtkWidget *widget, cairo_t *cr, gpointer user_data)
-{
-  if(_darkroom_dnd_active)
-    _darkroom_draw_dnd_hint(cr,
-                            gtk_widget_get_allocated_width(widget),
-                            gtk_widget_get_allocated_height(widget),
-                            _("drop image files here to add them to the collection"));
-  return FALSE;
-}
-
-// an empty mask draws no overlay, so a toast says why: at once when it
-// appears, and again once the blend mode or opacity settles. The redraw that
-// calls this only comes when a pipe run has finished, so the changes are
-// polled instead of waiting for it; a slider drag would otherwise stack a
-// toast per intermediate value
-static gboolean _empty_hint_active = FALSE;
-static int _empty_hint_mode = -1;
-static float _empty_hint_opacity = -1.0f;
-static int _empty_hint_seen_mode = -1;
-static float _empty_hint_seen_opacity = -1.0f;
-static guint _empty_hint_poll = 0;
-
-static void _empty_mask_hint_toast(const dt_develop_blend_params_t *bp)
-{
-  const int mode = bp->blend_mode & DEVELOP_BLEND_MODE_MASK;
-  const char *mode_name = "";
-  for(const dt_introspection_type_enum_tuple_t *t = dt_develop_blend_mode_names;
-      t->name; t++)
-    if(t->value == mode)
-    {
-      mode_name = Q_(t->name);
-      break;
-    }
-  dt_toast_log(_("the mask is empty - blend mode %s - blend opacity %.0f%%"),
-               mode_name, bp->opacity);
-  _empty_hint_mode = _empty_hint_seen_mode = mode;
-  _empty_hint_opacity = _empty_hint_seen_opacity = bp->opacity;
-}
-
-static gboolean _empty_mask_hint_poll_cb(gpointer user_data)
-{
-  dt_iop_module_t *module = darktable.develop ? darktable.develop->gui_module : NULL;
-  if(!_empty_hint_active || !module
-     || !(module->request_mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK))
-  {
-    _empty_hint_poll = 0;
-    return G_SOURCE_REMOVE;
-  }
-
-  const dt_develop_blend_params_t *bp = module->blend_params;
-  const int mode = bp->blend_mode & DEVELOP_BLEND_MODE_MASK;
-  if(mode == _empty_hint_mode && bp->opacity == _empty_hint_opacity)
-  {
-    _empty_hint_seen_mode = mode;
-    _empty_hint_seen_opacity = bp->opacity;
-  }
-  else if(mode == _empty_hint_seen_mode && bp->opacity == _empty_hint_seen_opacity)
-  {
-    // unchanged since the last poll: settled. Acknowledge what is queued so
-    // the new toast replaces the old one instead of stacking under it
-    dt_control_t *dc = darktable.control;
-    dt_pthread_mutex_lock(&dc->log_mutex);
-    dc->toast_ack = dc->toast_pos;
-    dt_pthread_mutex_unlock(&dc->log_mutex);
-    _empty_mask_hint_toast(bp);
-  }
-  else
-  {
-    _empty_hint_seen_mode = mode;
-    _empty_hint_seen_opacity = bp->opacity;
-  }
-  return G_SOURCE_CONTINUE;
-}
-
-static void _empty_mask_hint_stop(void)
-{
-  if(_empty_hint_poll) g_source_remove(_empty_hint_poll);
-  _empty_hint_poll = 0;
-  _empty_hint_active = FALSE;
-}
-
-// whether the mask is empty is only known from a finished pipe: the flag is
-// not trustworthy mid-run
-static void _empty_mask_hint_update(dt_develop_t *dev,
-                                    const gboolean pipe_valid,
-                                    const gboolean pipe_empty)
-{
-  if(!pipe_valid) return;
-
-  const gboolean empty = dev->gui_module && pipe_empty
-    && (dev->gui_module->request_mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK);
-
-  if(!empty)
-    _empty_mask_hint_stop();
-  else if(!_empty_hint_active)
-  {
-    _empty_hint_active = TRUE;
-    _empty_mask_hint_toast(dev->gui_module->blend_params);
-    if(!_empty_hint_poll)
-      _empty_hint_poll = g_timeout_add(100, _empty_mask_hint_poll_cb, NULL);
-  }
+  dt_pthread_mutex_unlock(&p->backbuf_mutex);
 }
 
 void expose(dt_view_t *self,
@@ -865,66 +559,60 @@ void expose(dt_view_t *self,
 
   // adjust scroll bars
   float zoom_x, zoom_y, boxw, boxh;
+  float zbound_x = FLT_MAX, zbound_y = 0.0f;
   if(!dt_dev_get_zoom_bounds(port, &zoom_x, &zoom_y, &boxw, &boxh))
-  {
-    // get_zoom_bounds reports no scrollable bounds at fit / when the image
-    // fits the viewport, but the viewport may still be panned off-center to
-    // reach mask nodes outside the image or clear a floating overlay panel.
-    // Use the actual stored center (0 when not panned) so that pan is
-    // rendered; the box spans the full image.
-    dt_dev_get_viewport_params(port, NULL, NULL, &zoom_x, &zoom_y);
     boxw = boxh = 1.0f;
+  else
+  {
+    zbound_x = zoom_x;
+    zbound_y = zoom_y;
   }
   /* If boxw and boxh very closely match the zoomed size in the
       darktable window we might have resizing with every expose
       because adding a slider will change the image area and might
       force a resizing in next expose.  So we disable in cases close
       to full.
-
-      This near-fit centering applies only to the scrollbars (sb_zoom_*).
-      dt_view_paint_surface() and dt_dev_get_pointer_zoom_pos() always use the
-      real viewport center (zoom_x, zoom_y), which can legitimately be nonzero
-      even when boxw >= 1 or boxh >= 1 (for off-canvas mask panning or panning
-      past a floating overlay panel via occlusion_hold_left/right); zeroing
-      zoom_x or zoom_y here would detach all overlays from the painted image
-      and from pointer coordinates.
   */
-  float sb_zoom_x = zoom_x, sb_zoom_y = zoom_y, sb_boxw = boxw, sb_boxh = boxh;
   if(boxw > 0.95f)
   {
-    sb_zoom_x = .0f;
-    sb_boxw = 1.01f;
+    zoom_x = .0f;
+    boxw = 1.01f;
   }
   if(boxh > 0.95f)
   {
-    sb_zoom_y = .0f;
-    sb_boxh = 1.01f;
+    zoom_y = .0f;
+    boxh = 1.01f;
   }
 
-  dt_view_set_scrollbar(self,
-                        sb_zoom_x,
-                        -0.5 + sb_boxw / 2,
-                        0.5,
-                        sb_boxw / 2,
-                        sb_zoom_y,
-                        -0.5 + sb_boxh / 2,
-                        0.5,
-                        sb_boxh / 2);
-
-  _empty_mask_hint_update(dev,
-                          port->pipe->status == DT_DEV_PIXELPIPE_VALID,
-                          port->pipe->mask_display_empty);
+  dt_view_set_scrollbar(self, zoom_x, -0.5 + boxw/2, 0.5,
+                        boxw/2, zoom_y, -0.5+ boxh/2, 0.5, boxh/2);
 
   const gboolean expose_full =
-        port->pipe->frame                                  // do we have an image?
-     && port->pipe->output_imgid == dev->image_storage.id;  // same image?
+        port->pipe->backbuf                                // do we have an image?
+     && port->pipe->output_imgid == dev->image_storage.id; // same image?
 
+  const gboolean use_loading_screen =
+#ifdef _WIN32
+    TRUE;
+#else
+    dt_conf_get_bool("darkroom/ui/loading_screen");
+#endif
   if(expose_full)
   {
     // draw image
     _view_paint_surface(cri, width, height, port, DT_WINDOW_MAIN);
-    // what is shown while the next image loads
-    if(!dt_conf_get_bool("darkroom/ui/loading_screen")) dt_presenter_retain(cri);
+    // clean up cached rendering; do this unconditionally in case user toggles the preference
+    if(darktable.gui->surface)
+    {
+      cairo_surface_destroy(darktable.gui->surface);
+      darktable.gui->surface = NULL;
+    }
+    if(!use_loading_screen)
+    {
+      // cache the rendered bitmap for use while loading the next image
+      darktable.gui->surface = cairo_get_target(cri);
+      cairo_surface_reference(darktable.gui->surface);
+    }
   }
   else if(dev->preview_pipe->output_imgid != dev->image_storage.id)
   {
@@ -996,9 +684,7 @@ void expose(dt_view_t *self,
         if(dev->image_invalid_cnt > 8)
         {
           dev->image_invalid_cnt = 0;
-          // Do not tear down the darkroom while its expose callback is
-          // still being delivered.
-          dt_ctl_switch_mode_to("lighttable");
+          dt_view_manager_switch(darktable.view_manager, "lighttable");
           g_free(load_txt);
           return;
         }
@@ -1007,14 +693,14 @@ void expose(dt_view_t *self,
     else
     {
       fontsize = DT_PIXEL_APPLY_DPI(14);
-      if(dt_conf_get_bool("darkroom/ui/loading_screen"))
+      if(use_loading_screen)
         load_txt = g_strdup_printf(C_("darkroom", "loading `%s' ..."),
                                    dev->image_storage.filename);
       else
         load_txt = g_strdup(dev->image_storage.filename);
     }
 
-    if(dt_conf_get_bool("darkroom/ui/loading_screen"))
+    if(use_loading_screen)
     {
       dt_gui_gtk_set_source_rgb(cri, DT_GUI_COLOR_DARKROOM_BG);
       cairo_paint(cri);
@@ -1022,7 +708,8 @@ void expose(dt_view_t *self,
       // waiting message
       PangoRectangle ink;
       PangoLayout *layout;
-      PangoFontDescription *desc = dt_gui_get_font();
+      PangoFontDescription *desc =
+        pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
       pango_font_description_set_absolute_size(desc, fontsize * PANGO_SCALE);
       pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
       layout = pango_cairo_create_layout(cri);
@@ -1044,14 +731,16 @@ void expose(dt_view_t *self,
     }
     else
     {
-      // show the image we are switching away from again, to avoid a
-      // flash of the background color. it covers the view as it was then:
-      // the background shows where the view has grown since
-      dt_gui_gtk_set_source_rgb(cri, port->color_assessment
-                                     ? DT_GUI_COLOR_COLOR_ASSESSMENT_BG
-                                     : DT_GUI_COLOR_DARKROOM_BG);
-      cairo_paint(cri);
-      dt_presenter_keep(cri);
+      // repaint the image we are switching away from, to avoid a
+      // flash of the background color
+      if(darktable.gui->surface)
+      {
+        cairo_save(cri);
+        cairo_identity_matrix(cri);
+        cairo_set_source_surface(cri, darktable.gui->surface, 0, 0);
+        cairo_paint(cri);
+        cairo_restore(cri);
+      }
       dt_toast_log("%s", load_txt);
     }
     g_free(load_txt);
@@ -1073,7 +762,7 @@ void expose(dt_view_t *self,
 
   cairo_save(cri);
 
-  float pzx = 0.0f, pzy = 0.0f;
+  float pzx = FLT_MAX, pzy = 0.0f;
   float zoom_scale = dt_dev_get_zoom_scale(&dev->full, port->zoom, 1 << port->closeup, TRUE);
 
   // Compute viewport center through the preview pipe. port->zoom_x is in full-pipe input
@@ -1090,15 +779,14 @@ void expose(dt_view_t *self,
     port->zoom_y * prev_ih / full_ih
   };
   dt_dev_distort_transform_plus(dev, dev->preview_pipe,
-                                0, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, prev_pts, 1);
+                                0.0f, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, prev_pts, 1);
   const float pp_wd = dev->preview_pipe->processed_width;
   const float pp_ht = dev->preview_pipe->processed_height;
-  // Preview-pipe equivalent of the (real) full-pipe viewport centre. Kept
-  // in lock-step with zoom_x/zoom_y (not zeroed near fit) so the sub-pixel
-  // correction below stays small and the overlay tracks the image at every
-  // zoom level, including when panned off-canvas below the fit zoom.
-  const float zoom_x_vp = pp_wd > 0 ? prev_pts[0] / pp_wd - 0.5f : 0.f;
-  const float zoom_y_vp = pp_ht > 0 ? prev_pts[1] / pp_ht - 0.5f : 0.f;
+  float zoom_x_vp = pp_wd > 0 ? prev_pts[0] / pp_wd - 0.5f : 0.f;
+  float zoom_y_vp = pp_ht > 0 ? prev_pts[1] / pp_ht - 0.5f : 0.f;
+  // apply same clamping as zoom_x/zoom_y (image fits nearly entirely in view)
+  if(boxw > 0.95f) zoom_x_vp = 0.f;
+  if(boxh > 0.95f) zoom_y_vp = 0.f;
 
   // don't draw guides and color pickers on image margins
   cairo_rectangle(cri, tb, tb, width - 2.0 * tb, height - 2.0 * tb);
@@ -1144,47 +832,32 @@ void expose(dt_view_t *self,
 
   dt_iop_module_t *dmod = dev->gui_module;
 
-  // display mask if we have a current module activated
+  // display mask if we have a current module activated or if the
+  // masks manager module is expanded
   const gboolean display_masks =
-    dmod && dmod->enabled && dt_dev_modulegroups_test_activated(darktable.develop);
+    (dmod && dmod->enabled && dt_dev_modulegroups_test_activated(darktable.develop))
+    || dt_lib_gui_get_expanded(dt_lib_get_module("masks"));
 
-  // the import menu's preview shows even while this module's mask is hidden
-  if((dev->form_visible && display_masks)
-     || (dmod && dev->form_gui && dev->form_gui->import_preview))
+  if(dev->form_visible && display_masks)
   {
     dt_print_pipe(DT_DEBUG_EXPOSE,
         "expose masks",
          port->pipe, dev->gui_module, DT_DEVICE_NONE, NULL, NULL, "%dx%d, px=%d py=%d",
          width, height, pointerx, pointery);
-    // Clip the mask overlay to the full viewport. Mask control points can be
-    // placed outside the image, in the expanded grey canvas around it; insetting
-    // the clip by the grey border (tb) as we used to would hide those off-image
-    // handles and segments behind an invisible border a few pixels in from the
-    // window edge. The grey-border containment the inset provided no longer
-    // applies now that masks legitimately extend past the image.
+    // Clip to viewport (excluding border) so mask overlays don't
+    // bleed into the grey border when the image is zoomed in.
     cairo_save(cri);
-    const float vp_w = width / zoom_scale;
-    const float vp_h = height / zoom_scale;
-    const float vp_x = -0.5f * width / zoom_scale + 0.5f * wd + zoom_x * wd;
-    const float vp_y = -0.5f * height / zoom_scale + 0.5f * ht + zoom_y * ht;
+    const float vp_w = (width - 2.0f * tb) / zoom_scale;
+    const float vp_h = (height - 2.0f * tb) / zoom_scale;
+    const float vp_x = (tb - 0.5f * width) / zoom_scale + 0.5f * wd + zoom_x * wd;
+    const float vp_y = (tb - 0.5f * height) / zoom_scale + 0.5f * ht + zoom_y * ht;
     cairo_rectangle(cri, vp_x, vp_y, vp_w, vp_h);
     cairo_clip(cri);
     // Mask overlay points are in preview-pipe output space; shift the
-    // coordinate origin by the difference between full-pipe and
-    // preview-pipe viewport centres so overlays land on the image. This
-    // correction is normally sub-pixel, but when panning beyond the canvas
-    // (to reach off-canvas handles) the preview-pipe forward transform can
-    // extrapolate a non-linear geometric distortion far outside the image
-    // and blow up; cap its magnitude so it can't drag the overlay off the
-    // image content (which would otherwise persist until the next
-    // reprocess).
-    const float max_corr = 1.5f; // pixels
-    const float corr_x = CLAMP((zoom_x - zoom_x_vp) * wd, -max_corr, max_corr);
-    const float corr_y = CLAMP((zoom_y - zoom_y_vp) * ht, -max_corr, max_corr);
-    cairo_translate(cri, corr_x, corr_y);
-    dt_masks_import_preview_post_expose(cri, zoom_scale);
-    if(dev->form_visible && display_masks)
-      dt_masks_events_post_expose(dmod, cri, width, height, 0.0f, 0.0f, zoom_scale);
+    // coordinate origin by the sub-pixel difference between full-pipe
+    // and preview-pipe viewport centres so overlays land on the image.
+    cairo_translate(cri, (zoom_x - zoom_x_vp) * wd, (zoom_y - zoom_y_vp) * ht);
+    dt_masks_events_post_expose(dmod, cri, width, height, 0.0f, 0.0f, zoom_scale);
     cairo_restore(cri);
   }
 
@@ -1196,8 +869,7 @@ void expose(dt_view_t *self,
     // reminder, we want this to be exposed always for guidings
     if(dev->proxy.rotate && dev->proxy.rotate->gui_post_expose)
     {
-      dt_dev_get_pointer_zoom_pos_from_bounds(&dev->full, pointerx, pointery,
-                                              zoom_x, zoom_y, &pzx, &pzy, &zoom_scale);
+      _get_zoom_pos_bnd(&dev->full, pointerx, pointery, zbound_x, zbound_y, &pzx, &pzy, &zoom_scale);
       _module_gui_post_expose(dev->proxy.rotate, cri, wd, ht, pzx, pzy, zoom_scale);
     }
   }
@@ -1220,8 +892,7 @@ void expose(dt_view_t *self,
                       width, height, pointerx, pointery);
         if(dev->cropping.exposer && dev->cropping.exposer->gui_post_expose)
         {
-          dt_dev_get_pointer_zoom_pos_from_bounds(&dev->full, pointerx, pointery,
-                                                  zoom_x, zoom_y, &pzx, &pzy, &zoom_scale);
+          _get_zoom_pos_bnd(&dev->full, pointerx, pointery, zbound_x, zbound_y, &pzx, &pzy, &zoom_scale);
           _module_gui_post_expose(dev->cropping.exposer, cri, wd, ht, pzx, pzy, zoom_scale);
         }
         guides = FALSE;
@@ -1236,8 +907,7 @@ void expose(dt_view_t *self,
                       DT_DEVICE_NONE, NULL, NULL,
                       "%dx%d, px=%d py=%d",
                       width, height, pointerx, pointery);
-        dt_dev_get_pointer_zoom_pos_from_bounds(&dev->full, pointerx, pointery,
-                                                zoom_x, zoom_y, &pzx, &pzy, &zoom_scale);
+        _get_zoom_pos_bnd(&dev->full, pointerx, pointery, zbound_x, zbound_y, &pzx, &pzy, &zoom_scale);
         _module_gui_post_expose(dmod, cri, wd, ht, pzx, pzy, zoom_scale);
         // avoid drawing later if we just did via post_expose
         if(dmod->flags() & IOP_FLAGS_GUIDES_SPECIAL_DRAW)
@@ -1265,7 +935,8 @@ void expose(dt_view_t *self,
     cairo_set_source_rgba(cri, 0.5, 0.5, 0.5, 0.5);
     PangoLayout *layout;
     PangoRectangle ink;
-    PangoFontDescription *desc = dt_gui_get_font();
+    PangoFontDescription *desc =
+      pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
     pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
     layout = pango_cairo_create_layout(cri);
     pango_font_description_set_absolute_size(desc, DT_PIXEL_APPLY_DPI(20) * PANGO_SCALE);
@@ -1282,10 +953,6 @@ void expose(dt_view_t *self,
     pango_font_description_free(desc);
     g_object_unref(layout);
   }
-
-  // hint shown while an external file drag hovers the darkroom
-  if(_darkroom_dnd_active)
-    _darkroom_draw_dnd_hint(cri, width, height, _("drop XMP sidecar files here to apply edits"));
 }
 
 void reset(dt_view_t *self)
@@ -1295,22 +962,7 @@ void reset(dt_view_t *self)
 
 gboolean try_enter(dt_view_t *self)
 {
-  dt_imgid_t imgid = dt_act_on_get_main_image();
-
-  // nothing hovered/active/selected: fall back to the first image
-  // of the current lighttable collection, so switching to darkroom
-  // from the tab bar always opens whatever is visible there.
-  if(!dt_is_valid_imgid(imgid))
-  {
-    sqlite3_stmt *stmt;
-    DT_DEBUG_SQLITE3_PREPARE_V2
-      (dt_database_get(darktable.db),
-       "SELECT imgid FROM memory.collected_images ORDER BY rowid LIMIT 1",
-       -1, &stmt, NULL);
-    if(stmt != NULL && sqlite3_step(stmt) == SQLITE_ROW)
-      imgid = sqlite3_column_int(stmt, 0);
-    if(stmt) sqlite3_finalize(stmt);
-  }
+  const dt_imgid_t imgid = dt_act_on_get_main_image();
 
   if(!dt_is_valid_imgid(imgid))
   {
@@ -1411,13 +1063,6 @@ static void _dev_change_image(dt_develop_t *dev,
   // Pipe reset needed when changing image
   // FIXME: synch with dev_init() and dev_cleanup() instead of redoing it
 
-  // Remember where we are looking, as a fraction of the image, while the
-  // current pipe can still be asked. The next image gets the same framing
-  // once its own dimensions are known (see restore_zoom handling in
-  // dt_dev_process_image_job).
-  dt_dev_snapshot_zoom_pos(&dev->full);
-  dt_dev_snapshot_zoom_pos(&dev->preview2);
-
   // change active image
   g_slist_free(darktable.view_manager->active_images);
   darktable.view_manager->active_images = g_slist_prepend(NULL, GINT_TO_POINTER(imgid));
@@ -1457,7 +1102,7 @@ static void _dev_change_image(dt_develop_t *dev,
     dt_iop_color_picker_reset(darktable.lib->proxy.colorpicker.picker_proxy->module, FALSE);
 
   // update aspect ratio
-  if(dev->preview_pipe->frame
+  if(dev->preview_pipe->backbuf
      && dev->preview_pipe->status == DT_DEV_PIXELPIPE_VALID)
   {
     const float aspect_ratio =
@@ -1490,7 +1135,6 @@ static void _dev_change_image(dt_develop_t *dev,
 
   // commit image ops to db
   dt_dev_write_history(dev);
-  dt_dtdata_sweep(dev->image_storage.id);
 
   dev->requested_id = imgid;
   dt_dev_clear_chroma_troubles(dev);
@@ -1526,17 +1170,39 @@ static gboolean _dev_load_requested_image(gpointer user_data)
   //
   // worst case, it'll drop some change image events. sorry.
   if(dt_pthread_mutex_BAD_trylock(&dev->preview_pipe->mutex))
-    return G_SOURCE_CONTINUE;
+  {
+
+#ifdef USE_LUA
+
+  _fire_darkroom_image_loaded_event(FALSE, imgid);
+
+#endif
+  return G_SOURCE_CONTINUE;
+  }
   if(dt_pthread_mutex_BAD_trylock(&dev->full.pipe->mutex))
   {
     dt_pthread_mutex_BAD_unlock(&dev->preview_pipe->mutex);
-    return G_SOURCE_CONTINUE;
+
+ #ifdef USE_LUA
+
+  _fire_darkroom_image_loaded_event(FALSE, imgid);
+
+#endif
+
+   return G_SOURCE_CONTINUE;
   }
   if(dt_pthread_mutex_BAD_trylock(&dev->preview2.pipe->mutex))
   {
     dt_pthread_mutex_BAD_unlock(&dev->full.pipe->mutex);
     dt_pthread_mutex_BAD_unlock(&dev->preview_pipe->mutex);
-    return G_SOURCE_CONTINUE;
+
+ #ifdef USE_LUA
+
+  _fire_darkroom_image_loaded_event(FALSE, imgid);
+
+#endif
+
+   return G_SOURCE_CONTINUE;
   }
 
   const dt_imgid_t old_imgid = dev->image_storage.id;
@@ -1654,6 +1320,7 @@ static gboolean _dev_load_requested_image(gpointer user_data)
   dt_dev_read_history(dev);
 
   // we have to init all module instances other than "base" instance
+  char option[1024];
   for(const GList *modules = g_list_last(dev->iop);
       modules;
       modules = g_list_previous(modules))
@@ -1677,7 +1344,8 @@ static gboolean _dev_load_requested_image(gpointer user_data)
       {
         // Make sure module header buttons are reset to a safe state
         dt_iop_show_hide_header_buttons(module, NULL, FALSE, FALSE);
-        module->expanded = _darkroom_iop_expanded(module->op);
+        snprintf(option, sizeof(option), "plugins/darkroom/%s/expanded", module->op);
+        module->expanded = dt_conf_get_bool(option);
         dt_iop_gui_update_expanded(module);
         if(module->change_image) module->change_image(module);
         dt_iop_gui_update_header(module);
@@ -1704,20 +1372,23 @@ static gboolean _dev_load_requested_image(gpointer user_data)
 
   /* Now we can request focus again and write a safe plugins/darkroom/active */
   const char *active_plugin = dt_conf_get_string_const("plugins/darkroom/active");
-  const gboolean expanded = _darkroom_iop_expanded(active_plugin);
-
   if(active_plugin)
   {
     gboolean valid = FALSE;
-    dt_iop_module_t *target = _find_focus_instance(dev, active_plugin, &valid);
-    if(target)
-      dt_iop_request_focus(expanded ? target : NULL);
+    for(const GList *modules = dev->iop; modules; modules = g_list_next(modules))
+    {
+      dt_iop_module_t *module = modules->data;
+      if(dt_iop_module_is(module, active_plugin))
+      {
+        valid = TRUE;
+        dt_iop_request_focus(module);
+      }
+    }
     if(!valid)
     {
       dt_conf_set_string("plugins/darkroom/active", "");
     }
   }
-  _expand_focused_instance(dev);
 
   // Signal develop initialize
   DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_IMAGE_CHANGED);
@@ -1906,94 +1577,10 @@ static void skip_b_key_accel_callback(dt_action_t *action)
   _dev_jump_image(dt_action_view(action)->data, -1, TRUE);
 }
 
-static void _darkroom_queue_redraw_tree(GtkWidget *widget);
-
-#if GTK_CHECK_VERSION(4, 0, 0)
-static void _darkroom_queue_redraw_children(GtkWidget *widget)
-{
-  for(GtkWidget *child = gtk_widget_get_first_child(widget);
-      child;
-      child = gtk_widget_get_next_sibling(child))
-    _darkroom_queue_redraw_tree(child);
-}
-#else
-static void _darkroom_queue_redraw_child(GtkWidget *widget, gpointer data)
-{
-  (void)data;
-  _darkroom_queue_redraw_tree(widget);
-}
-#endif
-
-/* Queue every widget in a toolbar, not only its GtkBox.  The darktable
- * buttons draw their icons from their own draw handler; invalidating just the
- * parent does not reliably invalidate those child windows on GTK3.  This is
- * also the GTK4-compatible equivalent of walking a container's children. */
-static void _darkroom_queue_redraw_tree(GtkWidget *widget)
-{
-  if(!widget) return;
-
-  gtk_widget_queue_draw(widget);
-
-#if GTK_CHECK_VERSION(4, 0, 0)
-  _darkroom_queue_redraw_children(widget);
-#else
-  if(GTK_IS_CONTAINER(widget))
-    gtk_container_foreach(GTK_CONTAINER(widget), _darkroom_queue_redraw_child, NULL);
-#endif
-}
-
-static guint _darkroom_footer_redraw_source = 0;
-
-static void _darkroom_queue_footer_redraw(void)
-{
-  GtkWidget *const widgets[] = {
-    darktable.view_manager->view_toolbox,
-    darktable.view_manager->module_toolbox,
-    GTK_WIDGET(dt_ui_get_container(darktable.gui->ui,
-                                    DT_UI_CONTAINER_PANEL_CENTER_BOTTOM_CENTER))
-  };
-
-  for(guint i = 0; i < G_N_ELEMENTS(widgets); i++)
-    _darkroom_queue_redraw_tree(widgets[i]);
-}
-
-static gboolean _darkroom_footer_redraw_idle(gpointer user_data)
-{
-  _darkroom_footer_redraw_source = 0;
-
-  /* The image-changed signal has several handlers which can resize or
-   * invalidate the footer after this callback runs.  Do not redraw against
-   * those intermediate allocations. */
-  if(dt_view_get_current() != DT_VIEW_DARKROOM) return G_SOURCE_REMOVE;
-
-  _darkroom_queue_footer_redraw();
-  return G_SOURCE_REMOVE;
-}
-
-static void _darkroom_schedule_footer_redraw(void)
-{
-  /* Coalesce image-change and pipe-finished requests.  A low-priority idle
-   * runs after the high-priority signal callbacks and lets GTK settle any
-   * footer layout changes before invalidating the custom-drawn children. */
-  if(!_darkroom_footer_redraw_source)
-    _darkroom_footer_redraw_source =
-      g_idle_add_full(G_PRIORITY_LOW, _darkroom_footer_redraw_idle, NULL, NULL);
-}
-
-static void _darkroom_ui_image_changed_callback(gpointer instance,
-                                                  gpointer data)
-{
-  /* The new pipes are not ready yet.  Redrawing the center here recalculates
-   * viewport bounds and scrollbars against intermediate dimensions, which can
-   * resize the side panels during an image switch. */
-  _darkroom_schedule_footer_redraw();
-}
-
 static void _darkroom_ui_pipe_finish_signal_callback(gpointer instance,
-                                                      gpointer data)
+                                                     gpointer data)
 {
   dt_control_queue_redraw_center();
-  _darkroom_schedule_footer_redraw();
 }
 
 // Keep darktable.darkroom_active_imgid_rowid in sync with collection changes. While the active
@@ -2029,43 +1616,40 @@ static void _darkroom_ui_favorite_presets_popupmenu(GtkWidget *w,
   dt_gui_favorite_presets_menu_show(w);
 }
 
-static void _darkroom_ui_apply_style_activate_callback(GSimpleAction *action,
-                                                       GVariant *parameter,
-                                                       gpointer user_data)
+static void _darkroom_ui_apply_style_activate_callback(GtkMenuItem *menuitem,
+                                                       const dt_stylemenu_data_t *menu_data)
 {
-  const dt_stylemenu_data_t *menu_data = (dt_stylemenu_data_t *)g_variant_get_uint64(parameter);
+  GdkEvent *event = gtk_get_current_event();
+  if(event->type == GDK_KEY_PRESS)
+    dt_styles_apply_to_dev(menu_data->name, darktable.develop->image_storage.id);
+  gdk_event_free(event);
+}
 
-  dt_styles_apply_to_dev(menu_data->name, darktable.develop->image_storage.id);
-  dtgtk_stylemenu_free_menu_data();
+static gboolean _darkroom_ui_apply_style_button_callback
+  (GtkMenuItem *menuitem,
+   GdkEventButton *event,
+   const dt_stylemenu_data_t *menu_data)
+{
+  if(event->button == GDK_BUTTON_PRIMARY)
+    dt_styles_apply_to_dev(menu_data->name, darktable.develop->image_storage.id);
+  else
+    dt_shortcut_copy_lua(NULL, menu_data->name);
+
+  return FALSE;
 }
 
 static void _darkroom_ui_apply_style_popupmenu(GtkWidget *w,
                                                gpointer user_data)
 {
-  GActionGroup *action_group = gtk_widget_get_action_group(w, "styles");
-  if(action_group == NULL)
-  {
-    GActionEntry action_entries[] =
-    {
-      { "activate", _darkroom_ui_apply_style_activate_callback, "t", NULL },
-    };
-
-    action_group = G_ACTION_GROUP(g_simple_action_group_new());
-    g_action_map_add_action_entries(G_ACTION_MAP(action_group),
-                                    action_entries,
-                                    G_N_ELEMENTS(action_entries),
-                                    NULL);
-    gtk_widget_insert_action_group(w, 
-                                   "styles",
-                                   G_ACTION_GROUP(action_group));
-    g_object_unref(action_group);
-  }
-
   /* if we got any styles, lets popup menu for selection */
-  GtkWidget *popover_menu = dtgtk_build_style_popover_menu(w, FALSE, user_data);
-  if(popover_menu)
+  GtkMenuShell *menu =
+    dtgtk_build_style_menu_hierarchy(FALSE,
+                                     _darkroom_ui_apply_style_activate_callback,
+                                     _darkroom_ui_apply_style_button_callback,
+                                     user_data);
+  if(menu)
   {
-    gtk_popover_popup(GTK_POPOVER(popover_menu));
+    dt_gui_menu_popup(GTK_MENU(menu), w, GDK_GRAVITY_SOUTH_WEST, GDK_GRAVITY_NORTH_WEST);
   }
   else
     dt_control_log(_("no styles have been created yet"));
@@ -2089,8 +1673,8 @@ static void _second_window_quickbutton_clicked(GtkWidget *w,
     gtk_widget_hide(wnd);
 
     // Flush pending events to let macOS process the hide before destroy
-    while(g_main_context_pending(NULL))
-      g_main_context_iteration(NULL, FALSE);
+    while(gtk_events_pending())
+      gtk_main_iteration_do(FALSE);
 
     gtk_widget_destroy(wnd);
 
@@ -2162,7 +1746,7 @@ static void _color_assessment_border_white_ratio_callback(GtkWidget *slider, gpo
   dt_conf_set_float("darkroom/ui/color_assessment_border_white_ratio", dt_bauhaus_slider_get(slider));
   if (dev->full.color_assessment)
   {
-    dt_dev_reprocess_center(dev, INT_MAX);
+    dt_dev_reprocess_center(dev);
   }
   else
   {
@@ -2180,10 +1764,13 @@ static void _latescaling_quickbutton_clicked(GtkWidget *w,
   dt_conf_set_bool("darkroom/ui/late_scaling/enabled", dev->late_scaling.enabled);
 
   // we just toggled off and had one of HQ pipelines running
-  if(!dev->late_scaling.enabled)
+  if(!dev->late_scaling.enabled
+      && (dev->full.pipe->processing
+          || (dev->second_wnd && dev->preview2.pipe->processing)))
   {
-    dt_dev_pixelpipe_set_shutdown(dev->full.pipe, DT_DEV_PIXELPIPE_STOP_HQ);
-    if(dev->second_wnd)
+    if(dev->full.pipe->processing)
+      dt_dev_pixelpipe_set_shutdown(dev->full.pipe, DT_DEV_PIXELPIPE_STOP_HQ);
+    if(dev->second_wnd && dev->preview2.pipe->processing)
       dt_dev_pixelpipe_set_shutdown(dev->preview2.pipe, DT_DEV_PIXELPIPE_STOP_HQ);
 
     // do it the hard way for safety
@@ -2194,49 +1781,11 @@ static void _latescaling_quickbutton_clicked(GtkWidget *w,
     if(dev->second_wnd)
       dt_dev_reprocess_all(dev);
     else
-      dt_dev_reprocess_center(dev, 0);
+      dt_dev_reprocess_center(dev);
   }
 }
 
 /* overlay color */
-static void _masks_panel_quickbutton_clicked(GtkWidget *widget,
-                                             gpointer user_data)
-{
-  // dt_iop_gui_blend_masks_panel_sync_toolbox drives this button with
-  // gtk_toggle_button_set_active, which emits "clicked" too -- without this the
-  // button would toggle the panel straight back every time it was synced
-  if(darktable.gui->reset) return;
-  dt_iop_gui_blend_masks_panel_toggle();
-  // the toggle only reports the panel's state, it does not own it: the panel
-  // may refuse to move (no focused module with a mask panel), so re-read rather
-  // than leave the button showing a change that did not happen
-  dt_iop_gui_blend_masks_panel_sync_toolbox();
-}
-
-// right-click opens the blending options, the way the guides icon's right-click
-// opens the guide settings. Left-click keeps showing and hiding the panel.
-static void _masks_panel_quickbutton_right_click(GtkGestureSingle *gesture,
-                                                 int n_press,
-                                                 double x,
-                                                 double y,
-                                                 gpointer user_data)
-{
-  if(n_press > 1) return;
-  GtkWidget *widget = dt_gui_get_widget(gesture);
-  // the toggle shortcut reaches the button through this gesture too, as a
-  // synthetic primary press (see _action_process_toggle)
-  if(dt_gui_current_button(gesture) == GDK_BUTTON_PRIMARY)
-  {
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget),
-                                 !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget)));
-    return;
-  }
-  // the public entry point resolves the module itself and still opens a useful
-  // menu when nothing is focused, which is the case a toolbar button has to
-  // survive but a module's own header button never sees
-  dt_iop_gui_blend_masks_options_popup(GTK_BUTTON(widget), NULL);
-}
-
 static void _guides_quickbutton_clicked(GtkWidget *widget,
                                         gpointer user_data)
 {
@@ -2259,7 +1808,7 @@ static void _overexposed_quickbutton_clicked(GtkWidget *w,
   dt_develop_t *d = (dt_develop_t *)user_data;
   d->overexposed.enabled = !d->overexposed.enabled;
   dt_conf_set_bool("darkroom/ui/overexposed/enabled", d->overexposed.enabled);
-  dt_dev_reprocess_center(d, INT_MAX);
+  dt_dev_reprocess_center(d);
 }
 
 static void _colorscheme_callback(GtkWidget *combo,
@@ -2270,7 +1819,7 @@ static void _colorscheme_callback(GtkWidget *combo,
   if(d->overexposed.enabled == FALSE)
     gtk_button_clicked(GTK_BUTTON(d->overexposed.button));
   else
-    dt_dev_reprocess_center(d, 0);
+    dt_dev_reprocess_center(d);
 }
 
 static void _lower_callback(GtkWidget *slider,
@@ -2281,7 +1830,7 @@ static void _lower_callback(GtkWidget *slider,
   if(d->overexposed.enabled == FALSE)
     gtk_button_clicked(GTK_BUTTON(d->overexposed.button));
   else
-    dt_dev_reprocess_center(d, 0);
+    dt_dev_reprocess_center(d);
 }
 
 static void _upper_callback(GtkWidget *slider,
@@ -2292,7 +1841,7 @@ static void _upper_callback(GtkWidget *slider,
   if(d->overexposed.enabled == FALSE)
     gtk_button_clicked(GTK_BUTTON(d->overexposed.button));
   else
-    dt_dev_reprocess_center(d, 0);
+    dt_dev_reprocess_center(d);
 }
 
 static void _mode_callback(GtkWidget *slider,
@@ -2303,7 +1852,7 @@ static void _mode_callback(GtkWidget *slider,
   if(d->overexposed.enabled == FALSE)
     gtk_button_clicked(GTK_BUTTON(d->overexposed.button));
   else
-    dt_dev_reprocess_center(d, 0);
+    dt_dev_reprocess_center(d);
 }
 
 /* rawoverexposed */
@@ -2313,7 +1862,7 @@ static void _rawoverexposed_quickbutton_clicked(GtkWidget *w,
   dt_develop_t *d = (dt_develop_t *)user_data;
   d->rawoverexposed.enabled = !d->rawoverexposed.enabled;
   dt_conf_set_bool("darkroom/ui/rawoverexposed/enabled", d->rawoverexposed.enabled);
-  dt_dev_reprocess_center(d, INT_MAX);
+  dt_dev_reprocess_center(d);
 }
 
 static void _rawoverexposed_mode_callback(GtkWidget *combo,
@@ -2324,7 +1873,7 @@ static void _rawoverexposed_mode_callback(GtkWidget *combo,
   if(d->rawoverexposed.enabled == FALSE)
     gtk_button_clicked(GTK_BUTTON(d->rawoverexposed.button));
   else
-    dt_dev_reprocess_center(d, 0);
+    dt_dev_reprocess_center(d);
 }
 
 static void _rawoverexposed_colorscheme_callback(GtkWidget *combo,
@@ -2335,7 +1884,7 @@ static void _rawoverexposed_colorscheme_callback(GtkWidget *combo,
   if(d->rawoverexposed.enabled == FALSE)
     gtk_button_clicked(GTK_BUTTON(d->rawoverexposed.button));
   else
-    dt_dev_reprocess_center(d, 0);
+    dt_dev_reprocess_center(d);
 }
 
 static void _rawoverexposed_threshold_callback(GtkWidget *slider,
@@ -2346,15 +1895,7 @@ static void _rawoverexposed_threshold_callback(GtkWidget *slider,
   if(d->rawoverexposed.enabled == FALSE)
     gtk_button_clicked(GTK_BUTTON(d->rawoverexposed.button));
   else
-    dt_dev_reprocess_center(d, 0);
-}
-
-// the full and the preview pipe from colorout on: colorout proofs both
-static void _reprocess_proof(dt_develop_t *d)
-{
-  const dt_iop_module_t *cout = dt_iop_get_module("colorout");
-  dt_dev_reprocess_center(d, cout->iop_order);
-  dt_dev_reprocess_preview(d, cout->iop_order);
+    dt_dev_reprocess_center(d);
 }
 
 /* softproof */
@@ -2368,7 +1909,8 @@ static void _softproof_quickbutton_clicked(GtkWidget *w,
     darktable.color_profiles->mode = DT_PROFILE_SOFTPROOF;
 
   _update_softproof_gamut_checking(d);
-  _reprocess_proof(d);
+
+  dt_dev_reprocess_center(d);
 }
 
 /* gamut */
@@ -2382,7 +1924,8 @@ static void _gamut_quickbutton_clicked(GtkWidget *w,
     darktable.color_profiles->mode = DT_PROFILE_GAMUTCHECK;
 
   _update_softproof_gamut_checking(d);
-  _reprocess_proof(d);
+
+  dt_dev_reprocess_center(d);
 }
 
 /* set the gui state for both softproof and gamut checking */
@@ -2404,33 +1947,67 @@ static void _update_softproof_gamut_checking(dt_develop_t *d)
                                     _gamut_quickbutton_clicked, d);
 }
 
-static void _softproof_intent_callback(GtkWidget *combo,
-                                       gpointer user_data)
+static void _display_intent_callback(GtkWidget *combo,
+                                     gpointer user_data)
 {
   dt_develop_t *d = (dt_develop_t *)user_data;
-  // the combo lists the intents in the order of their values
-  const dt_iop_color_intent_t intent = dt_bauhaus_combobox_get(combo);
-  if(intent == darktable.color_profiles->softproof_intent) return;
-  darktable.color_profiles->softproof_intent = intent;
-  // as for the soft proof toggle: nothing in the cache key says what the
-  // proof was made with
-  if(darktable.color_profiles->mode != DT_PROFILE_NORMAL)
+  const int pos = dt_bauhaus_combobox_get(combo);
+
+  dt_iop_color_intent_t new_intent = darktable.color_profiles->display_intent;
+
+  // we are not using the int value directly so it's robust against changes on lcms' side
+  switch(pos)
   {
-    _reprocess_proof(d);
+    case 0:
+      new_intent = DT_INTENT_PERCEPTUAL;
+      break;
+    case 1:
+      new_intent = DT_INTENT_RELATIVE_COLORIMETRIC;
+      break;
+    case 2:
+      new_intent = DT_INTENT_SATURATION;
+      break;
+    case 3:
+      new_intent = DT_INTENT_ABSOLUTE_COLORIMETRIC;
+      break;
+  }
+
+  if(new_intent != darktable.color_profiles->display_intent)
+  {
+    darktable.color_profiles->display_intent = new_intent;
+    dt_dev_reprocess_all(d);
   }
 }
 
-static void _softproof_bpc_callback(GtkWidget *toggle,
-                                    gpointer user_data)
+static void _display2_intent_callback(GtkWidget *combo,
+                                      gpointer user_data)
 {
   dt_develop_t *d = (dt_develop_t *)user_data;
-  const gboolean bpc = dt_bauhaus_toggle_get(toggle);
-  if(bpc == darktable.color_profiles->softproof_bpc) return;
-  darktable.color_profiles->softproof_bpc = bpc;
-  // as for the intent
-  if(darktable.color_profiles->mode != DT_PROFILE_NORMAL)
+  const int pos = dt_bauhaus_combobox_get(combo);
+
+  dt_iop_color_intent_t new_intent = darktable.color_profiles->display2_intent;
+
+  // we are not using the int value directly so it's robust against changes on lcms' side
+  switch(pos)
   {
-    _reprocess_proof(d);
+    case 0:
+      new_intent = DT_INTENT_PERCEPTUAL;
+      break;
+    case 1:
+      new_intent = DT_INTENT_RELATIVE_COLORIMETRIC;
+      break;
+    case 2:
+      new_intent = DT_INTENT_SATURATION;
+      break;
+    case 3:
+      new_intent = DT_INTENT_ABSOLUTE_COLORIMETRIC;
+      break;
+  }
+
+  if(new_intent != darktable.color_profiles->display2_intent)
+  {
+    darktable.color_profiles->display2_intent = new_intent;
+    dt_dev_reprocess_all(d);
   }
 }
 
@@ -2475,10 +2052,100 @@ end:
     DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PROFILE_USER_CHANGED,
                             DT_COLORSPACES_PROFILE_TYPE_SOFTPROOF);
     dt_dev_reprocess_all(d);
-    // as for the intent: an ink proof's output encoding is the window's,
-    // whatever the proof profile
-    if(darktable.color_profiles->mode != DT_PROFILE_NORMAL)
-      _reprocess_proof(d);
+  }
+}
+
+static void _display_profile_callback(GtkWidget *combo,
+                                      gpointer user_data)
+{
+  dt_develop_t *d = (dt_develop_t *)user_data;
+  gboolean profile_changed = FALSE;
+  const int pos = dt_bauhaus_combobox_get(combo);
+
+  for(GList *profiles = darktable.color_profiles->profiles;
+      profiles;
+      profiles = g_list_next(profiles))
+  {
+    dt_colorspaces_color_profile_t *pp = profiles->data;
+    if(pp->display_pos == pos)
+    {
+      if(darktable.color_profiles->display_type != pp->type
+        || (darktable.color_profiles->display_type == DT_COLORSPACE_FILE
+            && strcmp(darktable.color_profiles->display_filename, pp->filename)))
+      {
+        darktable.color_profiles->display_type = pp->type;
+        g_strlcpy(darktable.color_profiles->display_filename, pp->filename,
+                  sizeof(darktable.color_profiles->display_filename));
+        profile_changed = TRUE;
+      }
+      goto end;
+    }
+  }
+
+  // profile not found, fall back to system display profile. shouldn't happen
+  dt_print(DT_DEBUG_ALWAYS,
+           "can't find display profile `%s', using system display profile instead",
+           dt_bauhaus_combobox_get_text(combo));
+  profile_changed = darktable.color_profiles->display_type != DT_COLORSPACE_DISPLAY;
+  darktable.color_profiles->display_type = DT_COLORSPACE_DISPLAY;
+  darktable.color_profiles->display_filename[0] = '\0';
+
+end:
+  if(profile_changed)
+  {
+    pthread_rwlock_rdlock(&darktable.color_profiles->xprofile_lock);
+    dt_colorspaces_update_display_transforms();
+    pthread_rwlock_unlock(&darktable.color_profiles->xprofile_lock);
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PROFILE_USER_CHANGED,
+                            DT_COLORSPACES_PROFILE_TYPE_DISPLAY);
+    dt_dev_reprocess_all(d);
+  }
+}
+
+static void _display2_profile_callback(GtkWidget *combo,
+                                       gpointer user_data)
+{
+  dt_develop_t *d = (dt_develop_t *)user_data;
+  gboolean profile_changed = FALSE;
+  const int pos = dt_bauhaus_combobox_get(combo);
+
+  for(GList *profiles = darktable.color_profiles->profiles;
+      profiles;
+      profiles = g_list_next(profiles))
+  {
+    dt_colorspaces_color_profile_t *pp = profiles->data;
+    if(pp->display2_pos == pos)
+    {
+      if(darktable.color_profiles->display2_type != pp->type
+         || (darktable.color_profiles->display2_type == DT_COLORSPACE_FILE
+             && strcmp(darktable.color_profiles->display2_filename, pp->filename)))
+      {
+        darktable.color_profiles->display2_type = pp->type;
+        g_strlcpy(darktable.color_profiles->display2_filename, pp->filename,
+                  sizeof(darktable.color_profiles->display2_filename));
+        profile_changed = TRUE;
+      }
+      goto end;
+    }
+  }
+
+  // profile not found, fall back to system display2 profile. shouldn't happen
+  dt_print(DT_DEBUG_ALWAYS,
+           "can't find preview display profile `%s', using system display profile instead",
+           dt_bauhaus_combobox_get_text(combo));
+  profile_changed = darktable.color_profiles->display2_type != DT_COLORSPACE_DISPLAY2;
+  darktable.color_profiles->display2_type = DT_COLORSPACE_DISPLAY2;
+  darktable.color_profiles->display2_filename[0] = '\0';
+
+end:
+  if(profile_changed)
+  {
+    pthread_rwlock_rdlock(&darktable.color_profiles->xprofile_lock);
+    dt_colorspaces_update_display2_transforms();
+    pthread_rwlock_unlock(&darktable.color_profiles->xprofile_lock);
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PROFILE_USER_CHANGED,
+                            DT_COLORSPACES_PROFILE_TYPE_DISPLAY2);
+    dt_dev_reprocess_all(d);
   }
 }
 
@@ -2541,6 +2208,12 @@ static void _preference_changed(gpointer instance,
 
   dev->constrain_zoom = dt_conf_get_bool("darkroom/ui/constrain_zoom");
 
+  const gboolean force_lcms2 = dt_conf_get_bool("plugins/lighttable/export/force_lcms2");
+  gtk_widget_set_no_show_all(dev->profile.display_intent_widget, !force_lcms2);
+  gtk_widget_set_visible(dev->profile.display_intent_widget, force_lcms2);
+  gtk_widget_set_no_show_all(dev->profile.display2_intent_widget, !force_lcms2);
+  gtk_widget_set_visible(dev->profile.display2_intent_widget, force_lcms2);
+
   dt_get_sysresource_level();
   dt_opencl_update_settings();
   dt_configure_ppd_dpi(darktable.gui);
@@ -2555,6 +2228,68 @@ static void _preference_changed(gpointer instance,
          (module->blend_params->mask_mode != DEVELOP_MASK_DISABLED) &&
          (module->blend_params->mask_mode != DEVELOP_MASK_ENABLED));
   }
+}
+
+static void _update_display_profile_cmb(GtkWidget *cmb_display_profile)
+{
+  for(const GList *l = darktable.color_profiles->profiles; l; l = g_list_next(l))
+  {
+    dt_colorspaces_color_profile_t *prof = l->data;
+    if(prof->display_pos > -1)
+    {
+      if(prof->type == darktable.color_profiles->display_type
+         && (prof->type != DT_COLORSPACE_FILE
+             || !strcmp(prof->filename, darktable.color_profiles->display_filename)))
+      {
+        if(dt_bauhaus_combobox_get(cmb_display_profile) != prof->display_pos)
+        {
+          dt_bauhaus_combobox_set(cmb_display_profile, prof->display_pos);
+          break;
+        }
+      }
+    }
+  }
+}
+
+static void _update_display2_profile_cmb(GtkWidget *cmb_display_profile)
+{
+  for(const GList *l = darktable.color_profiles->profiles;
+      l;
+      l = g_list_next(l))
+  {
+    dt_colorspaces_color_profile_t *prof = l->data;
+    if(prof->display2_pos > -1)
+    {
+      if(prof->type == darktable.color_profiles->display2_type
+         && (prof->type != DT_COLORSPACE_FILE
+             || !strcmp(prof->filename, darktable.color_profiles->display2_filename)))
+      {
+        if(dt_bauhaus_combobox_get(cmb_display_profile) != prof->display2_pos)
+        {
+          dt_bauhaus_combobox_set(cmb_display_profile, prof->display2_pos);
+          break;
+        }
+      }
+    }
+  }
+}
+
+static void _display_profile_changed(gpointer instance,
+                                     const uint8_t profile_type,
+                                     gpointer user_data)
+{
+  GtkWidget *cmb_display_profile = GTK_WIDGET(user_data);
+
+  _update_display_profile_cmb(cmb_display_profile);
+}
+
+static void _display2_profile_changed(gpointer instance,
+                                      const uint8_t profile_type,
+                                      gpointer user_data)
+{
+  GtkWidget *cmb_display_profile = GTK_WIDGET(user_data);
+
+  _update_display2_profile_cmb(cmb_display_profile);
 }
 
 /** end of toolbox */
@@ -2573,31 +2308,6 @@ static void _brush_size_down_callback(dt_action_t *action)
   if(dev->form_visible)
     dt_masks_events_mouse_scrolled(dev->gui_module, 0, 0, 0, 0);
 }
-
-#ifdef HAVE_AI
-// a key handler on the main window, not an action: an action would claim
-// escape for the whole view (accelerators.c:5041); this takes it only during
-// an edit. a focused entry or popup still gets it first (accelerators.c:5003),
-// and with no shortcut on it the dispatcher hands it back to the window
-// whichever widget has the focus, a mask manager slider included. the cost:
-// it cannot be remapped
-static gboolean _escape_key_pressed(GtkEventControllerKey *controller,
-                                    const guint keyval,
-                                    const guint keycode,
-                                    const GdkModifierType state,
-                                    gpointer user_data)
-{
-  (void)controller;
-  (void)keycode;
-  (void)user_data;
-  if(keyval != GDK_KEY_Escape || !dt_modifier_is(state, 0))
-    return FALSE;
-  // the center widget is shared with the other views
-  if(dt_view_get_current() != DT_VIEW_DARKROOM)
-    return FALSE;
-  return dt_masks_object_cancel_edit();
-}
-#endif
 
 static void _brush_hardness_up_callback(dt_action_t *action)
 {
@@ -2790,11 +2500,8 @@ static float _action_process_preview(gpointer target,
         dt_dev_zoom_move(&darktable.develop->full, DT_ZOOM_RESTORE,
                          0.0f, 0, -1.0f, -1.0f, TRUE);
         lib->full_preview = FALSE;
-        if(lib->full_preview_last_module)
-        {
-          dt_iop_request_focus(lib->full_preview_last_module);
-          dt_masks_set_edit_mode(lib->full_preview_last_module, lib->full_preview_masks_state);
-        }
+        dt_iop_request_focus(lib->full_preview_last_module);
+        dt_masks_set_edit_mode(dt_dev_gui_module(), lib->full_preview_masks_state);
         dt_dev_invalidate(darktable.develop);
         dt_control_queue_redraw_center();
         dt_control_navigation_redraw();
@@ -2810,27 +2517,26 @@ static float _action_process_preview(gpointer target,
         // we hide all panels
         for(int k = 0; k < DT_UI_PANEL_SIZE; k++)
           dt_ui_panel_show(darktable.gui->ui, k, FALSE, FALSE);
-
-        // we remember the gui_module and its masks edit state
+        // we remember the masks edit state
         dt_iop_module_t *gui_module = dt_dev_gui_module();
-        lib->full_preview_last_module = gui_module;
-        lib->full_preview_masks_state = 0;
         if(gui_module)
         {
           dt_iop_gui_blend_data_t *bd = gui_module->blend_data;
           if(bd) lib->full_preview_masks_state = bd->masks_shown;
-          // we quit the active iop if any
-          dt_iop_request_focus(NULL);
         }
         // we set the zoom values to "fit" after storing previous settings
         dt_dev_zoom_move(&darktable.develop->full, DT_ZOOM_FULL_PREVIEW,
                          0.0f, 0, -1.0f, -1.0f, TRUE);
+        // we quit the active iop if any
+        lib->full_preview_last_module = gui_module;
+        dt_iop_request_focus(NULL);
         gtk_widget_grab_focus(dt_ui_center(darktable.gui->ui));
         dt_dev_invalidate(darktable.develop);
         dt_control_queue_redraw_center();
       }
     }
   }
+
   return (float)lib->full_preview;
 }
 
@@ -2871,48 +2577,38 @@ const dt_action_def_t _action_def_move
       _action_elements_move,
       NULL, TRUE };
 
-static guint _quickbutton_start_time = 0;
-
-static void _quickbutton_pressed_cb(GtkGestureSingle *gesture,
-                                     gint n_press,
-                                     gdouble x,
-                                     gdouble y,
-                                     GtkWidget *popover)
+static gboolean _quickbutton_press_release(GtkWidget *button,
+                                           GdkEventButton *event,
+                                           GtkWidget *popover)
 {
-  GtkWidget *button = dt_gui_get_widget(gesture);
+  static guint start_time = 0;
 
-  /* secondary click: show popup immediately */
-  if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_SECONDARY)
+  int delay = 0;
+  g_object_get(gtk_settings_get_default(), "gtk-long-press-time", &delay, NULL);
+
+  if((event->type == GDK_BUTTON_PRESS && event->button == GDK_BUTTON_SECONDARY) ||
+     (event->type == GDK_BUTTON_RELEASE && event->time - start_time > delay))
   {
     gtk_popover_set_relative_to(GTK_POPOVER(popover), button);
+
     g_object_set(G_OBJECT(popover), "transitions-enabled", FALSE, NULL);
+
     _toolbar_show_popup(popover);
+    return TRUE;
   }
   else
   {
-    _quickbutton_start_time = dt_gui_get_current_event_time(GTK_EVENT_CONTROLLER(gesture));
-  }
-}
-
-static void _quickbutton_released_cb(GtkGestureSingle *gesture,
-                                     gint n_press,
-                                     gdouble x,
-                                     gdouble y,
-                                     GtkWidget *popover)
-{
-  /* primary button long-press: show popup */
-  if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_PRIMARY)
-  {
-    int delay = 0;
-    g_object_get(gtk_settings_get_default(), "gtk-long-press-time", &delay, NULL);
-    if(dt_gui_get_current_event_time(GTK_EVENT_CONTROLLER(gesture)) - _quickbutton_start_time > (guint)delay)
-      _toolbar_show_popup(popover);
+    start_time = event->time;
+    return FALSE;
   }
 }
 
 void connect_button_press_release(GtkWidget *w, GtkWidget *p)
 {
-  dt_gui_connect_click_all(w, _quickbutton_pressed_cb, _quickbutton_released_cb, p);
+  g_signal_connect(w, "button-press-event",
+                   G_CALLBACK(_quickbutton_press_release), p);
+  g_signal_connect(w, "button-release-event",
+                   G_CALLBACK(_quickbutton_press_release), p);
 }
 
 // cycle modules begins
@@ -3182,41 +2878,35 @@ void gui_init(dt_view_t *self)
    */
 
   /* create favorite plugin preset popup tool */
-  GtkWidget *favorite_presets = dtgtk_button_new_full(dtgtk_cairo_paint_presets, 0, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("quick access to presets"),
-        .action = sa,
-        .action_label = N_("quick access to presets"),
-        .action_def = &dt_action_def_button,
-        .clicked_cb = G_CALLBACK(_darkroom_ui_favorite_presets_popupmenu),
-      });
+  GtkWidget *favorite_presets = dtgtk_button_new(dtgtk_cairo_paint_presets, 0, NULL);
+  dt_action_define(sa, NULL, N_("quick access to presets"),
+                   favorite_presets, &dt_action_def_button);
+  gtk_widget_set_tooltip_text(favorite_presets, _("quick access to presets"));
+  g_signal_connect(G_OBJECT(favorite_presets), "clicked",
+                   G_CALLBACK(_darkroom_ui_favorite_presets_popupmenu),
+                   NULL);
   dt_gui_add_help_link(favorite_presets, "favorite_presets");
   dt_view_manager_view_toolbox_add(darktable.view_manager,
                                    favorite_presets, DT_VIEW_DARKROOM);
 
   /* create quick styles popup menu tool */
-  GtkWidget *styles = dtgtk_button_new_full(dtgtk_cairo_paint_styles, 0, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("quick access for applying any of your styles"),
-        .action = sa,
-        .action_label = N_("quick access to styles"),
-        .action_def = &dt_action_def_button,
-        .clicked_cb = G_CALLBACK(_darkroom_ui_apply_style_popupmenu),
-      });
+  GtkWidget *styles = dtgtk_button_new(dtgtk_cairo_paint_styles, 0, NULL);
+  dt_action_define(sa, NULL, N_("quick access to styles"), styles, &dt_action_def_button);
+  g_signal_connect(G_OBJECT(styles), "clicked",
+                   G_CALLBACK(_darkroom_ui_apply_style_popupmenu), NULL);
+  gtk_widget_set_tooltip_text(styles, _("quick access for applying any of your styles"));
   dt_gui_add_help_link(styles, "bottom_panel_styles");
   dt_view_manager_view_toolbox_add(darktable.view_manager, styles, DT_VIEW_DARKROOM);
   /* ensure that we get strings from the style files shipped with darktable localized */
 
   /* create second window display button */
-  dev->second_wnd_button = dtgtk_togglebutton_new_full(dtgtk_cairo_paint_display2, 0, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("display a second darkroom image window"),
-        .action = sa,
-        .action_label = N_("second window"),
-        .action_def = &dt_action_def_toggle,
-        .clicked_cb = G_CALLBACK(_second_window_quickbutton_clicked),
-        .clicked_data = dev,
-      });
+  dev->second_wnd_button = dtgtk_togglebutton_new(dtgtk_cairo_paint_display2, 0, NULL);
+  dt_action_define(sa, NULL, N_("second window"),
+                   dev->second_wnd_button, &dt_action_def_toggle);
+  g_signal_connect(G_OBJECT(dev->second_wnd_button), "clicked",
+                   G_CALLBACK(_second_window_quickbutton_clicked),dev);
+  gtk_widget_set_tooltip_text(dev->second_wnd_button,
+                              _("display a second darkroom image window"));
   dt_view_manager_view_toolbox_add(darktable.view_manager,
                                    dev->second_wnd_button, DT_VIEW_DARKROOM);
 
@@ -3243,18 +2933,14 @@ void gui_init(dt_view_t *self)
 
   /* Enable color assessment conditions */
   {
-    dev->color_assessment.button = dtgtk_togglebutton_new_full(dtgtk_cairo_paint_bulb, 0, NULL,
-        &(dtgtk_button_config_t){
-          .tooltip = _("toggle color assessment conditions\nright-click for options"),
-          .action = DT_ACTION(self),
-          .action_label = N_("color assessment"),
-          .action_def = &dt_action_def_toggle,
-          .toggled_cb = G_CALLBACK(_full_color_assessment_callback),
-          .toggled_data = dev,
-        });
+    dev->color_assessment.button = dtgtk_togglebutton_new(dtgtk_cairo_paint_bulb, 0, NULL);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(dev->color_assessment.button), dev->full.color_assessment);
-    ac = dt_action_widget(dev->color_assessment.button);
+    ac = dt_action_define(DT_ACTION(self), NULL, N_("color assessment"), dev->color_assessment.button,
+                          &dt_action_def_toggle);
+    gtk_widget_set_tooltip_text(dev->color_assessment.button, _("toggle color assessment conditions\nright-click for options"));
     dt_shortcut_register(ac, 0, 0, GDK_KEY_b, GDK_CONTROL_MASK);
+    g_signal_connect(G_OBJECT(dev->color_assessment.button), "toggled",
+                     G_CALLBACK(_full_color_assessment_callback), dev);
 
     dt_view_manager_module_toolbox_add(darktable.view_manager, dev->color_assessment.button, DT_VIEW_DARKROOM);
     /* add pop-up window */
@@ -3293,17 +2979,15 @@ void gui_init(dt_view_t *self)
 
   /* Enable late-scaling button */
   dev->late_scaling.button =
-    dtgtk_togglebutton_new_full(dtgtk_cairo_paint_lt_mode_fullpreview, 0, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("toggle high quality processing."
-          " if activated darktable processes image data as it does while exporting"),
-        .action = sa,
-        .action_label = N_("high quality processing"),
-        .action_def = &dt_action_def_toggle,
-        .clicked_cb = G_CALLBACK(_latescaling_quickbutton_clicked),
-        .clicked_data = dev,
-      });
-  ac = dt_action_widget(dev->late_scaling.button);
+    dtgtk_togglebutton_new(dtgtk_cairo_paint_lt_mode_fullpreview, 0, NULL);
+  ac = dt_action_define(sa, NULL, N_("high quality processing"),
+                        dev->late_scaling.button, &dt_action_def_toggle);
+  gtk_widget_set_tooltip_text
+    (dev->late_scaling.button,
+     _("toggle high quality processing."
+       " if activated darktable processes image data as it does while exporting"));
+  g_signal_connect(G_OBJECT(dev->late_scaling.button), "clicked",
+                   G_CALLBACK(_latescaling_quickbutton_clicked), dev);
   dt_view_manager_module_toolbox_add(darktable.view_manager,
                                      dev->late_scaling.button, DT_VIEW_DARKROOM);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(dev->late_scaling.button),
@@ -3314,18 +2998,14 @@ void gui_init(dt_view_t *self)
   /* create rawoverexposed popup tool */
   {
     // the button
-    dev->rawoverexposed.button = dtgtk_togglebutton_new_full(dtgtk_cairo_paint_rawoverexposed, 0, NULL,
-        &(dtgtk_button_config_t){
-          .tooltip = _("toggle indication of raw overexposure\nright-click for options"),
-          .action = sa,
-          .action_section = N_("raw overexposed"),
-          .action_label = N_("toggle"),
-          .action_def = &dt_action_def_toggle,
-          .clicked_cb = G_CALLBACK(_rawoverexposed_quickbutton_clicked),
-          .clicked_data = dev,
-        });
-    ac = dt_action_widget(dev->rawoverexposed.button);
+    dev->rawoverexposed.button = dtgtk_togglebutton_new(dtgtk_cairo_paint_rawoverexposed, 0, NULL);
+    ac = dt_action_define(sa, N_("raw overexposed"), N_("toggle"),
+                          dev->rawoverexposed.button, &dt_action_def_toggle);
     dt_shortcut_register(ac, 0, 0, GDK_KEY_o, GDK_SHIFT_MASK);
+    gtk_widget_set_tooltip_text(dev->rawoverexposed.button,
+                                _("toggle indication of raw overexposure\nright-click for options"));
+    g_signal_connect(G_OBJECT(dev->rawoverexposed.button), "clicked",
+                     G_CALLBACK(_rawoverexposed_quickbutton_clicked), dev);
     dt_view_manager_module_toolbox_add(darktable.view_manager,
                                        dev->rawoverexposed.button, DT_VIEW_DARKROOM);
     dt_gui_add_help_link(dev->rawoverexposed.button, "rawoverexposed");
@@ -3382,18 +3062,17 @@ void gui_init(dt_view_t *self)
   /* create overexposed popup tool */
   {
     // the button
-    dev->overexposed.button = dtgtk_togglebutton_new_full(dtgtk_cairo_paint_overexposed, 0, NULL,
-        &(dtgtk_button_config_t){
-          .tooltip = _("toggle clipping indication\nright-click for options"),
-          .action = DT_ACTION(self),
-          .action_section = N_("overexposed"),
-          .action_label = N_("toggle"),
-          .action_def = &dt_action_def_toggle,
-          .clicked_cb = G_CALLBACK(_overexposed_quickbutton_clicked),
-          .clicked_data = dev,
-        });
-    ac = dt_action_widget(dev->overexposed.button);
+    dev->overexposed.button = dtgtk_togglebutton_new(dtgtk_cairo_paint_overexposed, 0, NULL);
+    ac = dt_action_define(DT_ACTION(self),
+                          N_("overexposed"),
+                          N_("toggle"),
+                          dev->overexposed.button,
+                          &dt_action_def_toggle);
     dt_shortcut_register(ac, 0, 0, GDK_KEY_o, 0);
+    gtk_widget_set_tooltip_text(dev->overexposed.button,
+                                _("toggle clipping indication\nright-click for options"));
+    g_signal_connect(G_OBJECT(dev->overexposed.button), "clicked",
+                     G_CALLBACK(_overexposed_quickbutton_clicked), dev);
     dt_view_manager_module_toolbox_add(darktable.view_manager,
                                        dev->overexposed.button, DT_VIEW_DARKROOM);
     dt_gui_add_help_link(dev->overexposed.button, "overexposed");
@@ -3469,33 +3148,27 @@ void gui_init(dt_view_t *self)
   /* create profile popup tool & buttons (softproof + gamut) */
   {
     // the softproof button
-    dev->profile.softproof_button = dtgtk_togglebutton_new_full(dtgtk_cairo_paint_softproof, 0, NULL,
-        &(dtgtk_button_config_t){
-          .tooltip = _("toggle softproofing\nright-click for profile options"),
-          .action = sa,
-          .action_label = N_("softproof"),
-          .action_def = &dt_action_def_toggle,
-          .clicked_cb = G_CALLBACK(_softproof_quickbutton_clicked),
-          .clicked_data = dev,
-        });
-    ac = dt_action_widget(dev->profile.softproof_button);
+    dev->profile.softproof_button = dtgtk_togglebutton_new(dtgtk_cairo_paint_softproof, 0, NULL);
+    ac = dt_action_define(sa, NULL, N_("softproof"),
+                          dev->profile.softproof_button, &dt_action_def_toggle);
     dt_shortcut_register(ac, 0, 0, GDK_KEY_s, GDK_CONTROL_MASK);
+    gtk_widget_set_tooltip_text(dev->profile.softproof_button,
+                                _("toggle softproofing\nright-click for profile options"));
+    g_signal_connect(G_OBJECT(dev->profile.softproof_button), "clicked",
+                     G_CALLBACK(_softproof_quickbutton_clicked), dev);
     dt_view_manager_module_toolbox_add(darktable.view_manager,
                                        dev->profile.softproof_button, DT_VIEW_DARKROOM);
     dt_gui_add_help_link(dev->profile.softproof_button, "softproof");
 
     // the gamut check button
-    dev->profile.gamut_button = dtgtk_togglebutton_new_full(dtgtk_cairo_paint_warning, 0, NULL,
-        &(dtgtk_button_config_t){
-          .tooltip = _("toggle gamut checking\nright-click for profile options"),
-          .action = sa,
-          .action_label = N_("gamut check"),
-          .action_def = &dt_action_def_toggle,
-          .clicked_cb = G_CALLBACK(_gamut_quickbutton_clicked),
-          .clicked_data = dev,
-        });
-    ac = dt_action_widget(dev->profile.gamut_button);
+    dev->profile.gamut_button = dtgtk_togglebutton_new(dtgtk_cairo_paint_warning, 0, NULL);
+    ac = dt_action_define(sa, NULL, N_("gamut check"),
+                          dev->profile.gamut_button, &dt_action_def_toggle);
     dt_shortcut_register(ac, 0, 0, GDK_KEY_g, GDK_CONTROL_MASK);
+    gtk_widget_set_tooltip_text(dev->profile.gamut_button,
+                 _("toggle gamut checking\nright-click for profile options"));
+    g_signal_connect(G_OBJECT(dev->profile.gamut_button), "clicked",
+                     G_CALLBACK(_gamut_quickbutton_clicked), dev);
     dt_view_manager_module_toolbox_add(darktable.view_manager,
                                        dev->profile.gamut_button, DT_VIEW_DARKROOM);
     dt_gui_add_help_link(dev->profile.gamut_button, "gamut");
@@ -3511,6 +3184,8 @@ void gui_init(dt_view_t *self)
                                 dev->second_wnd_button);
 
     /** let's fill the encapsulating widgets */
+    const int force_lcms2 = dt_conf_get_bool("plugins/lighttable/export/force_lcms2");
+
     static const gchar *intents_list[]
       = { N_("perceptual"),
           N_("relative colorimetric"),
@@ -3518,26 +3193,43 @@ void gui_init(dt_view_t *self)
           N_("absolute colorimetric"),
           NULL };
 
-    GtkWidget *softproof_intent =
-      dt_bauhaus_combobox_new_full(DT_ACTION(self), N_("profiles"), N_("softproof intent"),
-                                   _("rendering intent from the image to the softproof profile"),
-                                   darktable.color_profiles->softproof_intent,
-                                   _softproof_intent_callback, dev, intents_list);
+    dev->profile.display_intent_widget  = dt_bauhaus_combobox_new_full(DT_ACTION(self),
+                                                             N_("profiles"),
+                                                             N_("intent"),
+                                                             "",
+                                                             0,
+                                                             _display_intent_callback,
+                                                             dev, intents_list);
+    dev->profile.display2_intent_widget = dt_bauhaus_combobox_new_full(DT_ACTION(self),
+                                                              N_("profiles"),
+                                                              N_("preview intent"),
+                                                              "",
+                                                              0,
+                                                              _display2_intent_callback,
+                                                              dev, intents_list);
 
-    GtkWidget *softproof_bpc = dt_bauhaus_toggle_new((dt_iop_module_t *)DT_ACTION(self));
-    dt_bauhaus_widget_set_label(softproof_bpc, N_("profiles"), N_("black point compensation"));
-    dt_bauhaus_toggle_set_default
-      (softproof_bpc, dt_confgen_get_bool("ui_last/color/softproof_bpc", DT_DEFAULT));
-    dt_bauhaus_toggle_set(softproof_bpc, darktable.color_profiles->softproof_bpc);
+    if(!force_lcms2)
+    {
+      gtk_widget_set_no_show_all(dev->profile.display_intent_widget, TRUE);
+      gtk_widget_set_no_show_all(dev->profile.display2_intent_widget, TRUE);
+    }
 
+    GtkWidget *display_profile = dt_bauhaus_combobox_new_action(DT_ACTION(self));
+    GtkWidget *display2_profile = dt_bauhaus_combobox_new_action(DT_ACTION(self));
     GtkWidget *softproof_profile = dt_bauhaus_combobox_new_action(DT_ACTION(self));
     GtkWidget *histogram_profile = dt_bauhaus_combobox_new_action(DT_ACTION(self));
 
+    dt_bauhaus_widget_set_label(display_profile,
+                                N_("profiles"), N_("display profile"));
+    dt_bauhaus_widget_set_label(display2_profile,
+                                N_("profiles"), N_("preview display profile"));
     dt_bauhaus_widget_set_label(softproof_profile,
                                 N_("profiles"), N_("softproof profile"));
     dt_bauhaus_widget_set_label(histogram_profile,
                                 N_("profiles"), N_("histogram profile"));
 
+    dt_bauhaus_combobox_set_entries_ellipsis(display_profile, PANGO_ELLIPSIZE_MIDDLE);
+    dt_bauhaus_combobox_set_entries_ellipsis(display2_profile, PANGO_ELLIPSIZE_MIDDLE);
     dt_bauhaus_combobox_set_entries_ellipsis(softproof_profile, PANGO_ELLIPSIZE_MIDDLE);
     dt_bauhaus_combobox_set_entries_ellipsis(histogram_profile, PANGO_ELLIPSIZE_MIDDLE);
 
@@ -3551,6 +3243,26 @@ void gui_init(dt_view_t *self)
     for(const GList *l = darktable.color_profiles->profiles; l; l = g_list_next(l))
     {
       dt_colorspaces_color_profile_t *prof = l->data;
+      if(prof->display_pos > -1)
+      {
+        dt_bauhaus_combobox_add(display_profile, prof->name);
+        if(prof->type == darktable.color_profiles->display_type
+          && (prof->type != DT_COLORSPACE_FILE
+              || !strcmp(prof->filename, darktable.color_profiles->display_filename)))
+        {
+          dt_bauhaus_combobox_set(display_profile, prof->display_pos);
+        }
+      }
+      if(prof->display2_pos > -1)
+      {
+        dt_bauhaus_combobox_add(display2_profile, prof->name);
+        if(prof->type == darktable.color_profiles->display2_type
+           && (prof->type != DT_COLORSPACE_FILE
+               || !strcmp(prof->filename, darktable.color_profiles->display2_filename)))
+        {
+          dt_bauhaus_combobox_set(display2_profile, prof->display2_pos);
+        }
+      }
       // the system display profile is only suitable for display purposes
       if(prof->out_pos > -1)
       {
@@ -3572,7 +3284,15 @@ void gui_init(dt_view_t *self)
       }
     }
 
-    char *tooltip = dt_ioppr_get_location_tooltip("out", _("softproof ICC profiles"));
+    char *tooltip = dt_ioppr_get_location_tooltip("out", _("display ICC profiles"));
+    gtk_widget_set_tooltip_markup(display_profile, tooltip);
+    g_free(tooltip);
+
+    tooltip = dt_ioppr_get_location_tooltip("out", _("preview display ICC profiles"));
+    gtk_widget_set_tooltip_markup(display2_profile, tooltip);
+    g_free(tooltip);
+
+    tooltip = dt_ioppr_get_location_tooltip("out", _("softproof ICC profiles"));
     gtk_widget_set_tooltip_markup(softproof_profile, tooltip);
     g_free(tooltip);
 
@@ -3581,21 +3301,31 @@ void gui_init(dt_view_t *self)
     gtk_widget_set_tooltip_markup(histogram_profile, tooltip);
     g_free(tooltip);
 
+    g_signal_connect(G_OBJECT(display_profile), "value-changed",
+                     G_CALLBACK(_display_profile_callback), dev);
+    g_signal_connect(G_OBJECT(display2_profile), "value-changed",
+                     G_CALLBACK(_display2_profile_callback), dev);
     g_signal_connect(G_OBJECT(display2_color_assessment), "toggled",
                      G_CALLBACK(_display2_color_assessment_callback), dev);
     g_signal_connect(G_OBJECT(softproof_profile), "value-changed",
                      G_CALLBACK(_softproof_profile_callback), dev);
-    g_signal_connect(G_OBJECT(softproof_bpc), "value-changed",
-                     G_CALLBACK(_softproof_bpc_callback), dev);
     g_signal_connect(G_OBJECT(histogram_profile), "value-changed",
                      G_CALLBACK(_histogram_profile_callback), dev);
 
     _update_softproof_gamut_checking(dev);
 
+    // update the gui when profiles change (intent visibility is handled by _preference_changed)
+    DT_CONTROL_SIGNAL_CONNECT(DT_SIGNAL_CONTROL_PROFILE_USER_CHANGED,
+                              _display_profile_changed, display_profile);
+    DT_CONTROL_SIGNAL_CONNECT(DT_SIGNAL_CONTROL_PROFILE_USER_CHANGED,
+                              _display2_profile_changed, display2_profile);
+
     GtkWidget *vbox = dt_gui_vbox
-      (display2_color_assessment,
+      (display_profile, dev->profile.display_intent_widget,
        gtk_separator_new(GTK_ORIENTATION_HORIZONTAL),
-       softproof_profile, softproof_intent, softproof_bpc, histogram_profile);
+       display2_profile, dev->profile.display2_intent_widget, display2_color_assessment,
+       gtk_separator_new(GTK_ORIENTATION_HORIZONTAL),
+       softproof_profile, histogram_profile);
 
     gtk_widget_show_all(vbox);
     gtk_container_add(GTK_CONTAINER(dev->profile.floating_window), vbox);
@@ -3605,16 +3335,13 @@ void gui_init(dt_view_t *self)
   {
     // the button
     darktable.view_manager->guides_toggle =
-      dtgtk_togglebutton_new_full(dtgtk_cairo_paint_grid, 0, NULL,
-        &(dtgtk_button_config_t){
-          .tooltip = _("toggle guide lines\nright-click for guides options"),
-          .action = sa,
-          .action_section = N_("guide lines"),
-          .action_label = N_("toggle"),
-          .action_def = &dt_action_def_toggle,
-        });
-    ac = dt_action_widget(darktable.view_manager->guides_toggle);
+      dtgtk_togglebutton_new(dtgtk_cairo_paint_grid, 0, NULL);
+    ac = dt_action_define(sa, N_("guide lines"), N_("toggle"),
+                          darktable.view_manager->guides_toggle,
+                          &dt_action_def_toggle);
     dt_shortcut_register(ac, 0, 0, GDK_KEY_g, 0);
+    gtk_widget_set_tooltip_text(darktable.view_manager->guides_toggle,
+                                _("toggle guide lines\nright-click for guides options"));
     darktable.view_manager->guides_popover =
       dt_guides_popover(self, darktable.view_manager->guides_toggle);
     g_object_ref(darktable.view_manager->guides_popover);
@@ -3627,34 +3354,6 @@ void gui_init(dt_view_t *self)
                                        DT_VIEW_DARKROOM | DT_VIEW_TETHERING);
     // we want to update button state each time the view change
     DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_VIEWMANAGER_VIEW_CHANGED, _guides_view_changed);
-  }
-
-  /* mask panel toggle, last so it sits at the right-hand end of the toolbar.
-     The fixed, labeled, discoverable way to the mask panel: the panel's own
-     edge sliver is quicker to reach from the canvas but is only visible while
-     the panel is folded, and says nothing about itself until hovered. */
-  {
-    dev->masks_panel_button = dtgtk_togglebutton_new_full(dtgtk_cairo_paint_masks_panel_toggle, 0, NULL,
-        &(dtgtk_button_config_t){
-          .tooltip = _("show/hide the blend mask panel of the focused module"),
-          .action = sa,
-          .action_label = N_("blend mask panel"),
-          .action_def = &dt_action_def_toggle,
-          .clicked_cb = G_CALLBACK(_masks_panel_quickbutton_clicked),
-          .clicked_data = dev,
-        });
-    // the panel's on-screen state is shown as a highlighted, bordered box round
-    // the icon rather than by the icon itself, which is dimmed when the module
-    // has no mask (see dt_iop_gui_blend_masks_panel_sync_toolbox)
-    dt_gui_add_class(dev->masks_panel_button, "dt_masks_panel_toggle");
-    // and the blending options hang off a right-click here, the way the guides
-    // icon two along carries its guide settings: this is where the panel's
-    // presence is established, so it is where its settings belong
-    dt_gui_connect_click_secondary(dev->masks_panel_button,
-                                   _masks_panel_quickbutton_right_click, NULL, NULL);
-    dt_view_manager_module_toolbox_add(darktable.view_manager,
-                                       dev->masks_panel_button, DT_VIEW_DARKROOM);
-    dt_gui_add_help_link(dev->masks_panel_button, "masks_blending");
   }
 
   darktable.view_manager->proxy.darkroom.get_layout = _lib_darkroom_get_layout;
@@ -3710,11 +3409,6 @@ void gui_init(dt_view_t *self)
   dt_action_register(DT_ACTION(self), N_("decrease brush size"),
                      _brush_size_down_callback, 0, 0);
 
-#ifdef HAVE_AI
-  // see _escape_key_pressed for why this is not an action
-  dt_gui_connect_key(dt_ui_main_window(darktable.gui->ui), _escape_key_pressed, NULL);
-#endif
-
   // brush hardness +/-
   dt_action_register(DT_ACTION(self), N_("increase brush hardness"),
                      _brush_hardness_up_callback, GDK_KEY_braceright, 0);
@@ -3742,199 +3436,6 @@ void gui_init(dt_view_t *self)
                      GDK_KEY_x, GDK_CONTROL_MASK);
 }
 
-/* drag&drop of XMP sidecar files onto the darkroom canvas */
-
-// custom dialog responses for the single-XMP dialog
-enum
-{
-  _DND_XMP_REPLACE = 1,
-  _DND_XMP_DUPLICATE = 2,
-};
-
-static gboolean _path_is_xmp(const gchar *path)
-{
-  const gchar *dot = strrchr(path, '.');
-  return dot && !g_ascii_strcasecmp(dot, ".xmp");
-}
-
-// switch the darkroom to a freshly created duplicate so the dropped
-// history becomes visible
-static void _darkroom_show_image(dt_develop_t *dev, const dt_imgid_t imgid)
-{
-  _dev_change_image(dev, imgid);
-  if(dt_conf_get_bool("filmstrip/ui/auto_scroll"))
-    dt_thumbtable_set_offset_image(dt_ui_thumbtable(darktable.gui->ui), imgid, TRUE);
-  dt_control_queue_redraw();
-}
-
-// build a question dialog parented to and centered on the main window, with
-// the given primary text. The caller adds the buttons and runs it.
-static GtkWidget *_darkroom_dnd_dialog_new(const char *title, const char *text)
-{
-  GtkWindow *win = GTK_WINDOW(dt_ui_main_window(darktable.gui->ui));
-  GtkWidget *dialog = gtk_message_dialog_new(
-    win, GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", text);
-  gtk_window_set_title(GTK_WINDOW(dialog), title);
-  gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER_ON_PARENT);
-#ifdef GDK_WINDOWING_QUARTZ
-  dt_osx_disallow_fullscreen(dialog);
-#endif
-  return dialog;
-}
-
-// create a duplicate of imgid and apply the sidecar to it, returning the new
-// imgid (or NO_IMGID on failure)
-static dt_imgid_t _darkroom_duplicate_with_xmp(const dt_imgid_t imgid, gchar *path)
-{
-  const dt_imgid_t newid = dt_image_duplicate(imgid);
-  if(!dt_is_valid_imgid(newid))
-    return NO_IMGID;
-  if(dt_history_load_and_apply(newid, path, TRUE))
-    return NO_IMGID; // sidecar could not be read
-
-  // label the duplicate with the sidecar name (without extension) so the
-  // versions are easy to tell apart
-  gchar *name = g_path_get_basename(path);
-  gchar *dot = strrchr(name, '.');
-  if(dot)
-    *dot = '\0';
-  dt_metadata_set(newid, "Xmp.darktable.version_name", name, FALSE);
-  dt_image_synch_xmp(newid);
-  g_free(name);
-
-  return newid;
-}
-
-// apply the dropped XMP sidecar(s) to the current darkroom image. With a
-// single file the user is asked whether to replace the current history or
-// create a duplicate; with several files one duplicate is created per file.
-static void _darkroom_apply_dropped_xmps(dt_develop_t *dev, GList *xmps)
-{
-  const dt_imgid_t imgid = dev->image_storage.id;
-  if(!dt_is_valid_imgid(imgid) || !xmps)
-    return;
-
-  const guint nb = g_list_length(xmps);
-
-  if(nb == 1)
-  {
-    gchar *path = xmps->data;
-    gchar *name = g_path_get_basename(path);
-
-    gchar *text = g_strdup_printf(_("apply the dropped sidecar '%s'?"), name);
-    GtkWidget *dialog = _darkroom_dnd_dialog_new(_("apply sidecar"), text);
-    g_free(text);
-    gtk_message_dialog_format_secondary_text(
-      GTK_MESSAGE_DIALOG(dialog),
-      _("replace the history of the current image, or create a duplicate"
-        " and apply the history to it?"));
-    gtk_dialog_add_button(GTK_DIALOG(dialog), _("_cancel"), GTK_RESPONSE_CANCEL);
-    gtk_dialog_add_button(GTK_DIALOG(dialog), _("create _duplicate"), _DND_XMP_DUPLICATE);
-    gtk_dialog_add_button(GTK_DIALOG(dialog), _("_replace history"), _DND_XMP_REPLACE);
-    gtk_dialog_set_default_response(GTK_DIALOG(dialog), _DND_XMP_REPLACE);
-    const gint res = gtk_dialog_run(GTK_DIALOG(dialog));
-    gtk_widget_destroy(dialog);
-
-    if(res == _DND_XMP_REPLACE)
-    {
-      // dt_history_load_and_apply reloads the darkroom history for the
-      // current image internally; non-zero means an error occurred
-      if(dt_history_load_and_apply(imgid, path, TRUE))
-        dt_control_log(_("error loading sidecar '%s'"), name);
-      else
-        dt_control_log(_("applied '%s' to the current image"), name);
-    }
-    else if(res == _DND_XMP_DUPLICATE)
-    {
-      const dt_imgid_t newid = _darkroom_duplicate_with_xmp(imgid, path);
-      if(dt_is_valid_imgid(newid))
-        _darkroom_show_image(dev, newid);
-      else
-        dt_control_log(_("error loading sidecar '%s'"), name);
-    }
-    g_free(name);
-  }
-  else
-  {
-    gchar *text = g_strdup_printf(ngettext("%d duplicate of the current image will be created,"
-                                           " one per dropped sidecar.",
-                                           "%d duplicates of the current image will be created,"
-                                           " one per dropped sidecar.",
-                                           nb),
-                                  nb);
-    GtkWidget *dialog = _darkroom_dnd_dialog_new(_("create duplicates"), text);
-    g_free(text);
-    gtk_dialog_add_button(GTK_DIALOG(dialog), _("_cancel"), GTK_RESPONSE_CANCEL);
-    gtk_dialog_add_button(GTK_DIALOG(dialog), _("_create"), GTK_RESPONSE_OK);
-    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_OK);
-    const gint res = gtk_dialog_run(GTK_DIALOG(dialog));
-    gtk_widget_destroy(dialog);
-
-    if(res == GTK_RESPONSE_OK)
-    {
-      guint applied = 0;
-      dt_undo_start_group(darktable.undo, DT_UNDO_LT_HISTORY);
-      for(GList *l = xmps; l; l = g_list_next(l))
-        if(dt_is_valid_imgid(_darkroom_duplicate_with_xmp(imgid, l->data)))
-          applied++;
-      dt_undo_end_group(darktable.undo);
-
-      if(applied)
-        dt_control_log(ngettext("created %u duplicate from dropped sidecars",
-                                "created %u duplicates from dropped sidecars",
-                                applied),
-                       applied);
-      else
-        dt_control_log(_("error loading the dropped sidecars"));
-    }
-  }
-}
-
-static void _darkroom_dnd_xmp_received(GtkWidget *widget,
-                                       GdkDragContext *context,
-                                       const gint x,
-                                       const gint y,
-                                       GtkSelectionData *selection_data,
-                                       const guint target_type,
-                                       const guint time,
-                                       gpointer user_data)
-{
-  dt_develop_t *dev = (dt_develop_t *)user_data;
-  gboolean success = FALSE;
-
-  // the drop ends the drag: clear the hint overlay before the dialog runs
-  _darkroom_dnd_stop();
-
-  if(selection_data != NULL && target_type == DND_TARGET_URI &&
-     gtk_selection_data_get_length(selection_data) >= 0)
-  {
-    GList *xmps = NULL;
-    gchar **uris = gtk_selection_data_get_uris(selection_data);
-    if(uris)
-    {
-      for(int i = 0; uris[i]; i++)
-      {
-        gchar *path = g_filename_from_uri(uris[i], NULL, NULL);
-        if(path && _path_is_xmp(path) && g_file_test(path, G_FILE_TEST_IS_REGULAR))
-          xmps = g_list_prepend(xmps, path);
-        else
-          g_free(path);
-      }
-      g_strfreev(uris);
-    }
-    xmps = g_list_reverse(xmps);
-
-    if(xmps)
-    {
-      _darkroom_apply_dropped_xmps(dev, xmps);
-      success = TRUE;
-      g_list_free_full(xmps, g_free);
-    }
-  }
-
-  gtk_drag_finish(context, success, FALSE, time);
-}
-
 void enter(dt_view_t *self)
 {
   // prevent accels_window to refresh
@@ -3943,13 +3444,7 @@ void enter(dt_view_t *self)
   // clean the undo list
   dt_undo_clear(darktable.undo, DT_UNDO_DEVELOP);
 
-  // before any module takes focus, so the canvas is laid out with the edge
-  // strips' room from the start
-  dt_ui_flexi_panel_set_in_view(darktable.gui->ui, TRUE);
-
   /* connect to ui pipe finished signal for redraw */
-  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_IMAGE_CHANGED,
-                           _darkroom_ui_image_changed_callback);
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED,
                            _darkroom_ui_pipe_finish_signal_callback);
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW2_PIPE_FINISHED,
@@ -3960,6 +3455,14 @@ void enter(dt_view_t *self)
 
   dt_print(DT_DEBUG_CONTROL, "[run_job+] 11 %f in darkroom mode", dt_get_wtime());
   dt_develop_t *dev = self->data;
+
+  // Reset shutdown flags on all pipes - they may still be set from previous session
+  if(dev->full.pipe)
+    dt_atomic_set_int(&dev->full.pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  if(dev->preview_pipe)
+    dt_atomic_set_int(&dev->preview_pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  if(dev->preview2.pipe)
+    dt_atomic_set_int(&dev->preview2.pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
 
   if(!dev->form_gui)
   {
@@ -3996,6 +3499,8 @@ void enter(dt_view_t *self)
   GtkScrolledWindow *sw = GTK_SCROLLED_WINDOW(gtk_widget_get_ancestor(box, GTK_TYPE_SCROLLED_WINDOW));
   if(sw) gtk_scrolled_window_set_propagate_natural_width(sw, FALSE);
 
+  char option[1024];
+
   for(const GList *modules = g_list_last(dev->iop);
       modules;
       modules = g_list_previous(modules))
@@ -4012,7 +3517,8 @@ void enter(dt_view_t *self)
 
       if(module->multi_priority == 0)
       {
-        module->expanded = _darkroom_iop_expanded(module->op);
+        snprintf(option, sizeof(option), "plugins/darkroom/%s/expanded", module->op);
+        module->expanded = dt_conf_get_bool(option);
         dt_iop_gui_update_expanded(module);
       }
 
@@ -4033,23 +3539,20 @@ void enter(dt_view_t *self)
   dt_thumbtable_set_offset_image(dt_ui_thumbtable(darktable.gui->ui),
                                  dev->image_storage.id, TRUE);
 
-  // get last active plugin, focused only if it was left expanded: collapsing
-  // a module drops its focus, so a collapsed one must not come back focused
+  // get last active plugin:
   const char *active_plugin = dt_conf_get_string_const("plugins/darkroom/active");
   if(active_plugin)
   {
-    const gboolean expanded = _darkroom_iop_expanded(active_plugin);
-    dt_iop_module_t *target = _find_focus_instance(dev, active_plugin, NULL);
-    if(target)
-      dt_iop_request_focus(expanded ? target : NULL);
+    for(const GList *modules = dev->iop; modules; modules = g_list_next(modules))
+    {
+      dt_iop_module_t *module = modules->data;
+      if(dt_iop_module_is(module, active_plugin))
+        dt_iop_request_focus(module);
+    }
   }
-  _expand_focused_instance(dev);
-  // an always-on mask panel is up from the start, even with no module focused
-  dt_iop_gui_blend_masks_panel_idle_sync();
-  dt_iop_gui_blend_masks_panel_sync_toolbox();
 
   // image should be there now.
-  dt_dev_zoom_move(&dev->full, DT_ZOOM_MOVE, -1.f, 1, 0.0f, 0.0f, TRUE);
+  dt_dev_zoom_move(&dev->full, DT_ZOOM_MOVE, -1.f, TRUE, 0.0f, 0.0f, TRUE);
 
   /* connect signal for filmstrip image activate */
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_VIEWMANAGER_THUMBTABLE_ACTIVATE,
@@ -4083,32 +3586,6 @@ void enter(dt_view_t *self)
 
   dt_image_check_camera_missing_sample(&dev->image_storage);
 
-  /* accept XMP sidecar files dropped onto the center view; we draw our own
-     drag hint so don't request GTK's default highlight */
-  GtkWidget *center = dt_ui_center(darktable.gui->ui);
-  gtk_drag_dest_set(center,
-                    GTK_DEST_DEFAULT_MOTION | GTK_DEST_DEFAULT_DROP,
-                    target_list_external,
-                    n_targets_external,
-                    GDK_ACTION_COPY);
-  g_signal_connect(
-    G_OBJECT(center), "drag-data-received", G_CALLBACK(_darkroom_dnd_xmp_received), dev);
-
-  /* show drop hints while a file drag hovers the center view or the filmstrip.
-     the filmstrip thumbtable is already a drop target, so we just listen to the
-     drag-motion/drag-leave of both widgets and paint a hint accordingly */
-  _darkroom_dnd_active = FALSE;
-  g_signal_connect(G_OBJECT(center), "drag-motion", G_CALLBACK(_darkroom_dnd_motion), NULL);
-  g_signal_connect(G_OBJECT(center), "drag-leave", G_CALLBACK(_darkroom_dnd_leave), NULL);
-  dt_thumbtable_t *tt = dt_ui_thumbtable(darktable.gui->ui);
-  if(tt)
-  {
-    g_signal_connect(G_OBJECT(tt->widget), "drag-motion", G_CALLBACK(_darkroom_dnd_motion), NULL);
-    g_signal_connect(G_OBJECT(tt->widget), "drag-leave", G_CALLBACK(_darkroom_dnd_leave), NULL);
-    g_signal_connect_after(
-      G_OBJECT(tt->widget), "draw", G_CALLBACK(_darkroom_filmstrip_draw_hint), NULL);
-  }
-
 #ifdef USE_LUA
 
   _fire_darkroom_image_loaded_event(TRUE, dev->image_storage.id);
@@ -4131,58 +3608,11 @@ static inline void _clear_pipecache(dt_dev_pixelpipe_t *pipe)
 
 void leave(dt_view_t *self)
 {
-  _empty_mask_hint_stop();
-  // ask a running pipe (a full-resolution reprocess can take seconds on a
-  // mask-heavy image) to abort at its next checkpoint. First of all:
-  // dt_image_update_final_size, via dt_dev_pixelpipe_get_dimensions, waits
-  // on full.pipe->busy_mutex, which the running worker holds, before the
-  // full.pipe->mutex locks below. As in _darkroom_ui_second_window_cleanup
-  {
-    dt_develop_t *dev0 = self->data;
-    dt_dev_pixelpipe_set_shutdown(dev0->preview_pipe, DT_DEV_PIXELPIPE_STOP_NODES);
-    dt_dev_pixelpipe_set_shutdown(dev0->preview2.pipe, DT_DEV_PIXELPIPE_STOP_NODES);
-    dt_dev_pixelpipe_set_shutdown(dev0->full.pipe, DT_DEV_PIXELPIPE_STOP_NODES);
-  }
-
-  // flexi masks panel (the canvas position) is darkroom-only window chrome,
-  // not per-view lib content -- hide it and its edge strips explicitly, since
-  // nothing else does this when leaving the view
-  dt_ui_flexi_panel_set_collapsed(darktable.gui->ui, TRUE, FALSE, FALSE);
-  dt_ui_flexi_panel_set_in_view(darktable.gui->ui, FALSE);
-
   dt_iop_color_picker_cleanup();
   if(darktable.lib->proxy.colorpicker.picker_proxy)
     dt_iop_color_picker_reset(darktable.lib->proxy.colorpicker.picker_proxy->module, FALSE);
 
-  // Drop any pending viewport centre carry-over: re-entering the darkroom
-  // starts from whatever zoom state the new session sets up.
-  darktable.develop->full.restore_zoom = darktable.develop->preview2.restore_zoom = FALSE;
-
-  // so that the next darkroom entry does not show this image while loading
-  dt_presenter_clear(dt_ui_center(darktable.gui->ui));
-
   DT_CONTROL_SIGNAL_DISCONNECT_ALL(self, "darkroom");
-
-  // stop accepting XMP sidecar drops and tear down the drop-hint machinery on
-  // the (shared) center view and filmstrip
-  _darkroom_dnd_stop();
-  GtkWidget *center = dt_ui_center(darktable.gui->ui);
-  g_signal_handlers_disconnect_by_func(
-    G_OBJECT(center), G_CALLBACK(_darkroom_dnd_xmp_received), self->data);
-  g_signal_handlers_disconnect_by_func(G_OBJECT(center), G_CALLBACK(_darkroom_dnd_motion), NULL);
-  g_signal_handlers_disconnect_by_func(G_OBJECT(center), G_CALLBACK(_darkroom_dnd_leave), NULL);
-  gtk_drag_dest_unset(center);
-
-  dt_thumbtable_t *tt = dt_ui_thumbtable(darktable.gui->ui);
-  if(tt)
-  {
-    g_signal_handlers_disconnect_by_func(
-      G_OBJECT(tt->widget), G_CALLBACK(_darkroom_dnd_motion), NULL);
-    g_signal_handlers_disconnect_by_func(
-      G_OBJECT(tt->widget), G_CALLBACK(_darkroom_dnd_leave), NULL);
-    g_signal_handlers_disconnect_by_func(
-      G_OBJECT(tt->widget), G_CALLBACK(_darkroom_filmstrip_draw_hint), NULL);
-  }
 
   // store groups for next time:
   dt_conf_set_int("plugins/darkroom/groups", dt_dev_modulegroups_get(darktable.develop));
@@ -4227,12 +3657,11 @@ void leave(dt_view_t *self)
   dt_dev_write_history(dev);
 
   const dt_imgid_t imgid = dev->image_storage.id;
-  dt_dtdata_sweep(imgid);
 
   dt_overlay_add_from_history(imgid);
 
   // update aspect ratio
-  if(dev->preview_pipe->frame && dev->preview_pipe->status == DT_DEV_PIXELPIPE_VALID)
+  if(dev->preview_pipe->backbuf && dev->preview_pipe->status == DT_DEV_PIXELPIPE_VALID)
   {
     const float aspect_ratio =
       (float)dev->preview_pipe->backbuf_width / (float)dev->preview_pipe->backbuf_height;
@@ -4471,15 +3900,7 @@ void mouse_moved(dt_view_t *self,
     else
     {
       const int32_t bs = dev->full.border_size;
-      // dragging a mask handle past the edge scrolls the canvas after it. What
-      // counts as the edge is where the canvas stops being *visible*: an
-      // overlay panel standing on one side of it (the masks panel) covers a
-      // strip that the pointer can still travel over, where the drag would
-      // neither scroll nor show the handle. Both are 0 with nothing covering
-      // the canvas
-      const int32_t ol = dev->full.occlusion_left;
-      const int32_t orr = dev->full.occlusion_right;
-      const float dx = MIN(0, x - bs - ol) + MAX(0, x - dev->full.width  - bs + orr);
+      const float dx = MIN(0, x - bs) + MAX(0, x - dev->full.width  - bs);
       const float dy = MIN(0, y - bs) + MAX(0, y - dev->full.height - bs);
       if(fabsf(dx) + fabsf(dy) > 0.5f)
         dt_dev_zoom_move(&dev->full, DT_ZOOM_MOVE, 1.f, 0, dx, dy, TRUE);
@@ -4734,16 +4155,7 @@ int button_pressed(dt_view_t *self,
     if(handled) return handled;
   }
 
-  if(which == GDK_BUTTON_PRIMARY && type == GDK_2BUTTON_PRESS)
-  {
-    // When masks are being edited, consume the double-click to avoid
-    // accidentally switching to lighttable.  The mask-specific handlers
-    // (brush, path, gradient, object, and our ellipse/circle guards)
-    // already return 1 for 2BUTTON_PRESS when form_visible is set;
-    // this is a belt-and-suspenders check for edge cases.
-    if(dev->form_visible) return 1;
-    return 0;
-  }
+  if(which == GDK_BUTTON_PRIMARY && type == GDK_2BUTTON_PRESS) return 0;
   if(which == GDK_BUTTON_PRIMARY)
   {
     dt_control_change_cursor("pointer");
@@ -5055,7 +4467,10 @@ GSList *mouse_actions(const dt_view_t *self)
 static void _dt_second_window_change_cursor(dt_develop_t *dev,
                                             const gchar *curs)
 {
-  dt_gui_cursor_set(dev->second_wnd, curs, "darkroom/second-window");
+  GtkWidget *widget = dev->second_wnd;
+  GdkCursor *cursor = gdk_cursor_new_from_name(gdk_display_get_default(), curs);
+  gdk_window_set_cursor(gtk_widget_get_window(widget), cursor);
+  g_object_unref(cursor);
 }
 
 static void _second_window_leave(dt_develop_t *dev)
@@ -5080,9 +4495,9 @@ static void _second_window_configure_ppd_dpi(dt_develop_t *dev)
 #endif
 }
 
-static void _second_window_draw(GtkWidget *widget,
-                                 cairo_t *cri,
-                                 dt_develop_t *dev)
+static gboolean _second_window_draw_callback(GtkWidget *widget,
+                                             cairo_t *cri,
+                                             dt_develop_t *dev)
 {
   // Set background
   dt_gui_gtk_set_source_rgb(cri, DT_GUI_COLOR_DARKROOM_BG);
@@ -5090,7 +4505,7 @@ static void _second_window_draw(GtkWidget *widget,
 
   // Early exit if we're in an inconsistent state
   if(!dev->preview2.widget || dev->gui_leaving)
-    return;
+    return TRUE;
 
   // Determine which develop and viewport to use
   // Take a local copy of the pointer to avoid race conditions
@@ -5118,7 +4533,7 @@ static void _second_window_draw(GtkWidget *widget,
     port->dpi_factor = dev->preview2.dpi_factor;
   }
 
-  if(port->pipe && port->pipe->frame)  // do we have a preview image?
+  if(port->pipe && port->pipe->backbuf)  // do we have a preview image?
   {
     // draw the preview image using the appropriate viewport
     _view_paint_surface(cri, dev->preview2.orig_width, dev->preview2.orig_height,
@@ -5133,7 +4548,7 @@ static void _second_window_draw(GtkWidget *widget,
     // For a different image, keep the black background rather than flashing
     // the wrong image while the new pixelpipe processes.
     if(pinned_dev->image_storage.id == dev->image_storage.id
-       && dev->preview2.pipe && dev->preview2.pipe->frame)
+       && dev->preview2.pipe && dev->preview2.pipe->backbuf)
     {
       _view_paint_surface(cri, dev->preview2.orig_width, dev->preview2.orig_height,
                          &dev->preview2, DT_WINDOW_SECOND);
@@ -5143,13 +4558,11 @@ static void _second_window_draw(GtkWidget *widget,
   // Request processing if needed
   if(pinned_dev && !pinned_dev->gui_leaving)
   {
-    // Process pinned image pipeline - process if no backbuf, pipe dirty, zoom/pan
-    // or the window's output changed
-    if(!port->pipe->frame
+    // Process pinned image pipeline - process if no backbuf, pipe dirty, or zoom/pan changed
+    if(!port->pipe->backbuf
        || port->pipe->status == DT_DEV_PIXELPIPE_DIRTY
        || port->pipe->status == DT_DEV_PIXELPIPE_INVALID
-       || port->pipe->changed != DT_DEV_PIPE_UNCHANGED
-       || _pipe_outdated(port->pipe))
+       || port->pipe->changed != DT_DEV_PIPE_UNCHANGED)
     {
       dt_dev_process_preview2(pinned_dev);
     }
@@ -5160,270 +4573,109 @@ static void _second_window_draw(GtkWidget *widget,
     if(_preview2_request(dev)) dt_dev_process_preview2(dev);
   }
 
-}
-
-static gboolean _second_window_draw_callback(GtkWidget *widget,
-                                             cairo_t *cr,
-                                             dt_develop_t *dev)
-{
-  cairo_t *pcr = dt_presenter_begin(widget, cr);
-  _second_window_draw(widget, pcr, dev);
-  dt_presenter_end(widget, pcr);
   return TRUE;
 }
 
-static void _second_window_scrolled_callback(GtkEventControllerScroll *controller,
-                                               gdouble dx,
-                                               gdouble dy,
-                                               dt_develop_t *dev)
+static gboolean _second_window_scrolled_callback(GtkWidget *widget,
+                                                 GdkEventScroll *event,
+                                                 dt_develop_t *dev)
 {
-  if(dev->gui_leaving) return;
+  if(dev->gui_leaving) return TRUE;
+  int delta_y;
+  if(dt_gui_get_scroll_unit_delta(event, &delta_y))
+  {
+    // Use pinned viewport if pinned, otherwise main dev's preview2
+    dt_develop_t *pinned_dev = dev->preview2_pinned ? dev->preview2_pinned_dev : NULL;
+    if(pinned_dev && pinned_dev->gui_leaving) pinned_dev = NULL;
+
+    dt_dev_viewport_t *port = pinned_dev ? &pinned_dev->preview2 : &dev->preview2;
+
+    const gboolean constrained =
+      dev->constrain_zoom && !dt_modifier_is(event->state, GDK_CONTROL_MASK);
+    dt_dev_zoom_move(port, DT_ZOOM_SCROLL, 0.0f, delta_y < 0,
+                     event->x, event->y, constrained);
+  }
+
+  return TRUE;
+}
+
+static gboolean _second_window_button_pressed_callback(GtkWidget *w,
+                                                       GdkEventButton *event,
+                                                       dt_develop_t *dev)
+{
+  if(dev->gui_leaving) return FALSE;
 
   // Use pinned viewport if pinned, otherwise main dev's preview2
   dt_develop_t *pinned_dev = dev->preview2_pinned ? dev->preview2_pinned_dev : NULL;
   if(pinned_dev && pinned_dev->gui_leaving) pinned_dev = NULL;
 
   dt_dev_viewport_t *port = pinned_dev ? &pinned_dev->preview2 : &dev->preview2;
-
-  GdkEvent *current = dt_gui_get_current_event(GTK_EVENT_CONTROLLER(controller));
-  if(!current) return;
-
-  const GdkModifierType state =
-    dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(controller));
-
-  // A touchpad two-finger swipe pans the image, like the main darkroom view's
-  // _scrolled()/gesture_pan path.  dt_gui_scroll_should_pan() restricts this to
-  // touchpad-sourced events, so the mouse wheel zooms even where GTK delivers
-  // wheel scrolls as smooth events.
-  if(dt_gui_scroll_should_pan(current))
-  {
-    const GdkEvent *scroll = current;
-    gdouble pan_dx = 0.0, pan_dy = 0.0;
-    if(!dt_gui_get_scroll_deltas(scroll, &pan_dx, &pan_dy))
-    {
-      #if !GTK_CHECK_VERSION(4, 0, 0)
-    gdk_event_free(current);
-#endif
-      return;
-    }
-    pan_dx *= DT_UI_SCROLL_SMOOTH_DELTA_SCALE;
-    pan_dy *= DT_UI_SCROLL_SMOOTH_DELTA_SCALE;
-    dt_print(DT_DEBUG_INPUT,
-             "[darkroom second window] pan dx=%.3f dy=%.3f", pan_dx, pan_dy);
-    if(pan_dx != 0.0 || pan_dy != 0.0)
-      dt_dev_zoom_move(port, DT_ZOOM_MOVE, 1.0f, 0, pan_dx, pan_dy, TRUE);
-    #if !GTK_CHECK_VERSION(4, 0, 0)
-    gdk_event_free(current);
-#endif
-    return;
-  }
-
-  int delta_x, delta_y;
-  if(!dt_gui_get_scroll_unit_deltas(current, &delta_x, &delta_y))
-  {
-    #if !GTK_CHECK_VERSION(4, 0, 0)
-    gdk_event_free(current);
-#endif
-    return;
-  }
-  const gboolean zoom_in = dt_gui_scroll_zoom_delta(current,
-                                                    delta_x, delta_y) > 0.0f;
-  const gboolean constrained =
-    dev->constrain_zoom && !dt_modifier_is(state, GDK_CONTROL_MASK);
-  gdouble x = 0.0, y = 0.0;
-  #if GTK_CHECK_VERSION(4, 0, 0)
-  gdk_event_get_position(current, &x, &y);
-#else
-  gdk_event_get_coords(current, &x, &y);
-#endif
-  dt_print(DT_DEBUG_INPUT,
-           "[darkroom second window] scroll zoom zoom_in=%d", zoom_in);
-  dt_dev_zoom_move(port, DT_ZOOM_SCROLL, 0.0f, zoom_in ? 1 : 0,
-                   x, y, constrained);
-  #if !GTK_CHECK_VERSION(4, 0, 0)
-    gdk_event_free(current);
-#endif
-}
-
-/* pinch in the second window, via the shared dt_gui_connect_pinch() bridge:
- * it recognizes the touchpad and the touchscreen gesture alike, parses the
- * scale and the focal point out of either and applies the touchpad
- * preference, so only the mapping onto this window's viewport is left here.
- * dx/dy are not used (macOS delivers the touchpad's pan as a separate scroll
- * stream, see _second_window_scrolled_callback; a touchscreen pans with a
- * single finger, see _second_window_touch_moved). */
-static gboolean _second_window_touch_pinching = FALSE;
-
-static void _second_window_pinch(GtkGesture *gesture,
-                                 const dt_gui_pinch_event_t *e,
-                                 gpointer user_data)
-{
-  dt_develop_t *dev = user_data;
-  // a second finger hands the viewport over to the pinch, so the finger that is still down must stop panning
-  if(e->touchscreen)
-    _second_window_touch_pinching = e->phase == GDK_TOUCHPAD_GESTURE_PHASE_BEGIN
-                                    || e->phase == GDK_TOUCHPAD_GESTURE_PHASE_UPDATE;
-
-  if(!dev || dev->gui_leaving)
-    return;
-
-  // Use pinned viewport if pinned, otherwise main dev's preview2
-  dt_develop_t *pinned_dev = dev->preview2_pinned ? dev->preview2_pinned_dev : NULL;
-  if(pinned_dev && pinned_dev->gui_leaving)
-    pinned_dev = NULL;
-
-  dt_dev_viewport_t *port = pinned_dev ? &pinned_dev->preview2 : &dev->preview2;
-
-  const gboolean constrained =
-    dev->constrain_zoom && !dt_modifier_is(e->state, GDK_CONTROL_MASK);
-
-  // Zoom the second window proportionally to the pinch scale, mirroring the
-  // main darkroom view's gesture_pinch().
-  static float begin_tscale = 0.0f;
-
-  if(e->phase == GDK_TOUCHPAD_GESTURE_PHASE_BEGIN)
-  {
-    begin_tscale =
-      dt_dev_get_zoom_scale(port, port->zoom, 1 << port->closeup, FALSE) * port->ppd;
-    return;
-  }
-  if(e->phase == GDK_TOUCHPAD_GESTURE_PHASE_END
-     || e->phase == GDK_TOUCHPAD_GESTURE_PHASE_CANCEL)
-  {
-    begin_tscale = 0.0f;
-    return;
-  }
-  if(e->phase != GDK_TOUCHPAD_GESTURE_PHASE_UPDATE) return;
-  if(begin_tscale <= 0.0f || e->scale <= 0.0) return;
-
-  const float ppd = port->ppd;
-  const float fitscale = dt_dev_get_zoom_scale(port, DT_ZOOM_FIT, 1, FALSE);
-  const float tscalefloor = MIN(0.5f * fitscale * ppd, 1.0f);
-  const float tscale = CLAMP(begin_tscale * e->scale, tscalefloor, 16.0f);
-  const float zoom_scale = tscale / ppd;
-
-  // Convert root (screen-absolute) pinch coords to widget-local, which is the
-  // coordinate space dt_dev_zoom_move() anchors the zoom to.
-  int ox = 0, oy = 0;
-#if GTK_CHECK_VERSION(4, 0, 0)
-  // GTK4: event coords are already surface-relative, i.e. widget-local here
-  ox = oy = 0;
-#else
-  GdkWindow *win = gtk_widget_get_window(dt_gui_get_widget(gesture));
-  if(win) gdk_window_get_origin(win, &ox, &oy);
-#endif
-  const float x_local = (float)e->x - ox;
-  const float y_local = (float)e->y - oy;
-  dt_print(DT_DEBUG_INPUT,
-           "[darkroom second window] %s pinch scale=%.6f tscale=%.6f zoom_scale=%.6f",
-           e->touchscreen ? "touchscreen" : "touchpad",
-           e->scale, tscale, zoom_scale);
-  dt_dev_zoom_move(port, DT_ZOOM_FREE, zoom_scale, 0, x_local, y_local, constrained);
-}
-
-static void _second_window_button_pressed_callback(GtkGestureSingle *gesture,
-                                                     gint n_press,
-                                                     gdouble x,
-                                                     gdouble y,
-                                                     dt_develop_t *dev)
-{
-  if(!dev || dev->gui_leaving) return;
-
-  // Use pinned viewport if pinned, otherwise main dev's preview2
-  dt_develop_t *pinned_dev = dev->preview2_pinned ? dev->preview2_pinned_dev : NULL;
-  if(pinned_dev && pinned_dev->gui_leaving) pinned_dev = NULL;
-
-  dt_dev_viewport_t *port = pinned_dev ? &pinned_dev->preview2 : &dev->preview2;
-  const guint button = gtk_gesture_single_get_current_button(gesture);
 
   // Handle double-click to reset zoom and center
-  if(n_press == 2 && button == GDK_BUTTON_PRIMARY)
+  if(event->type == GDK_2BUTTON_PRESS && event->button == GDK_BUTTON_PRIMARY)
   {
-    dt_dev_zoom_move(port, DT_ZOOM_FIT, 0.0f, 0, x, y, TRUE);
-    return;
+    dt_dev_zoom_move(port, DT_ZOOM_FIT, 0.0f, 0,
+                     event->x, event->y, TRUE);
+    return TRUE;
   }
-  if(button == GDK_BUTTON_PRIMARY)
+  if(event->button == GDK_BUTTON_PRIMARY)
   {
     // store coordinates in logical pixels (as delivered by event)
-    darktable.control->button_x = x;
-    darktable.control->button_y = y;
+    darktable.control->button_x = event->x;
+    darktable.control->button_y = event->y;
     _dt_second_window_change_cursor(dev, "grabbing");
-    return;
+    return TRUE;
   }
-  if(button == GDK_BUTTON_MIDDLE)
+  if(event->button == GDK_BUTTON_MIDDLE)
   {
-    const GdkModifierType state =
-      dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
-    dt_dev_zoom_move(port, DT_ZOOM_1, 0.0f, -2, x, y, !dt_modifier_is(state, GDK_CONTROL_MASK));
-    return;
+    dt_dev_zoom_move(port, DT_ZOOM_1, 0.0f, -2,
+                     event->x, event->y, !dt_modifier_is(event->state, GDK_CONTROL_MASK));
+    return TRUE;
   }
+  return FALSE;
 }
 
-static void _second_window_button_released_callback(GtkGestureSingle *gesture,
-                                                      gint n_press,
-                                                      gdouble x,
-                                                      gdouble y,
-                                                      dt_develop_t *dev)
+static gboolean _second_window_button_released_callback(GtkWidget *w,
+                                                        GdkEventButton *event,
+                                                        dt_develop_t *dev)
 {
-  if(dev && gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_PRIMARY)
-    _dt_second_window_change_cursor(dev, "default");
+  if(event->button == GDK_BUTTON_PRIMARY) _dt_second_window_change_cursor(dev, "default");
 
-  GtkWidget *w = dt_gui_get_widget(gesture);
   gtk_widget_queue_draw(w);
+  return TRUE;
 }
 
-static void _second_window_pan(dt_develop_t *dev,
-                                const gdouble x,
-                                const gdouble y)
+static gboolean _second_window_mouse_moved_callback(GtkWidget *w,
+                                                    GdkEventMotion *event,
+                                                    dt_develop_t *dev)
 {
-  if(!dev) return;
-  dt_control_t *ctl = darktable.control;
+  if(dev->gui_leaving) return FALSE;
 
-  // Use pinned viewport if pinned, otherwise main dev's preview2
-  dt_develop_t *pinned_dev = dev->preview2_pinned ? dev->preview2_pinned_dev : NULL;
-  if(pinned_dev && pinned_dev->gui_leaving)
-    pinned_dev = NULL;
+  if(event->state & GDK_BUTTON1_MASK)
+  {
+    dt_control_t *ctl = darktable.control;
 
-  dt_dev_viewport_t *port = pinned_dev ? &pinned_dev->preview2 : &dev->preview2;
+    // Use pinned viewport if pinned, otherwise main dev's preview2
+    dt_develop_t *pinned_dev = dev->preview2_pinned ? dev->preview2_pinned_dev : NULL;
+    if(pinned_dev && pinned_dev->gui_leaving) pinned_dev = NULL;
 
-  dt_dev_zoom_move(port, DT_ZOOM_MOVE, -1.f, 0,
-                   x - ctl->button_x, y - ctl->button_y, TRUE);
-  ctl->button_x = x;
-  ctl->button_y = y;
+    dt_dev_viewport_t *port = pinned_dev ? &pinned_dev->preview2 : &dev->preview2;
+
+    dt_dev_zoom_move(port, DT_ZOOM_MOVE, -1.f, 0,
+                     event->x - ctl->button_x, event->y - ctl->button_y, TRUE);
+    ctl->button_x = event->x;
+    ctl->button_y = event->y;
+    return TRUE;
+  }
+  return FALSE;
 }
 
-static void _second_window_mouse_moved_callback(GtkEventControllerMotion *controller,
-                                                  gdouble x,
-                                                  gdouble y,
-                                                  dt_develop_t *dev)
+static gboolean _second_window_leave_callback(GtkWidget *widget,
+                                              GdkEventCrossing *event,
+                                              dt_develop_t *dev)
 {
-  if(!dev || dev->gui_leaving) return;
-
-  const GdkModifierType state =
-    dt_gui_get_current_event_state(GTK_EVENT_CONTROLLER(controller));
-  if(state & GDK_BUTTON1_MASK)
-    _second_window_pan(dev, x, y);
-}
-
-/* a finger drag is not pointer motion, see dt_gui_connect_touch_motion(): the
- * press that started it came from the click gesture, only the motion has to be
- * fed in by hand. */
-static void _second_window_touch_moved(GtkGesture *gesture,
-                                       gdouble x,
-                                       gdouble y,
-                                       gpointer user_data)
-{
-  (void)gesture;
-  dt_develop_t *dev = user_data;
-  if(!dev || dev->gui_leaving || _second_window_touch_pinching)
-    return;
-  _second_window_pan(dev, x, y);
-}
-
-static void _second_window_leave_callback(GtkEventControllerMotion *controller,
-                                            dt_develop_t *dev)
-{
-  if(dev) _second_window_leave(dev);
+  _second_window_leave(dev);
+  return TRUE;
 }
 
 static gboolean _second_window_configure_callback(GtkWidget *da,
@@ -5445,7 +4697,7 @@ static gboolean _second_window_configure_callback(GtkWidget *da,
     // pipe needs to be reconstructed
     dev->preview2.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
     dev->preview2.pipe->changed |= DT_DEV_PIPE_REMOVE;
-    dev->preview2.pipe->cache_obsolete_order = 0;
+    dev->preview2.pipe->cache_obsolete = TRUE;
 
     // If we have a pinned image, update its viewport dimensions too
     dt_develop_t *pinned_dev = dev->preview2_pinned ? dev->preview2_pinned_dev : NULL;
@@ -5458,7 +4710,7 @@ static gboolean _second_window_configure_callback(GtkWidget *da,
       pinned_port->orig_height = event->height;
       pinned_port->pipe->status = DT_DEV_PIXELPIPE_DIRTY;
       pinned_port->pipe->changed |= DT_DEV_PIPE_REMOVE;
-      pinned_port->pipe->cache_obsolete_order = 0;
+      pinned_port->pipe->cache_obsolete = TRUE;
     }
   }
 
@@ -5484,10 +4736,9 @@ static gboolean _second_window_configure_callback(GtkWidget *da,
   return TRUE;
 }
 
-static void _second_window_buttons_enter_notify_callback(GtkEventControllerMotion *controller,
-                                                          gdouble x,
-                                                          gdouble y,
-                                                          GtkWidget *button_box)
+static gboolean _second_window_buttons_enter_notify_callback(GtkWidget *widget,
+                                                              GdkEventCrossing *event,
+                                                              GtkWidget *button_box)
 {
   // Make buttons visible and interactive.  Using opacity instead of hide/show
   // keeps the GdkWindow (and its NSView tracking areas on macOS) always alive,
@@ -5495,31 +4746,22 @@ static void _second_window_buttons_enter_notify_callback(GtkEventControllerMotio
   gtk_widget_set_opacity(button_box, 1.0);
   gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(gtk_widget_get_parent(button_box)),
                                        button_box, FALSE);
+  return FALSE;
 }
 
-static void _second_window_buttons_leave_notify_callback(GtkEventControllerMotion *controller,
-                                                          GtkWidget *button_box)
+static gboolean _second_window_buttons_leave_notify_callback(GtkWidget *widget,
+                                                              GdkEventCrossing *event,
+                                                              GtkWidget *button_box)
 {
   // GDK_NOTIFY_INFERIOR means the pointer moved into a child window (still
   // within the second window); keep the buttons visible in that case.
-  GdkEvent *event = dt_gui_get_current_event(GTK_EVENT_CONTROLLER(controller));
-  if(event)
+  if(event->detail != GDK_NOTIFY_INFERIOR)
   {
-#if GTK_CHECK_VERSION(4, 0, 0)
-    if(gdk_crossing_event_get_detail(event) == GDK_NOTIFY_INFERIOR) return;
-#else
-    if(event->crossing.detail == GDK_NOTIFY_INFERIOR)
-    {
-      gdk_event_free(event);
-      return;
-    }
-    gdk_event_free(event);
-#endif
+    gtk_widget_set_opacity(button_box, 0.0);
+    gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(gtk_widget_get_parent(button_box)),
+                                         button_box, TRUE);
   }
-
-  gtk_widget_set_opacity(button_box, 0.0);
-  gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(gtk_widget_get_parent(button_box)),
-                                       button_box, TRUE);
+  return FALSE;
 }
 
 // Callback for the pin button in the overlay
@@ -5545,14 +4787,12 @@ static void _darkroom_ui_second_window_init(GtkWidget *overlay,
   GtkWidget *button_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
 
   // Create the pin button
-  GtkWidget *pin_button = dtgtk_togglebutton_new_full(dtgtk_cairo_paint_pin, 0, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("pin current image"),
-        .toggled_cb = G_CALLBACK(_preview2_pin_button_clicked),
-        .toggled_data = dev,
-      });
+  GtkWidget *pin_button = dtgtk_togglebutton_new(dtgtk_cairo_paint_pin, 0, NULL);
   gtk_widget_set_name(pin_button, "dt_window2_pin_button");
   gtk_widget_set_size_request(pin_button, 24, 24);
+  gtk_widget_set_tooltip_text(pin_button, _("pin current image"));
+  g_signal_connect(G_OBJECT(pin_button), "toggled",
+                   G_CALLBACK(_preview2_pin_button_clicked), dev);
   gtk_box_pack_start(GTK_BOX(button_box), pin_button, FALSE, FALSE, 0);
 
   // Associate the pin button with the toggle COMMAND action registered in
@@ -5583,8 +4823,13 @@ static void _darkroom_ui_second_window_init(GtkWidget *overlay,
 
   // Needed to display/hide the widgets.
   // Must be done before the window is realized.
+  gtk_widget_add_events(window, GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+
   // Show / hide controls on enter/leave events.
-  dt_gui_connect_motion(window, NULL, _second_window_buttons_enter_notify_callback, _second_window_buttons_leave_notify_callback, event_box);
+  g_signal_connect(G_OBJECT(window), "enter-notify-event",
+                   G_CALLBACK(_second_window_buttons_enter_notify_callback), event_box);
+  g_signal_connect(G_OBJECT(window), "leave-notify-event",
+                   G_CALLBACK(_second_window_buttons_leave_notify_callback), event_box);
 
   dev->preview2.pin_button = pin_button;
 
@@ -5627,14 +4872,10 @@ static void _darkroom_ui_second_window_write_config(GtkWidget *widget)
 // Helper to clean up second window state - called before destroying window
 static void _darkroom_ui_second_window_cleanup(dt_develop_t *dev)
 {
-  /* Signal main preview2 pipe to stop and wait for any pending jobs.
-     Note: setting shutdown to DT_DEV_PIXELPIPE_STOP_NODES might be ignored
-     if pipe has just been started but not registered as running so we might
-     see a superfluous full pixelpipe run.
-  */
+  // Signal main preview2 pipe to stop and wait for any pending jobs
   if(dev->preview2.pipe)
   {
-    dt_dev_pixelpipe_set_shutdown(dev->preview2.pipe, DT_DEV_PIXELPIPE_STOP_NODES);
+    dt_atomic_set_int(&dev->preview2.pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NODES);
     dt_pthread_mutex_lock(&dev->preview2.pipe->mutex);
     dt_pthread_mutex_unlock(&dev->preview2.pipe->mutex);
     dt_pthread_mutex_lock(&dev->preview2.pipe->busy_mutex);
@@ -5731,6 +4972,7 @@ static void _darkroom_display_second_window(dt_develop_t *dev)
     dt_pthread_mutex_unlock(&dev->preview2.pipe->mutex);
     dt_pthread_mutex_lock(&dev->preview2.pipe->busy_mutex);
     dt_pthread_mutex_unlock(&dev->preview2.pipe->busy_mutex);
+    dt_atomic_set_int(&dev->preview2.pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   }
 
   if(dev->second_wnd == NULL)
@@ -5766,7 +5008,7 @@ static void _darkroom_display_second_window(dt_develop_t *dev)
     gtk_widget_set_size_request(dev->preview2.widget, DT_PIXEL_APPLY_DPI_2ND_WND(dev, 50), DT_PIXEL_APPLY_DPI_2ND_WND(dev, 200));
     gtk_widget_set_hexpand(dev->preview2.widget, TRUE);
     gtk_widget_set_vexpand(dev->preview2.widget, TRUE);
-    dt_gui_add_class(dev->preview2.widget, "dt_transparent_background");
+    gtk_widget_set_app_paintable(dev->preview2.widget, TRUE);
 
     gtk_widget_set_events(dev->preview2.widget,
                           GDK_POINTER_MOTION_MASK
@@ -5774,19 +5016,21 @@ static void _darkroom_display_second_window(dt_develop_t *dev)
                           | GDK_BUTTON_RELEASE_MASK
                           | GDK_ENTER_NOTIFY_MASK
                           | GDK_LEAVE_NOTIFY_MASK
-                          | GDK_TOUCHPAD_GESTURE_MASK
                           | darktable.gui->scroll_mask);
 
     /* connect callbacks */
     g_signal_connect(G_OBJECT(dev->preview2.widget), "draw",
                      G_CALLBACK(_second_window_draw_callback), dev);
-    dt_gui_connect_scroll(dev->preview2.widget, GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES,
-                          _second_window_scrolled_callback, dev);
-    // touchpad and touchscreen pinch (the old "event" signal handler is GTK3-only)
-    dt_gui_connect_pinch(dev->preview2.widget, _second_window_pinch, dev);
-    dt_gui_connect_click_all(dev->preview2.widget, _second_window_button_pressed_callback, _second_window_button_released_callback, dev);
-    dt_gui_connect_motion(dev->preview2.widget, _second_window_mouse_moved_callback, NULL, _second_window_leave_callback, dev);
-    dt_gui_connect_touch_motion(dev->preview2.widget, _second_window_touch_moved, dev);
+    g_signal_connect(G_OBJECT(dev->preview2.widget), "scroll-event",
+                     G_CALLBACK(_second_window_scrolled_callback), dev);
+    g_signal_connect(G_OBJECT(dev->preview2.widget), "button-press-event",
+                     G_CALLBACK(_second_window_button_pressed_callback), dev);
+    g_signal_connect(G_OBJECT(dev->preview2.widget), "button-release-event",
+                     G_CALLBACK(_second_window_button_released_callback), dev);
+    g_signal_connect(G_OBJECT(dev->preview2.widget), "motion-notify-event",
+                     G_CALLBACK(_second_window_mouse_moved_callback), dev);
+    g_signal_connect(G_OBJECT(dev->preview2.widget), "leave-notify-event",
+                     G_CALLBACK(_second_window_leave_callback), dev);
     g_signal_connect(G_OBJECT(dev->preview2.widget), "configure-event",
                      G_CALLBACK(_second_window_configure_callback), dev);
 

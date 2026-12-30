@@ -48,6 +48,19 @@ grid_rescale(
 }
 
 kernel void
+colorreconstruction_zero(
+    global float  *grid,
+    const  int     width,
+    const  int     height)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+  if(x >= width || y >= height) return;
+  grid[y * width + x] = 0.0f;
+}
+
+
+kernel void
 colorreconstruction_splat(
     read_only image2d_t  in,
     global float        *grid,
@@ -140,7 +153,7 @@ colorreconstruction_splat(
     }
     else
     {
-      tmp += accum[li];
+      tmp = accum[li];
     }
   }
 

@@ -22,10 +22,10 @@ if(Gphoto2_FOUND)
     set(MODULES ${MODULES} tethering)
 endif(Gphoto2_FOUND)
 
-if(CUPS_FOUND OR WIN32)
+if(CUPS_FOUND)
     add_library(print MODULE "print.c")
     set(MODULES ${MODULES} print)
-endif()
+endif(CUPS_FOUND)
 
 foreach(module ${MODULES})
     target_link_libraries(${module} lib_darktable)

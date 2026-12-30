@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    Copyright (C) 2011-2026 darktable developers.
+    Copyright (C) 2011-2025 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -34,11 +34,9 @@
 #include "imageio/imageio_common.h"
 #include "imageio/imageio_module.h"
 #include "imageio/storage/imageio_storage_api.h"
-
 #ifdef GDK_WINDOWING_QUARTZ
 #include "osx/osx.h"
 #endif
-
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -71,16 +69,6 @@ typedef struct pair_t
   char item[4096];
   int pos;
 } pair_t;
-
-static gchar *_escape_js_string(const gchar *value)
-{
-  gchar *c_escaped = g_strescape(value, NULL);
-  // Script elements are raw text to the HTML parser. Escape '<' so a filename
-  // containing "</script>" cannot terminate the surrounding script element.
-  gchar *escaped = dt_util_str_replace(c_escaped, "<", "\\x3c");
-  g_free(c_escaped);
-  return escaped;
-}
 
 
 const char *name(const struct dt_imageio_module_storage_t *self)
@@ -214,13 +202,10 @@ void gui_init(dt_imageio_module_storage_t *self)
       dt_conf_get_string_const("plugins/imageio/storage/gallery/file_directory")));
   dt_gtkentry_setup_variables_completion(d->entry);
 
-  GtkWidget *widget = dtgtk_button_new_full(dtgtk_cairo_paint_directory, CPF_NONE, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("select directory"),
-        .clicked_cb = G_CALLBACK(button_clicked),
-        .clicked_data = self,
-      });
+  GtkWidget *widget = dtgtk_button_new(dtgtk_cairo_paint_directory, CPF_NONE, NULL);
   gtk_widget_set_name(widget, "non-flat");
+  gtk_widget_set_tooltip_text(widget, _("select directory"));
+  g_signal_connect(G_OBJECT(widget), "clicked", G_CALLBACK(button_clicked), self);
 
   d->title_entry =
     GTK_ENTRY(dt_action_entry_new
@@ -294,9 +279,8 @@ int store(dt_imageio_module_storage_t *self,
   d->vp->jobcode = "export";
   d->vp->imgid = imgid;
   d->vp->sequence = num;
-  d->vp->export_extension = format->extension(fdata);
 
-  gchar *result_tmp_dir = dt_variables_expand_path(d->vp, d->filename, TRUE);
+  gchar *result_tmp_dir = dt_variables_expand(d->vp, d->filename, TRUE);
   g_strlcpy(tmp_dir, result_tmp_dir, sizeof(tmp_dir));
   g_free(result_tmp_dir);
 
@@ -318,13 +302,13 @@ int store(dt_imageio_module_storage_t *self,
   g_strlcpy(d->filename, fixed_path, sizeof(d->filename));
   g_free(fixed_path);
 
-  gchar *result_filename = dt_variables_expand_path(d->vp, d->filename, TRUE);
+  gchar *result_filename = dt_variables_expand(d->vp, d->filename, TRUE);
   g_strlcpy(filename, result_filename, sizeof(filename));
   g_free(result_filename);
 
   g_strlcpy(dirname, filename, sizeof(dirname));
 
-  const char *ext = d->vp->export_extension;
+  const char *ext = format->extension(fdata);
   char *c = dirname + strlen(dirname);
   for(; c > dirname && *c != '/' && *c != G_DIR_SEPARATOR; c--)
     ;
@@ -340,16 +324,12 @@ int store(dt_imageio_module_storage_t *self,
   // store away dir.
   g_strlcpy(d->cached_dirname, dirname, sizeof(d->cached_dirname));
 
-  if(!dt_util_strcase_ends_with_extension(filename, ext))
-  {
-    c = filename + strlen(filename);
-    for(; c > filename && *c != '.' && *c != '/' && *c != G_DIR_SEPARATOR; c--)
-      ;
-    if(c <= filename || *c == '/' || *c == G_DIR_SEPARATOR)
-      c = filename + strlen(filename);
+  c = filename + strlen(filename);
+  for(; c > filename && *c != '.' && *c != '/' && *c != G_DIR_SEPARATOR; c--)
+    ;
+  if(c <= filename || *c == '/' || *c == G_DIR_SEPARATOR) c = filename + strlen(filename);
 
-    sprintf(c, ".%s", ext);
-  }
+  sprintf(c, ".%s", ext);
 
   // save image to list, in order:
   pair_t *pair = malloc(sizeof(pair_t));
@@ -394,12 +374,11 @@ int store(dt_imageio_module_storage_t *self,
   sprintf(sc, "/img_%d.html", num);
   snprintf(relsubfilename, sizeof(relsubfilename), "img_%d.html", num);
 
-  // Escape each value for the context in which it is embedded.
-  gchar *html_relthumbfilename = g_markup_escape_text(relthumbfilename, -1);
-  gchar *html_title = title ? g_markup_escape_text(title, -1) : NULL;
-  gchar *html_description = description ? g_markup_escape_text(description, -1) : NULL;
-  gchar *js_relfilename = _escape_js_string(relfilename);
-  gchar *js_relthumbfilename = _escape_js_string(relthumbfilename);
+  // escape special character and especially " which is used in <img>
+  // and below in src and msrc
+
+  gchar *esc_relfilename = g_strescape(relfilename, NULL);
+  gchar *esc_relthumbfilename = g_strescape(relthumbfilename, NULL);
 
   snprintf(pair->line, sizeof(pair->line),
            "\n"
@@ -407,13 +386,8 @@ int store(dt_imageio_module_storage_t *self,
            "      <img src=\"%s\" alt=\"img%d\" class=\"img\" onclick=\"openSwipe(%d)\"/></div>\n"
            "      <h1>%s</h1>\n"
            "      %s</div>\n",
-           html_relthumbfilename,
-           num, num-1, html_title ? html_title : "&nbsp;",
-           html_description ? html_description : "&nbsp;");
-
-  g_free(html_relthumbfilename);
-  g_free(html_title);
-  g_free(html_description);
+           esc_relthumbfilename,
+           num, num-1, title ? title : "&nbsp;", description ? description : "&nbsp;");
 
   if(res_title)
     g_list_free_full(res_title, &g_free);
@@ -431,8 +405,8 @@ int store(dt_imageio_module_storage_t *self,
              "[imageio_storage_gallery] could not export to file: `%s'!", filename);
     dt_control_log(_("could not export to file `%s'!"), filename);
     free(pair);
-    g_free(js_relfilename);
-    g_free(js_relthumbfilename);
+    g_free(esc_relfilename);
+    g_free(esc_relthumbfilename);
     return 1;
   }
 
@@ -443,10 +417,10 @@ int store(dt_imageio_module_storage_t *self,
            "h: %d,\n"
            "msrc: \"%s\",\n"
            "},\n",
-           js_relfilename, fdata->width, fdata->height, js_relthumbfilename);
+           esc_relfilename, fdata->width, fdata->height, esc_relthumbfilename);
 
-  g_free(js_relfilename);
-  g_free(js_relthumbfilename);
+  g_free(esc_relfilename);
+  g_free(esc_relthumbfilename);
 
   pair->pos = num;
   d->l = g_list_insert_sorted(d->l, pair, (GCompareFunc)sort_pos);
@@ -478,7 +452,7 @@ int store(dt_imageio_module_storage_t *self,
   fdata->max_width = save_max_width;
   fdata->max_height = save_max_height;
 
-  dt_print(DT_DEBUG_IMAGEIO, "[export_job] exported to `%s'", filename);
+  dt_print(DT_DEBUG_ALWAYS, "[export_job] exported to `%s'", filename);
   dt_control_log(ngettext("%d/%d exported to `%s'", "%d/%d exported to `%s'", num),
                  num, total, filename);
   return 0;
@@ -523,9 +497,10 @@ void finalize_store(dt_imageio_module_storage_t *self, dt_imageio_module_data_t 
 
   sprintf(c, "/index.html");
 
+  const char *title = d->title;
+
   FILE *f = g_fopen(filename, "wb");
   if(!f) return;
-  gchar *html_title = g_markup_escape_text(d->title, -1);
   fprintf(f,
           "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" "
           "\"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\n"
@@ -543,8 +518,7 @@ void finalize_store(dt_imageio_module_storage_t *self, dt_imageio_module_data_t 
           "  <body>\n"
           "    <div class=\"title\">%s</div>\n"
           "    <div class=\"page\">\n",
-          html_title, html_title);
-  g_free(html_title);
+          title, title);
 
   size_t count = 0;
   for(GList *tmp = d->l; tmp; tmp = g_list_next(tmp))

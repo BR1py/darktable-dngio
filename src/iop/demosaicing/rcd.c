@@ -44,6 +44,27 @@
 *    x86/64 machines, tested on Xeon E-2288G, i5-8250U.
 */
 
+/* We don't want to use the -Ofast option in dt as it effects are not well specified and there have been issues
+   leading to crashes.
+   But we can use the 'fast-math' option in code sections if input data and algorithms are well defined.
+
+   We have defined input data and make sure there are no divide-by-zero or overflows by chosen eps
+   Reordering of instructions might lead to a slight loss of presision whigh is not significant here.
+   Not necessary in this code section
+     threadsafe handling of errno
+     signed zero handling
+     handling of math interrupts
+     handling of rounding
+     handling of overflows
+
+   The 'fp-contract=fast' option enables fused multiply&add if available
+*/
+
+#ifdef __GNUC__
+  #pragma GCC push_options
+  #pragma GCC optimize ("fp-contract=fast", "finite-math-only", "no-math-errno")
+#endif
+
 #define RCD_BORDER 10         // avoid tile-overlap errors
 #define RCD_MARGIN 9          // for the outermost tiles we can have a smaller outer border
 #define RCD_TILEVALID (DT_RCD_TILESIZE - 2 * RCD_BORDER)
@@ -94,30 +115,6 @@ static void demosaic_box3(float *const restrict out,
   }
 }
 
-/** The green estimation at R/B photosites did not have any eps in the cardinal
-    thus the calculated green was smaller than correctly estimated from surrounding
-    sites, most notably in flat gray areas thus adding a bit of chroma noise and
-    strengthening the maze like output.
-    Simply adding eps to the cardinal leads to fully corrected greens at flat areas
-    but also to stronger overshoots/chroma noise at edges.
-    Thus we modify the used eps based on the strongest gradient.
-    Reminder:
-    One of the cases where we have a fixed eps but would profit from eps based on
-    measured noise level and/or sensor resolution - exif ISO isn't a good estimate
-    for current sensors any more.
-*/
-static inline float _cardinal_eps(const float grad)
-{
-  // Full correction below this. Raise it to retain the correction on more noisy flat pixels
-  const float flat_end = eps + 1e-4f;
-  // No correction at or above this. Lower it to preserve the original RCD result at weaker edges
-  const float edge_start = eps + 1e-3f;
-
-  const float t = (grad - flat_end) / (edge_start - flat_end);
-  const float u = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
-  return eps * (1.0f - u * u * (3.0f - 2.0f * u));
-}
-
 DT_OMP_DECLARE_SIMD(aligned(in, out : 64))
 static void rcd_demosaic(float *const restrict out,
                          const float *const restrict in,
@@ -135,7 +132,7 @@ static void rcd_demosaic(float *const restrict out,
   const int num_vertical = 1 + (height - 2 * RCD_BORDER -1) / RCD_TILEVALID;
   const int num_horizontal = 1 + (width - 2 * RCD_BORDER -1) / RCD_TILEVALID;
 
-  DT_OMP_PRAGMA(parallel num_threads(darktable.num_openmp_threads) firstprivate(width, height, filters, out, in, scaler, revscaler))
+  DT_OMP_PRAGMA(parallel firstprivate(width, height, filters, out, in, scaler, revscaler))
   {
     // ensure that border elements which are read but never actually set below are zeroed out so use calloc
     float *const VH_Dir = dt_calloc_align_float((size_t) DT_RCD_TILESIZE * DT_RCD_TILESIZE);
@@ -246,13 +243,12 @@ static void rcd_demosaic(float *const restrict out,
             const float W_Grad = eps + fabsf(cfa[indx -  1] - cfa[indx +  1]) + fabsf(cfai - cfa[indx -  2]) + fabsf(cfa[indx -  1] - cfa[indx -  3]) + fabsf(cfa[indx -  2] - cfa[indx -  4]);
             const float E_Grad = eps + fabsf(cfa[indx +  1] - cfa[indx -  1]) + fabsf(cfai - cfa[indx +  2]) + fabsf(cfa[indx +  1] - cfa[indx +  3]) + fabsf(cfa[indx +  2] - cfa[indx +  4]);
 
-            const float cardinal_eps = _cardinal_eps(MAX(MAX(MAX(N_Grad, S_Grad), W_Grad), E_Grad));
             // Cardinal pixel estimations
             const float lpfi = lpf[lpindx];
-            const float N_Est = (cfa[indx - w1] * (lpfi + lpfi + cardinal_eps)) / (eps + lpfi + lpf[lpindx - w1]);
-            const float S_Est = (cfa[indx + w1] * (lpfi + lpfi + cardinal_eps)) / (eps + lpfi + lpf[lpindx + w1]);
-            const float W_Est = (cfa[indx -  1] * (lpfi + lpfi + cardinal_eps)) / (eps + lpfi + lpf[lpindx -  1]);
-            const float E_Est = (cfa[indx +  1] * (lpfi + lpfi + cardinal_eps)) / (eps + lpfi + lpf[lpindx +  1]);
+            const float N_Est = cfa[indx - w1] * (lpfi + lpfi) / (eps + lpfi + lpf[lpindx - w1]);
+            const float S_Est = cfa[indx + w1] * (lpfi + lpfi) / (eps + lpfi + lpf[lpindx + w1]);
+            const float W_Est = cfa[indx -  1] * (lpfi + lpfi) / (eps + lpfi + lpf[lpindx -  1]);
+            const float E_Est = cfa[indx +  1] * (lpfi + lpfi) / (eps + lpfi + lpf[lpindx +  1]);
 
             // Vertical and horizontal estimations
             const float V_Est = (S_Grad * N_Est + N_Grad * S_Est) / (N_Grad + S_Grad);
@@ -264,7 +260,7 @@ static void rcd_demosaic(float *const restrict out,
             const float VH_Neighbourhood_Value = 0.25f * (VH_Dir[indx - w1 - 1] + VH_Dir[indx - w1 + 1] + VH_Dir[indx + w1 - 1] + VH_Dir[indx + w1 + 1]);
             const float VH_Disc = (fabsf(0.5f - VH_Central_Value) < fabsf(0.5f - VH_Neighbourhood_Value)) ? VH_Neighbourhood_Value : VH_Central_Value;
 
-            rgb[1][indx] = mixf(V_Est, H_Est, CLIP(VH_Disc));
+            rgb[1][indx] = interpolatef(CLIP(VH_Disc), H_Est, V_Est);
           }
         }
 
@@ -318,7 +314,7 @@ static void rcd_demosaic(float *const restrict out,
             const float Q_Est = (NE_Grad * SW_Est + SW_Grad * NE_Est) / (NE_Grad + SW_Grad);
 
             // R@B and B@R interpolation
-            rgb[c][indx] = rgb[1][indx] + mixf(P_Est, Q_Est, CLIP(PQ_Disc));
+            rgb[c][indx] = rgb[1][indx] + interpolatef(CLIP(PQ_Disc), Q_Est, P_Est);
           }
         }
 
@@ -364,7 +360,7 @@ static void rcd_demosaic(float *const restrict out,
               const float H_Est = (E_Grad * W_Est + W_Grad * E_Est) / (E_Grad + W_Grad);
 
               // R@G and B@G interpolation
-              rgb[c][indx] = rgb1 + mixf(V_Est, H_Est, CLIP(VH_Disc));
+              rgb[c][indx] = rgb1 + interpolatef(CLIP(VH_Disc), H_Est, V_Est);
             }
           }
         }
@@ -394,6 +390,11 @@ static void rcd_demosaic(float *const restrict out,
     dt_free_align(Q_CDiff_Hpf);
   }
 }
+
+// revert rcd specific aggressive optimizing
+#ifdef __GNUC__
+  #pragma GCC pop_options
+#endif
 
 #ifdef HAVE_OPENCL
 static cl_int process_rcd_cl(dt_iop_module_t *self,
@@ -437,8 +438,8 @@ static cl_int process_rcd_cl(dt_iop_module_t *self,
     err = dt_opencl_local_buffer_opt(devid, gd->kernel_ppg_green, &locopt);
     if(err != CL_SUCCESS) goto error;
 
-    const size_t sizes[2] = { ROUNDUP(width, locopt.sizex), ROUNDUP(height, locopt.sizey) };
-    const size_t local[2] = { locopt.sizex, locopt.sizey };
+    size_t sizes[2] = { ROUNDUP(width, locopt.sizex), ROUNDUP(height, locopt.sizey) };
+    size_t local[2] = { locopt.sizex, locopt.sizey };
     err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_ppg_green, sizes, local,
         CLARG(dev_in), CLARG(dev_tmp), CLARG(width), CLARG(height), CLARG(filters),
         CLLOCAL(sizeof(float) * (locopt.sizex + 2*3) * (locopt.sizey + 2*3)), CLARGINT(32));
@@ -454,8 +455,8 @@ static cl_int process_rcd_cl(dt_iop_module_t *self,
     err = dt_opencl_local_buffer_opt(devid, gd->kernel_ppg_redblue, &locopt);
     if(err != CL_SUCCESS) goto error;
 
-    const size_t sizes[2] = { ROUNDUP(width, locopt.sizex), ROUNDUP(height, locopt.sizey) };
-    const size_t local[2] = { locopt.sizex, locopt.sizey };
+    size_t sizes[2] = { ROUNDUP(width, locopt.sizex), ROUNDUP(height, locopt.sizey) };
+    size_t local[2] = { locopt.sizex, locopt.sizey };
     err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_ppg_redblue, sizes, local,
       CLARG(dev_tmp), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(filters),
       CLLOCAL(sizeof(float) * 4 * (locopt.sizex + 2) * (locopt.sizey + 2)), CLARGINT(16));
@@ -495,8 +496,8 @@ static cl_int process_rcd_cl(dt_iop_module_t *self,
   if(err != CL_SUCCESS) goto error;
 
   // Fused step1 code with locals.
-  const size_t sizes[2] = { ROUNDUP(width, locopt.sizex), ROUNDUP(height, locopt.sizey) };
-  const size_t local[2] = { locopt.sizex, locopt.sizey };
+  size_t sizes[2] = { ROUNDUP(width, locopt.sizex), ROUNDUP(height, locopt.sizey) };
+  size_t local[2] = { locopt.sizex, locopt.sizey };
   err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_rcd_step_1, sizes, local,
       CLARG(cfa), CLARG(VH_dir), CLARG(width), CLARG(height),
       CLLOCAL(sizeof(float) * (locopt.sizex + 8) * (locopt.sizey + 8)));

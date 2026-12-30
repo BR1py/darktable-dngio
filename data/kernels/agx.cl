@@ -21,19 +21,6 @@
 
 #define _epsilon 1E-6f
 
-// Must match hdr_params_t in C code
-typedef struct dt_iop_agx_hdr_params_t
-{
-  int enabled;
-  float headroom;
-  float purity;
-  float log_min;
-  float pivot_x;
-  float pivot_y;
-  float toe_scale;
-  float shoulder_scale;
-} dt_iop_agx_hdr_params_t;
-
 // Must match tone_mapping_params_t in C code
 typedef struct dt_iop_agx_tone_mapping_params_t
 {
@@ -68,7 +55,6 @@ typedef struct dt_iop_agx_tone_mapping_params_t
   float look_original_hue_mix_ratio;
   int look_tuned;
   int restore_hue;
-  dt_iop_agx_hdr_params_t hdr;
 } dt_iop_agx_tone_mapping_params_t;
 
 static inline void _agx_compress_into_gamut(float4 *pixel)
@@ -79,43 +65,43 @@ static inline void _agx_compress_into_gamut(float4 *pixel)
 
   float4 opponent_rgb = max_rgb - (*pixel);
   const float opponent_y = opponent_rgb.x * luminance_coeffs[0] + opponent_rgb.y * luminance_coeffs[1] + opponent_rgb.z * luminance_coeffs[2];
-  const float max_opponent = fmax3(opponent_rgb);
+  const float max_opponent = fmax(opponent_rgb.x, fmax(opponent_rgb.y, opponent_rgb.z));
   const float y_compensate_negative = max_opponent - opponent_y + input_y;
 
   const float min_rgb = fmin(pixel->x, fmin(pixel->y, pixel->z));
   const float offset = fmax(-min_rgb, 0.0f);
   float4 rgb_offset = (*pixel) + (float4)(offset, offset, offset, 0.0f);
 
-  const float max_of_rgb_offset = fmax3(rgb_offset);
+  const float max_of_rgb_offset = fmax(rgb_offset.x, fmax(rgb_offset.y, rgb_offset.z));
   float4 opponent_rgb_offset = max_of_rgb_offset - rgb_offset;
 
-  const float max_inverse_rgb_offset = fmax3(opponent_rgb_offset);
+  const float max_inverse_rgb_offset = fmax(opponent_rgb_offset.x, fmax(opponent_rgb_offset.y, opponent_rgb_offset.z));
   const float y_inverse_rgb_offset = opponent_rgb_offset.x * luminance_coeffs[0] + opponent_rgb_offset.y * luminance_coeffs[1] + opponent_rgb_offset.z * luminance_coeffs[2];
   float y_new = rgb_offset.x * luminance_coeffs[0] + rgb_offset.y * luminance_coeffs[1] + rgb_offset.z * luminance_coeffs[2];
   y_new = max_inverse_rgb_offset - y_inverse_rgb_offset + y_new;
 
     const float luminance_ratio =
       (y_new > y_compensate_negative && y_new > _epsilon)
-      ? fp32_div(y_compensate_negative, y_new)
+      ? y_compensate_negative / y_new
       : 1.f;
   *pixel = luminance_ratio * rgb_offset;
 }
 
 static inline float _agx_apply_log_encoding(const float x, const float range_in_ev, const float min_ev)
 {
-  const float x_relative = fmax(_epsilon, fp32_div(x, 0.18f));
-  const float mapped = fp32_div(log2(fmax(x_relative, 0.0f)) - min_ev, range_in_ev);
+  const float x_relative = fmax(_epsilon, x / 0.18f);
+  const float mapped = (log2(fmax(x_relative, 0.0f)) - min_ev) / range_in_ev;
   return clipf(mapped);
 }
 
 static inline float _agx_sigmoid(const float x, const float power)
 {
-  return fp32_div(x, dtcl_pow(1.0f + dtcl_pow(x, power), fp32_div(1.0f, power)));
+  return x / dtcl_pow(1.0f + dtcl_pow(x, power), 1.0f / power);
 }
 
 static inline float _agx_scaled_sigmoid(const float x, const float scale, const float slope, const float power, const float transition_x, const float transition_y)
 {
-  return scale * _agx_sigmoid(slope * fp32_div(x - transition_x, scale), power) + transition_y;
+  return scale * _agx_sigmoid(slope * (x - transition_x) / scale, power) + transition_y;
 }
 
 static inline float _agx_fallback_toe(const float x, const dt_iop_agx_tone_mapping_params_t *params)
@@ -148,9 +134,9 @@ static inline float _agx_apply_curve(const float x, const dt_iop_agx_tone_mappin
 
 static inline float _agx_apply_slope_offset(const float x, const float slope, const float offset)
 {
-  const float m = fp32_div(slope, 1.0f + offset);
+  const float m = slope / (1.0f + offset);
   const float b = offset * m;
-  return fma(m, x, b);
+  return m * x + b;
 }
 
 static inline float _agx_luminance_from_matrix(const float4 pixel, constant float *rendering_to_xyz)
@@ -189,36 +175,6 @@ static inline float _agx_lerp_hue(const float original_hue, const float processe
     return mixed_hue - floor(mixed_hue);
 }
 
-// see _hdr_darken() in agx.c
-static inline float _agx_hdr_darken(const float x, const dt_iop_agx_hdr_params_t *hdr)
-{
-    const float log_x = clipf(1.0f - fp32_div(dtcl_log2(fmax(x, 1e-12f)), hdr->log_min));
-    const float u = log_x - hdr->pivot_x;
-    const float log_y = u < 0.0f
-        ? _agx_scaled_sigmoid(log_x, hdr->toe_scale, 1.0f, 3.0f, hdr->pivot_x, hdr->pivot_y)
-        : hdr->pivot_y + fp32_div(hdr->shoulder_scale * u, hdr->shoulder_scale + u);
-    return x > 0.0f ? dtcl_exp2(hdr->log_min * (1.0f - log_y)) : 0.0f;
-}
-
-// see _agx_hdr() in agx.c
-static inline void _agx_hdr(float4 *pixel, const dt_iop_agx_hdr_params_t *hdr)
-{
-    const float4 hsv_before = RGB_2_HSV(*pixel);
-    float4 darkened = *pixel;
-    darkened.x = _agx_hdr_darken(pixel->x, hdr);
-    darkened.y = _agx_hdr_darken(pixel->y, hdr);
-    darkened.z = _agx_hdr_darken(pixel->z, hdr);
-    float4 hsv_after = RGB_2_HSV(darkened);
-
-    hsv_after.x = _agx_lerp_hue(hsv_before.x, hsv_after.x, 1.0f - hdr->purity);
-    hsv_after.y = hsv_before.y + hdr->purity * (hsv_after.y - hsv_before.y);
-    darkened = HSV_2_RGB(hsv_after);
-
-    pixel->x = hdr->headroom * darkened.x;
-    pixel->y = hdr->headroom * darkened.y;
-    pixel->z = hdr->headroom * darkened.z;
-}
-
 static inline void _agx_tone_mapping(float4 *rgb_in_out, const dt_iop_agx_tone_mapping_params_t *params, constant float *rendering_to_xyz)
 {
     float4 hsv_pixel = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
@@ -242,11 +198,6 @@ static inline void _agx_tone_mapping(float4 *rgb_in_out, const dt_iop_agx_tone_m
     transformed_pixel.x = dtcl_pow(fmax(0.0f, transformed_pixel.x), params->curve_gamma);
     transformed_pixel.y = dtcl_pow(fmax(0.0f, transformed_pixel.y), params->curve_gamma);
     transformed_pixel.z = dtcl_pow(fmax(0.0f, transformed_pixel.z), params->curve_gamma);
-
-    if(params->hdr.enabled)
-    {
-        _agx_hdr(&transformed_pixel, &params->hdr);
-    }
 
     if(params->restore_hue)
     {
@@ -280,7 +231,7 @@ __kernel void kernel_agx(
     if(i >= width || j >= height) return;
 
     const int2 pos = (int2)(i, j);
-    float4 in_pixel = read_imagef(input, samplerA, pos);
+    float4 in_pixel = read_imagef(input, sampleri, pos);
 
     // sanitize input range and get rid of NaNs
     in_pixel = select(clamp(in_pixel, -1e6f, 1e6f), (float4)(0.0f), isnan(in_pixel));

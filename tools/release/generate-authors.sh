@@ -92,7 +92,7 @@ function for-submodule()
 
     (
         cd $SUBPATH
-        short-log "$SRANGE" $MIN | egrep -v "dependabot|Claude"
+        short-log "$SRANGE" $MIN
     )
 }
 
@@ -133,7 +133,7 @@ echo "* Developers:"
                 echo $name
             fi
         done
-} | egrep -v "dependabot|Claude"
+} | grep -v "dependabot"
 
 echo
 echo "* Translators:"

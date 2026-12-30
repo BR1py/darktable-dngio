@@ -1,6 +1,6 @@
 /*
  *    This file is part of darktable,
- *    Copyright (C) 2019-2026 darktable developers.
+ *    Copyright (C) 2019-2025 darktable developers.
  *
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
@@ -41,15 +41,15 @@ dt_rgb_norm(const float4 in, const int norm, const int work_profile,
   }
   else if (norm == DT_RGB_NORM_AVERAGE)
   {
-    return mean3(in);
+    return (in.x + in.y + in.z) / 3.0f;
   }
   else if (norm == DT_RGB_NORM_SUM)
   {
-    return sum3(in);
+    return in.x + in.y + in.z;
   }
   else if (norm == DT_RGB_NORM_NORM)
   {
-    return sqrt(in.x * in.x + in.y * in.y + in.z * in.z);
+    return dtcl_pow(in.x * in.x + in.y * in.y + in.z * in.z, 0.5f);
   }
   else if (norm == DT_RGB_NORM_POWER)
   {
@@ -57,10 +57,9 @@ dt_rgb_norm(const float4 in, const int norm, const int work_profile,
     R = in.x * in.x;
     G = in.y * in.y;
     B = in.z * in.z;
-    const float sum = R + G + B;
-    return sum != 0.0f ? fp32_div(in.x * R + in.y * G + in.z * B, sum) : 0.0f;
+    return (in.x * R + in.y * G + in.z * B) / (R + G + B);
   }
-  else return mean3(in);
+  else return (in.x + in.y + in.z) / 3.0f;
 }
 
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh

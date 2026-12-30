@@ -247,20 +247,6 @@ int main(int argc, char *argv[])
 
   dt_cleanup();
 
-  if(darktable.restart && darktable.restart_argv)
-  {
-    char **restart_argv = darktable.restart_argv;
-    darktable.restart_argv = NULL; /* ownership moves to exec; don't free on success */
-
-    if(g_path_is_absolute(restart_argv[0]))
-      execv(restart_argv[0], restart_argv);
-    else
-      execvp(restart_argv[0], restart_argv);
-
-    fprintf(stderr, "darktable: failed to restart: %s\n", strerror(errno));
-    g_strfreev(restart_argv);
-  }
-
   if(dt_gimpmode() && darktable.gimp.error)
     printf("\n<<<gimp\nerror\ngimp>>>\n");
 

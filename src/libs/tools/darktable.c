@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    Copyright (C) 2011-2026 darktable developers.
+    Copyright (C) 2011-2025 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -55,11 +55,9 @@ static gboolean _lib_darktable_draw_callback(GtkWidget *widget,
                                              cairo_t *cr,
                                              dt_lib_module_t *self);
 /* button press callback */
-static void _lib_darktable_clicked(GtkGestureSingle *gesture,
-                                   gint n_press,
-                                   gdouble x,
-                                   gdouble y,
-                                   dt_lib_module_t *self);
+static gboolean _lib_darktable_button_press_callback(GtkWidget *widget,
+                                                     GdkEventButton *event,
+                                                     dt_lib_module_t *self);
 
 const char *name(dt_lib_module_t *self)
 {
@@ -86,36 +84,6 @@ int position(const dt_lib_module_t *self)
   return 1001;
 }
 
-static void _lib_darktable_update_size(dt_lib_module_t *self)
-{
-  dt_lib_darktable_t *d = self->data;
-
-  const char *wp = dt_conf_get_string_const("workspace/label");
-  char *txt = g_strdup_printf("%s%s%s",
-                              darktable_package_version,
-                              (wp && *wp) ? " - " : "",
-                              (wp && *wp) ? wp : "");
-
-  PangoLayout *layout = gtk_widget_create_pango_layout(self->widget, txt);
-  PangoFontDescription *font_desc = pango_font_description_new();
-  pango_font_description_set_absolute_size(font_desc,
-                                           DT_PIXEL_APPLY_DPI(10) * PANGO_SCALE);
-  pango_layout_set_font_description(layout, font_desc);
-
-  int subtitle_w = 0;
-  pango_layout_get_pixel_size(layout, &subtitle_w, NULL);
-
-  const int text_w = MAX(d->text_width, subtitle_w);
-  gtk_widget_set_size_request
-    (self->widget,
-     d->image_width + text_w + (int)DT_PIXEL_APPLY_DPI(16),
-     d->image_height + (int)DT_PIXEL_APPLY_DPI(8));
-
-  g_free(txt);
-  g_object_unref(layout);
-  pango_font_description_free(font_desc);
-}
-
 void gui_init(dt_lib_module_t *self)
 {
   /* initialize ui widgets */
@@ -128,7 +96,8 @@ void gui_init(dt_lib_module_t *self)
   /* connect callbacks */
   g_signal_connect(G_OBJECT(self->widget), "draw",
                    G_CALLBACK(_lib_darktable_draw_callback), self);
-  dt_gui_connect_click(self->widget, _lib_darktable_clicked, NULL, self);
+  g_signal_connect(G_OBJECT(self->widget), "button-press-event",
+                   G_CALLBACK(_lib_darktable_button_press_callback), self);
 
   /* create a cairo surface of dt icon */
 
@@ -204,7 +173,9 @@ done:
   d->text_width = d->text ? dt_cairo_image_surface_get_width(d->text) : 0;
   d->text_height = d->text ? dt_cairo_image_surface_get_height(d->text) : 0;
 
-  _lib_darktable_update_size(self);
+  /* set size of drawing area */
+  gtk_widget_set_size_request(self->widget, d->image_width + (int)DT_PIXEL_APPLY_DPI(180),
+                              d->image_height + (int)DT_PIXEL_APPLY_DPI(8));
 }
 
 void gui_cleanup(dt_lib_module_t *self)
@@ -223,6 +194,8 @@ void gui_cleanup(dt_lib_module_t *self)
   self->data = NULL;
 }
 
+
+
 static gboolean _lib_darktable_draw_callback(GtkWidget *widget,
                                              cairo_t *cr,
                                              dt_lib_module_t *self)
@@ -235,11 +208,11 @@ static gboolean _lib_darktable_draw_callback(GtkWidget *widget,
   gtk_widget_get_allocation(widget, &allocation);
   gtk_render_background(context, cr, 0, 0, allocation.width, allocation.height);
 
-  GtkStateFlags state = gtk_widget_get_state_flags(widget);
-
-  // Get the foreground color from the CSS stylesheet
+  // Get the normal foreground color from the CSS stylesheet
   GdkRGBA *tmpcolor;
-  gtk_style_context_get(context, state, "color", &tmpcolor, NULL);
+  gtk_style_context_get(context, GTK_STATE_FLAG_NORMAL, "color", &tmpcolor, NULL);
+
+  GtkStateFlags state = gtk_widget_get_state_flags(widget);
 
   PangoFontDescription *font_desc = NULL;
   gtk_style_context_get(context, state, "font", &font_desc, NULL);
@@ -282,11 +255,11 @@ static gboolean _lib_darktable_draw_callback(GtkWidget *widget,
   }
 
   /* print version & workspace */
-  const char *wp = dt_conf_get_string_const("workspace/label");
+  const char *wp = dt_conf_get_string("workspace/label");
   char *txt = g_strdup_printf("%s%s%s",
                               darktable_package_version,
-                              (wp && *wp) ? " - " : "",
-                              (wp && *wp) ? wp    : "");
+                              *wp ? " - " : "",
+                              *wp ? wp    : "");
   pango_font_description_set_absolute_size(font_desc, DT_PIXEL_APPLY_DPI(10) * PANGO_SCALE);
   pango_layout_set_font_description(layout, font_desc);
   pango_layout_set_text(layout, txt, -1);
@@ -302,19 +275,15 @@ static gboolean _lib_darktable_draw_callback(GtkWidget *widget,
   return TRUE;
 }
 
-static void _lib_darktable_clicked(GtkGestureSingle *gesture,
-                                   gint n_press,
-                                   gdouble x,
-                                   gdouble y,
-                                   dt_lib_module_t *self)
+static gboolean _lib_darktable_button_press_callback(GtkWidget *widget,
+                                                     GdkEventButton *event,
+                                                     dt_lib_module_t *self)
 {
-  (void)gesture;
-  (void)n_press;
-  (void)x;
-  (void)y;
-  (void)self;
+  /* show about box */
   darktable_show_about_dialog();
+  return TRUE;
 }
+
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

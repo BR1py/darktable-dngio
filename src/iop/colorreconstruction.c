@@ -31,6 +31,7 @@
 #include "gui/presets.h"
 #include "iop/iop_api.h"
 
+#include <assert.h>
 #include <gtk/gtk.h>
 #include <inttypes.h>
 #include <math.h>
@@ -98,6 +99,7 @@ typedef struct dt_iop_colorreconstruct_data_t
 
 typedef struct dt_iop_colorreconstruct_global_data_t
 {
+  int kernel_colorreconstruct_zero;
   int kernel_colorreconstruct_splat;
   int kernel_colorreconstruct_blur_line;
   int kernel_colorreconstruct_slice;
@@ -753,9 +755,9 @@ static dt_iop_colorreconstruct_bilateral_cl_t *dt_iop_colorreconstruct_bilateral
   b->dev_grid = NULL;
   b->dev_grid_tmp = NULL;
 
-  const size_t pts = (size_t)b->size_x * b->size_y * b->size_z;
   // alloc grid buffer:
-  b->dev_grid = dt_opencl_alloc_device_buffer(b->devid, sizeof(float) * 4 * pts);
+  b->dev_grid
+      = dt_opencl_alloc_device_buffer(b->devid, sizeof(float) * 4 * b->size_x * b->size_y * b->size_z);
   if(!b->dev_grid)
   {
     dt_print(DT_DEBUG_OPENCL, "[opencl_colorreconstruction] not able to allocate device buffer (b)");
@@ -774,7 +776,9 @@ static dt_iop_colorreconstruct_bilateral_cl_t *dt_iop_colorreconstruct_bilateral
   }
 
   // zero out grid
-  cl_int err = dt_opencl_fill_buffer(b->devid, b->dev_grid, pts, 4, 0.0f);
+  int wd = 4 * b->size_x, ht = b->size_y * b->size_z;
+  cl_int err = dt_opencl_enqueue_kernel_2d_args(b->devid, b->global->kernel_colorreconstruct_zero, wd, ht,
+    CLARG(b->dev_grid), CLARG(wd), CLARG(ht));
   if(err != CL_SUCCESS)
   {
     dt_print(DT_DEBUG_OPENCL, "[opencl_colorreconstruction] error running kernel colorreconstruct_zero: %d", err);
@@ -1004,7 +1008,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   dt_iop_colorreconstruct_global_data_t *gd = self->global_data;
   dt_iop_colorreconstruct_gui_data_t *g = self->gui_data;
 
-  const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
+  const float scale = piece->iscale / roi_in->scale;
   const float sigma_r = fmax(d->range, 0.1f); // does not depend on scale
   const float sigma_s = fmax(d->spatial, 1.0f) / scale;
   const float hue = hue_conversion(d->hue); // convert to LCH hue which better fits to Lab colorspace
@@ -1188,6 +1192,7 @@ void init_global(dt_iop_module_so_t *self)
   dt_iop_colorreconstruct_global_data_t *gd = malloc(sizeof(dt_iop_colorreconstruct_global_data_t));
   self->data = gd;
   const int program = 13; // colorcorrection.cl, from programs.conf
+  gd->kernel_colorreconstruct_zero = dt_opencl_create_kernel(program, "colorreconstruction_zero");
   gd->kernel_colorreconstruct_splat = dt_opencl_create_kernel(program, "colorreconstruction_splat");
   gd->kernel_colorreconstruct_blur_line = dt_opencl_create_kernel(program, "colorreconstruction_blur_line");
   gd->kernel_colorreconstruct_slice = dt_opencl_create_kernel(program, "colorreconstruction_slice");
@@ -1196,6 +1201,7 @@ void init_global(dt_iop_module_so_t *self)
 void cleanup_global(dt_iop_module_so_t *self)
 {
   dt_iop_colorreconstruct_global_data_t *gd = self->data;
+  dt_opencl_free_kernel(gd->kernel_colorreconstruct_zero);
   dt_opencl_free_kernel(gd->kernel_colorreconstruct_splat);
   dt_opencl_free_kernel(gd->kernel_colorreconstruct_blur_line);
   dt_opencl_free_kernel(gd->kernel_colorreconstruct_slice);

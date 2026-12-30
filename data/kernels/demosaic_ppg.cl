@@ -17,7 +17,23 @@
 */
 
 #include "common.h"
-#pragma OPENCL FP_CONTRACT OFF
+
+
+
+// FC return values are either 0/1/2/3 = G/M/C/Y or 0/1/2/3 = R/G1/B/G2
+#define FCV(val, col) ((col == 0) ? val.x : ((col & 1) ? val.y : val.z) )
+
+int2
+backtransformi (float2 p, const int r_x, const int r_y, const int r_wd, const int r_ht, const float r_scale)
+{
+  return (int2)((p.x + r_x)/r_scale, (p.y + r_y)/r_scale);
+}
+
+float2
+backtransformf (float2 p, const int r_x, const int r_y, const int r_wd, const int r_ht, const float r_scale)
+{
+  return (float2)((p.x + r_x)/r_scale, (p.y + r_y)/r_scale);
+}
 
 kernel void
 green_equilibration_lavg(read_only image2d_t in,
@@ -52,27 +68,25 @@ green_equilibration_lavg(read_only image2d_t in,
   const int yul = mul24(ygid, ylsz) - 2;
 
   // populate local memory buffer
-  for(int idx = l; idx < maxbuf; idx += lsz)
+  for(int n = 0; n <= maxbuf/lsz; n++)
   {
-    const int xx = clamp(xul + idx % stride, 0, width - 1);
-    const int yy = clamp(yul + idx / stride, 0, height - 1);
-    buffer[idx] = Areadsingle(in, xx, yy);
+    const int bufidx = mad24(n, lsz, l);
+    if(bufidx >= maxbuf) continue;
+    const int xx = xul + bufidx % stride;
+    const int yy = yul + bufidx / stride;
+    buffer[bufidx] = readsingle(in, xx, yy);
   }
+
+  // center buffer around current x,y-Pixel
+  buffer += mad24(ylid + 2, stride, xlid + 2);
 
   barrier(CLK_LOCAL_MEM_FENCE);
 
   if(x >= width || y >= height) return;
 
-  // center buffer around current x,y-Pixel
-  buffer += mad24(ylid + 2, stride, xlid + 2);
+  const int c = FC(y, x, filters);
+  const float maximum = 1.0f;
   float o = buffer[0];
-
-  // we don't correct the outermost two photosites as on CPU
-  if(x < 2 || y < 2 || x >= width - 2 || y >= height - 2)
-  {
-    write_imagef(out, (int2)(x, y), o);
-    return;
-  }
 
   // check lines to be used as we do in cpu code
   int oj = 2, oi = 2;
@@ -80,7 +94,9 @@ green_equilibration_lavg(read_only image2d_t in,
   if(FC(oj, oi, filters) != GREEN) oi++;
   if(FC(oj, oi, filters) != GREEN) oj--;
 
-  if(((oj & 1) == (y & 1)) && ((oi & 1) == (x & 1)))
+  int row_ok = (oj & 1) == (y & 1);
+  int col_ok = (oi & 1) == (x & 1);
+  if(row_ok && col_ok && x >= 2 && y >= 2 && x < width -2 && y < height-2)
   {
     const float o1_1 = buffer[-1 * stride - 1];
     const float o1_2 = buffer[-1 * stride + 1];
@@ -91,18 +107,16 @@ green_equilibration_lavg(read_only image2d_t in,
     const float o2_3 = buffer[-2];
     const float o2_4 = buffer[ 2];
 
-    const float m1 = (o1_1+o1_2+o1_3+o1_4) * 0.25f;
-    const float m2 = (o2_1+o2_2+o2_3+o2_4) * 0.25f;
+    const float m1 = (o1_1+o1_2+o1_3+o1_4)/4.0f;
+    const float m2 = (o2_1+o2_2+o2_3+o2_4)/4.0f;
 
-    if(m2 > 0.0f && m1 > 0.0f)
+    if((m2 > 0.0f) && (m1 > 0.0f) && (m1 / m2 < maximum * 2.0f))
     {
-      if(fp32_div(m1, m2) < 2.0f)
-      {
-        const float c1 = fp32_div((fabs(o1_1 - o1_2) + fabs(o1_1 - o1_3) + fabs(o1_1 - o1_4) + fabs(o1_2 - o1_3) + fabs(o1_3 - o1_4) + fabs(o1_2 - o1_4)), 6.0f);
-        const float c2 = fp32_div((fabs(o2_1 - o2_2) + fabs(o2_1 - o2_3) + fabs(o2_1 - o2_4) + fabs(o2_2 - o2_3) + fabs(o2_3 - o2_4) + fabs(o2_2 - o2_4)), 6.0f);
-        if(o < 0.95f && c1 < thr && c2 < thr)
-          o = fmax(0.0f, fp32_div(o * m1, m2));
-      }
+      const float c1 = (fabs(o1_1 - o1_2) + fabs(o1_1 - o1_3) + fabs(o1_1 - o1_4) + fabs(o1_2 - o1_3) + fabs(o1_3 - o1_4) + fabs(o1_2 - o1_4)) / 6.0f;
+      const float c2 = (fabs(o2_1 - o2_2) + fabs(o2_1 - o2_3) + fabs(o2_1 - o2_4) + fabs(o2_2 - o2_3) + fabs(o2_3 - o2_4) + fabs(o2_2 - o2_4)) / 6.0f;
+
+      if((o < maximum * 0.95f) && (c1 < maximum * thr) && (c2 < maximum * thr))
+          o = fmax(0.0f, o * m1/m2);
     }
   }
   write_imagef(out, (int2)(x, y), o);
@@ -155,8 +169,8 @@ green_equilibration_favg_reduce_first(read_only image2d_t in,
   const int ygid = get_group_id(1);
   const int xgsz = get_num_groups(0);
 
-  if(l == 0)  // fill center
-    accu[mad24(ygid, xgsz, xgid)] = buffer[0];
+  const int m = mad24(ygid, xgsz, xgid);
+  accu[m]   = buffer[0];
 }
 
 
@@ -197,6 +211,7 @@ green_equilibration_favg_reduce_second(const global float2* input, global float2
   }
 }
 
+
 kernel void
 green_equilibration_favg_apply(read_only image2d_t in,
                                write_only image2d_t out,
@@ -210,11 +225,15 @@ green_equilibration_favg_apply(read_only image2d_t in,
 
   if(x >= width || y >= height) return;
 
-  float pixel = Areadsingle(in, x, y);
+  float pixel = readsingle(in, x, y);
 
-  if((FC(y, x, filters) == GREEN) && !(y & 1))  // Only modify green locations on even lines
+  const int c = FC(y, x, filters);
+
+  const int isgreen1 = (c == GREEN && !(y & 1)); // on even lines
+  if(isgreen1)
+  {
     pixel = fmax(0.0f, pixel * gr_ratio);
-
+  }
   write_imagef (out, (int2)(x, y), pixel);
 }
 
@@ -280,13 +299,6 @@ pre_median(read_only image2d_t in,
 
   const int c = FC(y, x, filters);
 
-  // as on the CPU, the red and blue pixels and the 3 pixel border stay unfiltered
-  if(!(c & 1) || x < 3 || y < 3 || x >= width - 3 || y >= height - 3)
-  {
-    write_imagef(out, (int2)(x, y), buffer[0]);
-    return;
-  }
-
   float med[9];
 
   int cnt = 0;
@@ -309,7 +321,7 @@ pre_median(read_only image2d_t in,
     for(int ii = i + 1; ii < 9; ii++)
       if(med[i] > med[ii]) SWAP(med[i], med[ii]);
 
-  const float color = cnt == 1 ? med[4] - 64.0f : med[(cnt - 1) / 2];
+  float color = (c & 1) ? (cnt == 1 ? med[4] - 64.0f : med[(cnt - 1) / 2]) : buffer[0];
 
   write_imagef (out, (int2)(x, y), color);
 }
@@ -476,9 +488,9 @@ clip_and_zoom_demosaic_half_size(__read_only image2d_t in,
 
   // adjust to pixel region and don't sample more than scale/2 nbs!
   // pixel footprint on input buffer, radius:
-  const float px_footprint = dtcl_recip(r_scale);
+  const float px_footprint = 1.0f/r_scale;
   // how many 2x2 blocks can be sampled inside that area
-  const int samples = round(px_footprint*0.5f);
+  const int samples = round(px_footprint/2.0f);
 
   int trggbx = 0, trggby = 0;
   if(FC(trggby, trggbx+1, filters) != 1) trggbx++;
@@ -493,7 +505,7 @@ clip_and_zoom_demosaic_half_size(__read_only image2d_t in,
   // upper left corner:
   const float2 f = (float2)(x * px_footprint, y * px_footprint);
   int2 p = (int2)((int)f.x & ~1, (int)f.y & ~1);
-  const float2 d = (float2)((f.x - p.x) * 0.5f, (f.y - p.y) * 0.5f);
+  const float2 d = (float2)((f.x - p.x)/2.0f, (f.y - p.y)/2.0f);
 
   // now move p to point to an rggb block:
   p += rggb;
@@ -752,7 +764,7 @@ border_interpolate(read_only image2d_t in, write_only image2d_t out, const int w
   if(x >= width || y >= height) return;
   if(x >= 3 && x < width-3 && y >= 3 && y < height-3) return;
 
-  float4 o = (float4)(0.0f);
+  float4 o;
   float sum[4] = { 0.0f };
   int count[4] = { 0 };
 
@@ -761,15 +773,15 @@ border_interpolate(read_only image2d_t in, write_only image2d_t out, const int w
     if(j>=0 && i>=0 && j<height && i<width)
     {
       const int f = FC(j,i,filters);
-      sum[f] += Areadsingle(in, i, j);
+      sum[f] += readsingle(in, i, j);
       count[f]++;
     }
   }
 
-  const float i = fmax(0.0f, Areadsingle(in, x, y));
-  o.x = count[0] > 0 ? fp32_div(sum[0], (float)count[0]) : i;
-  o.y = count[1]+count[3] > 0 ? fp32_div(sum[1]+sum[3], (float)(count[1]+count[3])) : i;
-  o.z = count[2] > 0 ? fp32_div(sum[2], (float)count[2]) : i;
+  const float i = fmax(0.0f, readsingle(in, x, y));
+  o.x = count[0] > 0 ? sum[0]/count[0] : i;
+  o.y = count[1]+count[3] > 0 ? (sum[1]+sum[3])/(count[1]+count[3]) : i;
+  o.z = count[2] > 0 ? sum[2]/count[2] : i;
 
   const int f = FC(y,x,filters);
 

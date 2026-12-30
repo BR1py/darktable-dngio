@@ -641,18 +641,12 @@ void process(dt_iop_module_t *self,
   const float *const restrict saturation = DT_IS_ALIGNED_PIXEL((const float *const restrict)d->saturation);
   const float *const restrict brilliance = DT_IS_ALIGNED_PIXEL((const float *const restrict)d->brilliance);
 
-  gboolean mask_display = FALSE;
-  dt_iop_colorbalancergb_mask_data_t mask_type = MASK_NONE;
-  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    mask_display = g->mask_display;
-    mask_type = g->mask_type;
-    dt_iop_gui_leave_critical_section(self);
-  }
+  const gint mask_display
+      = dt_pipe_is_full(piece->pipe) && self->dev->gui_attached
+         && g && g->mask_display;
 
   // pixel size of the checker background
-  const size_t checker_1 = mask_display ? DT_PIXEL_APPLY_DPI(d->checker_size) : 0;
+  const size_t checker_1 = (mask_display) ? DT_PIXEL_APPLY_DPI(d->checker_size) : 0;
   const size_t checker_2 = 2 * checker_1;
 
   const float L_white = Y_to_dt_UCS_L_star(d->white_fulcrum);
@@ -710,8 +704,8 @@ void process(dt_iop_module_t *self,
     // The hue rotation is implemented as a matrix multiplication.
     const float cos_h = Ych[2];
     const float sin_h = Ych[3];
-    Ych[2] = fmaf(hue_rotation_matrix[0][0], cos_h, hue_rotation_matrix[0][1] * sin_h);
-    Ych[3] = fmaf(hue_rotation_matrix[1][0], cos_h, hue_rotation_matrix[1][1] * sin_h);
+    Ych[2] = hue_rotation_matrix[0][0] * cos_h + hue_rotation_matrix[0][1] * sin_h;
+    Ych[3] = hue_rotation_matrix[1][0] * cos_h + hue_rotation_matrix[1][1] * sin_h;
 
     // Linear chroma : distance to achromatic at constant luminance in scene-referred
     const float chroma_boost = d->chroma_global + scalar_product(opacities, chroma);
@@ -932,7 +926,7 @@ void process(dt_iop_module_t *self,
           copy_pixel(color, d->checker_color_2);
       }
 
-      float opacity = opacities[mask_type];
+      float opacity = opacities[g->mask_type];
       const float opacity_comp = 1.0f - opacity;
 
       dt_vector_clipneg(pix_out);
@@ -1032,18 +1026,12 @@ int process_cl(dt_iop_module_t *self,
   gamut_LUT_cl = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->gamut_LUT);
 
   // Size of the checker
-  gboolean mask_display = FALSE;
-  dt_iop_colorbalancergb_mask_data_t mask_type = MASK_NONE;
-  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    mask_display = g->mask_display;
-    mask_type = g->mask_type;
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  const int checker_1 = mask_display ? DT_PIXEL_APPLY_DPI(d->checker_size) : 0;
+  const gint mask_display
+      = dt_pipe_is_full(piece->pipe) && self->dev->gui_attached
+         && g && g->mask_display;
+  const int checker_1 = (mask_display) ? DT_PIXEL_APPLY_DPI(d->checker_size) : 0;
   const int checker_2 = 2 * checker_1;
+  const int mask_type = (mask_display) ? g->mask_type : 0;
 
   const float L_white = Y_to_dt_UCS_L_star(d->white_fulcrum);
 
@@ -1419,21 +1407,6 @@ static void paint_hue_sliders(const dt_iop_order_iccprofile_info_t *output_profi
   }
 }
 
-void gui_focus(dt_iop_module_t *self, gboolean in)
-{
-  if(!in)
-  {
-    dt_iop_colorbalancergb_gui_data_t *g = self->gui_data;
-    const gboolean was_mask = g->mask_display;
-    g->mask_display = FALSE;
-    g->mask_type = MASK_NONE;
-    dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->shadows_weight), FALSE);
-    dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->mask_grey_fulcrum), FALSE);
-    dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->highlights_weight), FALSE);
-    if(was_mask)
-      dt_iop_refresh_center(self);
-  }
-}
 
 static void mask_callback(GtkWidget *togglebutton, dt_iop_module_t *self)
 {
@@ -1445,16 +1418,16 @@ static void mask_callback(GtkWidget *togglebutton, dt_iop_module_t *self)
   dt_iop_colorbalancergb_gui_data_t *g = self->gui_data;
 
   // if blend module is displaying mask do not display it here
-
-  const gboolean mask_display = self->request_mask_display
-                        ? FALSE
-                        : dt_bauhaus_widget_get_quad_active(GTK_WIDGET(togglebutton));
-
   if(self->request_mask_display)
+  {
     dt_control_log(_("cannot display masks when the blending mask is displayed"));
+    g->mask_display = 0;
+  }
+  else
+  {
+    g->mask_display = dt_bauhaus_widget_get_quad_active(GTK_WIDGET(togglebutton));
+  }
 
-  dt_iop_gui_enter_critical_section(self);
-  g->mask_display = mask_display;
   if(g->mask_display)
   {
     if(togglebutton == g->shadows_weight) g->mask_type = MASK_SHADOWS;
@@ -1465,12 +1438,10 @@ static void mask_callback(GtkWidget *togglebutton, dt_iop_module_t *self)
   {
     g->mask_type = MASK_NONE;
   }
-  const dt_iop_colorbalancergb_mask_data_t mask_type = g->mask_type;
-  dt_iop_gui_leave_critical_section(self);
 
-  dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->shadows_weight), mask_type == MASK_SHADOWS);
-  dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->mask_grey_fulcrum), mask_type == MASK_MIDTONES);
-  dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->highlights_weight), mask_type == MASK_HIGHLIGHTS);
+  dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->shadows_weight), g->mask_type == MASK_SHADOWS);
+  dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->mask_grey_fulcrum), g->mask_type == MASK_MIDTONES);
+  dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->highlights_weight), g->mask_type == MASK_HIGHLIGHTS);
 
   dt_iop_refresh_center(self);
 }
@@ -1489,7 +1460,8 @@ static gboolean dt_iop_tonecurve_draw(GtkWidget *widget, cairo_t *crf, const dt_
 
   cairo_surface_t *cst =
     dt_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, allocation.width, allocation.height);
-  PangoFontDescription *desc = dt_gui_get_font();
+  PangoFontDescription *desc =
+    pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
   cairo_t *cr = cairo_create(cst);
   PangoLayout *layout = pango_cairo_create_layout(cr);
 
@@ -1531,13 +1503,6 @@ static gboolean dt_iop_tonecurve_draw(GtkWidget *widget, cairo_t *crf, const dt_
   // draw y gradient as axis legend
   const int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, line_height);
   unsigned char *data = malloc(stride * graph_height);
-  if(!data)
-  {
-     cairo_destroy(cr);
-     cairo_surface_destroy(cst);
-     return TRUE;
-  }
-
   cairo_surface_t *surface = cairo_image_surface_create_for_data(data, CAIRO_FORMAT_ARGB32, (size_t)line_height, (size_t)graph_height, stride);
 
   const size_t checker_1 = DT_PIXEL_APPLY_DPI(6);
@@ -1680,8 +1645,8 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   // or it is not a matrix profile, fall back to sRGB.
   const dt_iop_order_iccprofile_info_t *output_profile = NULL;
 
-  if(self->dev)
-    output_profile = dt_ioppr_get_gui_profile_info(self->dev);
+  if(self->dev && self->dev->full.pipe)
+    output_profile = dt_ioppr_get_pipe_output_profile_info(self->dev->full.pipe);
 
   if(!output_profile || !dt_is_valid_colormatrix(output_profile->matrix_out[0][0]))
   {
@@ -1772,11 +1737,8 @@ void gui_update(dt_iop_module_t *self)
 
   gui_changed(self, NULL, NULL);
   dt_iop_color_picker_reset(self, TRUE);
-
-  dt_iop_gui_enter_critical_section(self);
   g->mask_display = FALSE;
   g->mask_type = MASK_NONE;
-  dt_iop_gui_leave_critical_section(self);
 
   dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->shadows_weight), FALSE);
   dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->mask_grey_fulcrum), FALSE);
@@ -1810,10 +1772,7 @@ void gui_reset(dt_iop_module_t *self)
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_colorbalancergb_gui_data_t *g = IOP_GUI_ALLOC(colorbalancergb);
-  dt_iop_gui_enter_critical_section(self);
   g->mask_display = FALSE;
-  dt_iop_gui_leave_critical_section(self);
-
   dt_iop_module_t *sect = NULL;
 
   // start building top level widget

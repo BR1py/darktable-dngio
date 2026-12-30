@@ -23,7 +23,7 @@
 #define DT_OPENCL_MAX_KERNELS 512
 #define DT_OPENCL_EVENTNAMELENGTH 64
 #define DT_OPENCL_MAX_ERRORS 5
-#define DT_OPENCL_MAX_INCLUDES 11
+#define DT_OPENCL_MAX_INCLUDES 8
 #define DT_OPENCL_VENDOR_AMD 4098
 #define DT_OPENCL_VENDOR_NVIDIA 4318
 #define DT_OPENCL_VENDOR_APPLE 16940800
@@ -45,8 +45,6 @@
 #define DT_OPENCL_SYSMEM_ALLOCATION -998
 #define DT_OPENCL_PROCESS_CL -997
 #define DT_OPENCL_NODEVICE -996
-#define DT_OPENCL_SPURIOUS -995
-#define DT_OPENCL_MIGRATE -994
 
 #include "common/darktable.h"
 
@@ -75,11 +73,11 @@ G_BEGIN_DECLS
 #define ROUNDUPDHT(a, b) dt_opencl_dev_roundup_height(a, b)
 
 #define DT_OPENCL_DEFAULT_COMPILE_DEFAULT ("")
-#define DT_OPENCL_DEFAULT_COMPILE_OPTI ("-cl-mad-enable")
-#define DT_CLDEVICE_HEAD ("cldevice_v7_")
+#define DT_OPENCL_DEFAULT_COMPILE_OPTI ("-cl-fast-relaxed-math")
+#define DT_CLDEVICE_HEAD ("cldevice_v6_")
 
 // version for current darktable cl kernels reflected in the kernel directory
-#define DT_OPENCL_KERNELS 8
+#define DT_OPENCL_KERNELS 6
 
 typedef enum dt_opencl_memory_t
 {
@@ -94,14 +92,6 @@ typedef enum dt_opencl_scheduling_profile_t
   OPENCL_PROFILE_VERYFAST_GPU
 } dt_opencl_scheduling_profile_t;
 
-typedef enum dt_opencl_tilemode_t
-{
-  DT_OPENCL_NO_TILING,
-  DT_OPENCL_FAST_TILING,
-  DT_OPENCL_TILING,
-  DT_OPENCL_FALLBACK,
-} dt_opencl_tilemode_t;
-
 /**
  * Accounting information used for OpenCL events.
  */
@@ -112,16 +102,12 @@ typedef struct dt_opencl_eventtag_t
   char tag[DT_OPENCL_EVENTNAMELENGTH];
 } dt_opencl_eventtag_t;
 
-typedef enum dt_opencl_extensions_t
+typedef enum dt_opencl_atomics_t
 {
-  DT_OPENCL_EXTENSION_NONE = 0,
+  DT_OPENCL_ATOMIC_NONE = 0,
   DT_OPENCL_ATOMIC_INT32 = 1,
   DT_OPENCL_ATOMIC_FLOAT32 = 2,
-  DT_OPENCL_FLOAT64 = 4,
-  DT_OPENCL_ATOMIC_INT64 = 8,
-  DT_OPENCL_FMA = 16,
-  DT_OPENCL_EXACT = 32,
-} dt_opencl_extensions_t;
+} dt_opencl_atomics_t;
 
 /**
  * to support multi-gpu and mixed systems with cpu support,
@@ -139,6 +125,7 @@ typedef struct dt_opencl_device_t
   cl_ulong max_global_mem;
   cl_ulong used_global_mem;
   cl_ulong max_mem_constant;
+  cl_uint alignsize; 
   cl_uint compute_units;
   size_t workgroup_size; 
   size_t workgroup_size_rec;
@@ -164,7 +151,6 @@ typedef struct dt_opencl_device_t
   const char *cname;
   const char *options;
   const char *cflags;
-  const char *avoid;
   cl_int summary;
   size_t memory_in_use;
   size_t peak_memory;
@@ -172,16 +158,31 @@ typedef struct dt_opencl_device_t
   // flags if we want headroom mode
   gboolean tunehead;
   // we checked for atomic support; tested by avoid_atomics functions
-  dt_opencl_extensions_t extensions;
+  dt_opencl_atomics_t atomic_support;
+  // pause OpenCL processing for this number of microseconds from time
+  // to time
+  int micro_nap;
+
+  // During tiling huge amounts of memory need to be transferred
+  // between host and device.  For some OpenCL implementations direct
+  // memory transfers give a drastic performance penalty, this can
+  // often be avoided by using indirect transfers via pinned memory,
+  // other devices have more efficient direct memory transfer
+  // implementations.  We can't predict on solid grounds if a device
+  // belongs to the first or second group, also pinned mem transfer
+  // requires slightly more video ram plus system memory.  If TRUE in
+  // the device-specific conf pinned transfer is enabled
+  gboolean pinned_memory;
 
   // keep track of devices using unified memory so we can adopt
   // runtime code
   gboolean unified_memory;
-  // position in the driver's device list, before dt_opencl_init()
-  // renumbers the devices; keys the saved headroom
-  int driver_id;
   // fraction of system memory allowed for a device in percent
   float unified_fraction;
+
+  // flags reporting cl runtime error conditions
+  gboolean pinned_error;
+  gboolean clmem_error;
 
   // in OpenCL processing round width/height of global work groups to
   // a multiple of these values.  reasonable values are powers of
@@ -210,6 +211,8 @@ typedef struct dt_opencl_device_t
 
   // lets keep the vendor for runtime checks
   int vendor_id;
+
+  float advantage;
 } dt_opencl_device_t;
 
 struct dt_bilateral_cl_global_t;
@@ -223,14 +226,6 @@ struct dt_guided_filter_cl_global_t;
  * main struct, stored in darktable.opencl.
  * holds pointers to all
  */
-typedef struct dt_opencl_found_t
-{
-  char *cname;          // canonical name, keys the device's darktablerc entries
-  char *name;           // platform and device name for display
-  gboolean unified_memory;
-  int devid;            // index in dt_opencl_t.dev, or -1 if the device is not in use
-} dt_opencl_found_t;
-
 typedef struct dt_opencl_t
 {
   dt_pthread_mutex_t lock;
@@ -239,10 +234,6 @@ typedef struct dt_opencl_t
   gboolean enabled;
   gboolean stopped;
   gboolean fastcl;  // for fast runtime checks instead of reading the conf
-  gboolean fast_tiling;
-  gboolean no_fast_tiling;
-  gboolean spurious;
-  gboolean migrate;
   int num_devs;
   int error_count;
   int opencl_synchronization_timeout;
@@ -256,9 +247,6 @@ typedef struct dt_opencl_t
   int *dev_priority_export;
   int *dev_priority_thumbnail;
   dt_opencl_device_t *dev;
-  // every device dt_opencl_init() looked at, including disabled ones,
-  // as dt_opencl_found_t, for the preferences dialog
-  GList *found;
   dt_dlopencl_t *dlocl;
 
   // global kernels for blending operations.
@@ -267,26 +255,17 @@ typedef struct dt_opencl_t
   // global kernels for bilateral filtering, to be reused by a few plugins.
   struct dt_bilateral_cl_global_t *bilateral;
 
-  // global kernels for bilinear resampling of grey buffers.
-  struct dt_bilinear_cl_global_t *bilinear;
-
   // global kernels for gaussian filtering, to be reused by a few plugins.
   struct dt_gaussian_cl_global_t *gaussian;
 
   // global kernels for interpolation resampling.
   struct dt_interpolation_cl_global_t *interpolation;
 
-  // global kernel for the DNG OpcodeList3 GainMap, shared by demosaic and rawprepare.
-  struct dt_dng_gain_map_cl_global_t *dng_gain_map;
-
   // global kernels for local laplacian filter.
   struct dt_local_laplacian_cl_global_t *local_laplacian;
 
   // global kernels for dwt filter.
   struct dt_dwt_cl_global_t *dwt;
-
-  // global kernels for the color picker statistics.
-  struct dt_color_picker_cl_global_t *color_picker;
 
   // global kernels for heal filter.
   struct dt_heal_cl_global_t *heal;
@@ -296,9 +275,6 @@ typedef struct dt_opencl_t
 
   // global kernels for guided filter.
   struct dt_guided_filter_cl_global_t *guided_filter;
-
-  // global kernels for module histograms.
-  struct dt_histogram_cl_global_t *histogram;
 
   // saved kernel info for deferred initialisation
   int program_saved[DT_OPENCL_MAX_KERNELS];
@@ -320,9 +296,18 @@ typedef struct dt_opencl_local_buffer_t
   int sizey;  // initial value and final values after optimization
 } dt_opencl_local_buffer_t;
 
+/** internally calls dt_clGetDeviceInfo, and takes care of memory
+ * allocation afterwards, *param_value will point to memory block of
+ * size at least *param_value which needs to be free()'d manually */
+int dt_opencl_get_device_info(dt_opencl_t *cl,
+                              cl_device_id device,
+                              cl_device_info param_name,
+                              void **param_value,
+                              size_t *param_value_size);
+
 /** inits the opencl subsystem. */
 void dt_opencl_init(dt_opencl_t *cl,
-                    const int options,
+                    const gboolean exclude_opencl,
                     const gboolean print_statistics);
 
 /** cleans up the opencl subsystem. */
@@ -457,8 +442,6 @@ int dt_opencl_copy_image_to_host(const int devid,
                                   const int height,
                                   const int bpp);
 
-/** read a 2D image; blocking partial/strided reads stage the full image before copying rows
- * nonblocking reads remain direct and require the host buffer to live until completion */
 int dt_opencl_read_host_from_image_raw(const int devid,
                                         void *host,
                                         cl_mem image,
@@ -482,16 +465,6 @@ int dt_opencl_write_host_to_image_raw(const int devid,
                                        const int rowpitch,
                                        const gboolean blocking);
 
-int dt_opencl_fill_buffer(const int devid,
-                          cl_mem buffer,
-                          const size_t pts,
-                          const size_t ch,
-                          const float val);
-int dt_opencl_fill_image(const int devid,
-                         cl_mem image,
-                         const size_t *orig,
-                         const size_t *area,
-                         const float val);
 void *dt_opencl_copy_host_to_image(const int devid,
                                     void *host,
                                     const int width,
@@ -552,7 +525,22 @@ int dt_opencl_write_buffer_to_device(const int devid,
 void *dt_opencl_alloc_device_buffer(const int devid,
                                     const size_t size);
 
+void *dt_opencl_alloc_device_buffer_with_flags(const int devid,
+                                               const size_t size,
+                                               const int flags);
+
 void dt_opencl_release_mem_object(cl_mem mem);
+
+void *dt_opencl_map_buffer(const int devid,
+                           cl_mem buffer,
+                           const gboolean blocking,
+                           const int flags,
+                           const size_t offset,
+                           const size_t size);
+
+int dt_opencl_unmap_mem_object(const int devid,
+                               cl_mem mem_object,
+                               void *mapped_ptr);
 
 size_t dt_opencl_get_mem_object_size(const cl_mem mem);
 
@@ -570,18 +558,25 @@ void dt_opencl_dump_pipe_pfm(const char* mod,
                              const gboolean input,
                              const char *pipe);
 
-/** check if image size fits into limits given by OpenCL runtime */
-dt_opencl_tilemode_t dt_opencl_image_fits_device(const int devid,
-                                                 const int width,
-                                                 const int height,
-                                                 const int32_t ibpp,
-                                                 const int32_t obpp,
-                                                 const float factor,
-                                                 const float cpu_factor,
-                                                 const size_t overhead,
-                                                 const int overlap);
+void dt_opencl_memory_statistics(int devid,
+                                 const cl_mem mem,
+                                 dt_opencl_memory_t action);
+
+/** check if image size fit into limits given by OpenCL runtime */
+gboolean dt_opencl_image_fits_device(const int devid,
+                                     const size_t width,
+                                     const size_t height,
+                                     const uint32_t bpp,
+                                     const float factor,
+                                     const size_t overhead);
 /** get available memory for the device */
 cl_ulong dt_opencl_get_device_available(const int devid);
+
+/** check tuning settings and available memory for the device */
+void dt_opencl_check_tuning(const int devid);
+
+/** get size of allocatable single buffer */
+cl_ulong dt_opencl_get_device_memalloc(const int devid);
 
 /** round size to a multiple of the value given in the device specifig
  * config parameter for opencl_size_roundup */
@@ -608,17 +603,9 @@ cl_int dt_opencl_local_buffer_opt(const int devid,
 
 /** utility functions handling device specific properties */
 gboolean dt_opencl_avoid_atomics(const int devid);
+void dt_opencl_micro_nap(const int devid);
+gboolean dt_opencl_use_pinned_memory(const int devid);
 gboolean dt_opencl_unified_memory(const int devid);
-
-/** is the device with this canonical name enabled in darktablerc? */
-gboolean dt_opencl_device_conf_enabled(const char *cname);
-/** enable or disable the device in darktablerc, used from the next start */
-void dt_opencl_device_conf_set_enabled(const char *cname, const gboolean enabled);
-/** headroom in MB of a device in use */
-int dt_opencl_get_device_headroom(const int devid);
-/** set, save and apply the headroom in MB of a device in use */
-void dt_opencl_set_device_headroom(const int devid, const int headroom);
-
 unsigned int dt_opencl_tiling_align(const int devid);
 
 G_END_DECLS
@@ -641,7 +628,7 @@ typedef struct dt_opencl_t
 } dt_opencl_t;
 
 static inline void dt_opencl_init(dt_opencl_t *cl,
-                                  const int options,
+                                  const gboolean exclude_opencl,
                                   const gboolean print_statistics)
 {
   cl->inited = FALSE;
@@ -726,7 +713,20 @@ static inline void dt_opencl_update_settings(void)
 {
   return ;
 }
+static inline gboolean dt_opencl_image_fits_device(const int devid,
+                                                   const size_t width,
+                                                   const size_t height,
+                                                   const unsigned bpp,
+                                                   const float factor,
+                                                   const size_t overhead)
+{
+  return FALSE;
+}
 static inline size_t dt_opencl_get_device_available(const int devid)
+{
+  return 0;
+}
+static inline size_t dt_opencl_get_device_memalloc(const int devid)
 {
   return 0;
 }

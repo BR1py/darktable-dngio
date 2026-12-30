@@ -29,8 +29,22 @@
 #include "common/action.h"
 #include "control/settings.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "develop/pixelpipe.h"
 #include "dtgtk/togglebutton.h"
+
+#if defined(__SSE__)
+#include <xmmintrin.h> // needed for _mm_stream_ps
+#else
+#ifdef __cplusplus
+#include <atomic>
+#else
+#include <stdatomic.h>
+#endif
+#endif
 
 G_BEGIN_DECLS
 
@@ -93,7 +107,6 @@ typedef enum dt_iop_flags_t
   IOP_FLAGS_WRITE_RASTER = 1 << 19,      // modules not supporting blending might still advertise a raster mask
   IOP_FLAGS_WRITE_PIPECACHE = 1 << 20,   // enforce pipecache writing
   IOP_FLAGS_WRITE_PIPECACHE_IN = 1 << 21, // makes input cacheline important, also ensure input pipecache writing for OpenCL code
-  IOP_FLAGS_INPUT_SPECIFIC_COPY = 1 << 22, // copy as part of history only between non-raws, or raws of one camera model
 } dt_iop_flags_t;
 
 /** status of a module*/
@@ -228,8 +241,6 @@ typedef struct dt_iop_module_t
           dt_iop_module_t* -> id
       */
       GHashTable *users;
-      /** guards users, see dt_iop_raster_users_lock() */
-      dt_pthread_mutex_t users_lock;
       /** the masks this module has to offer. maps id -> name */
       GHashTable *masks;
     } source;
@@ -250,8 +261,6 @@ typedef struct dt_iop_module_t
   GtkWidget *instance_name;
   /** this is the module mask indicator, inside header */
   GtkWidget *mask_indicator;
-  /** shown in the header while the mask is locked, click to unlock */
-  GtkWidget *mask_lock_indicator;
   /** expander containing the widget and flag to store expanded state */
   GtkWidget *expander;
   gboolean expanded;
@@ -376,14 +385,12 @@ void dt_iop_commit_params(dt_iop_module_t *module,
                           struct dt_dev_pixelpipe_t *pipe,
                           struct dt_dev_pixelpipe_iop_t *piece);
 
-/** make sure that blend_params are in sync with the iop struct.
-   Also watch out for a raster mask source module: if `pipe` is given and that
-   pipe's own source piece has not yet stored a mask for the requested id,
-   invalidates the source's cachelines onward so it re-runs and writes one.
+/** make sure that blend_params are in sync with the iop struct
+   Also watch out for a raster mask source module to get it's first `target`,
+   dt_iop_commit_blend_params() either returns NULL or the source module.
 */
-void dt_iop_commit_blend_params(dt_iop_module_t *module,
-                                const struct dt_develop_blend_params_t *blendop_params,
-                                struct dt_dev_pixelpipe_t *pipe);
+dt_iop_module_t *dt_iop_commit_blend_params(dt_iop_module_t *module,
+                                            const struct dt_develop_blend_params_t *blendop_params);
 /** make sure the raster mask is advertised if available */
 void dt_iop_advertise_rastermask(dt_iop_module_t *module, const int mask_mode);
 /** creates a label widget for the expander, with callback to enable/disable this module. */
@@ -412,11 +419,6 @@ void dt_iop_load_default_params(dt_iop_module_t *module);
 void dt_iop_gui_init(dt_iop_module_t *module);
 /** reloads certain gui/param defaults when the image was switched. */
 void dt_iop_reload_defaults(dt_iop_module_t *module);
-/** resets the params and blend params of `module` to their defaults, as its
-    reset button does: its mask goes, but a locked one stays
-    (dt_develop_blend_keep_locked_mask), and the own shapes of an
-    IOP_FLAGS_NO_MASKS module go whatever the lock */
-void dt_iop_reset_params(dt_iop_module_t *module);
 
 extern const struct dt_action_def_t dt_action_def_iop;
 
@@ -467,10 +469,6 @@ static inline gboolean dt_iop_module_is_finalscale(const dt_iop_module_t *module
   return dt_iop_module_is(module, "finalscale");
 }
 
-/** helpers providing info about specified module roi modify functions */
-gboolean dt_iop_module_modifies_roi_out(const dt_iop_module_t *module);
-gboolean dt_iop_module_modifies_roi_in(const dt_iop_module_t *module);
-
 /** count instances of a module **/
 int dt_iop_count_instances(dt_iop_module_so_t *module);
 /** return preferred module instance for shortcuts **/
@@ -504,22 +502,10 @@ void dt_iop_update_multi_name(dt_iop_module_t *module,
                               const gboolean enable,
                               const gboolean force);
 
-/** guard module->raster_mask.source.users: pipes read it while another pipe's
-    history replay rewrites it. Recursive */
-static inline void dt_iop_raster_users_lock(const dt_iop_module_t *const module)
-  ACQUIRE(&module->raster_mask.source.users_lock)
-{
-  dt_pthread_mutex_lock((dt_pthread_mutex_t *)&module->raster_mask.source.users_lock);
-}
-static inline void dt_iop_raster_users_unlock(const dt_iop_module_t *const module)
-  RELEASE(&module->raster_mask.source.users_lock)
-{
-  dt_pthread_mutex_unlock((dt_pthread_mutex_t *)&module->raster_mask.source.users_lock);
-}
 /** iterates over the users hash table and checks if a specific mask is being used */
 gboolean dt_iop_is_raster_mask_used(const dt_iop_module_t *module, const dt_mask_id_t id);
 /** checks dt_iop_is_raster_mask_used() or writing for exports */
-gboolean dt_iop_is_raster_mask_stored(const struct dt_dev_pixelpipe_iop_t *piece,
+gboolean dt_iop_piece_is_raster_mask_used(const struct dt_dev_pixelpipe_iop_t *piece,
                                           const dt_mask_id_t id);
 
 /** set and clear the rastermasks, check the pixelpipe cache and report */
@@ -557,7 +543,6 @@ gboolean dt_iop_show_hide_header_buttons(dt_iop_module_t *module,
 
 /** add/remove mask indicator to iop module header */
 void dt_iop_add_remove_mask_indicator(dt_iop_module_t *module, gboolean add);
-void dt_iop_add_remove_mask_lock_indicator(dt_iop_module_t *module, const gboolean add);
 
 /** Set the trouble message for the module.  If non-empty, also flag
  ** the module as being in trouble; if empty or NULL, clear the
@@ -568,8 +553,6 @@ void dt_iop_set_module_trouble_message(dt_iop_module_t *module,
                                        const char *const trouble_msg,
                                        const char *const trouble_tooltip,
                                        const char *stderr_message);
-// clear the trouble message
-void dt_iop_clear_module_trouble_message(dt_iop_module_t *const module);
 
 // format modules description going in tooltips
 const char **dt_iop_set_description(dt_iop_module_t *module,
@@ -616,6 +599,98 @@ void dt_iop_gui_changed(dt_action_t *action,
 
 gboolean dt_iop_module_is_skipped(const struct dt_develop_t *dev,
                                   const dt_iop_module_t *module);
+
+// copy the RGB channels of a pixel using nontemporal stores if
+// possible; includes the 'alpha' channel as well if faster due to
+// vectorization, but subsequent code should ignore the value of the
+// alpha unless explicitly set afterwards (since it might not have
+// been copied).  NOTE: nontemporal stores will actually be *slower*
+// if we immediately access the pixel again.  This function should
+// only be used when processing an entire image before doing anything
+// else with the destination buffer.
+static inline void copy_pixel_nontemporal(
+	float *const __restrict__ out,
+        const float *const __restrict__ in)
+{
+#if defined(__SSE__)
+  _mm_stream_ps(out, *((__m128*)in));
+#elif defined(__aarch64__)
+  vst1q_f32(out, *((float32x4_t *)in));
+#elif (__clang__+0 > 7) && (__clang__+0 < 10)
+  for_each_channel(k,aligned(in,out:16)) __builtin_nontemporal_store(in[k],out[k]);
+#else
+  for_each_channel(k,aligned(in,out:16) dt_omp_nontemporal(out)) out[k] = in[k];
+#endif
+}
+
+// after writing data using copy_pixel_nontemporal, it is necessary to
+// ensure that the writes have completed before attempting reads from
+// a different core.  This function produces the required memory
+// fence to ensure proper visibility
+static inline void dt_sfence()
+{
+#if defined(__SSE__)
+  _mm_sfence();
+#else
+  // the following generates an MFENCE instruction on x86/x64.  We
+  // only really need SFENCE, which is less expensive, but none of the
+  // other memory orders generate *any* fence instructions on x64.
+#ifdef __cplusplus
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+#else
+  atomic_thread_fence(memory_order_seq_cst);
+#endif
+#endif
+}
+
+// if the copy_pixel_nontemporal() writes were inside an OpenMP
+// parallel loop, the OpenMP parallelization will have performed a
+// memory fence before resuming single-threaded operation, so a
+// dt_sfence would be superfluous.  But if compiled without OpenMP
+// parallelization, we should play it safe and emit a memory fence.
+// This function should be used right after a parallelized for loop,
+// where it will produce a barrier only if needed.
+#ifdef _OPENMP
+#define dt_omploop_sfence()
+#else
+#define dt_omploop_sfence() dt_sfence()
+#endif
+
+#ifdef __SSE2__
+static inline unsigned int dt_mm_enable_flush_zero()
+{
+  // flush denormals to zero for masking to avoid performance penalty
+  // if there are a lot of zero values in the mask
+  const unsigned int oldMode = _MM_GET_FLUSH_ZERO_MODE();
+  _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+  return oldMode;
+}
+
+static inline void dt_mm_restore_flush_zero(const unsigned int mode)
+{
+  _MM_SET_FLUSH_ZERO_MODE(mode);
+}
+
+#define DT_PREFETCH(addr) _mm_prefetch(addr, _MM_HINT_T2)
+#define PREFETCH_NTA(addr) _mm_prefetch(addr, _MM_HINT_NTA)
+
+#else // no SSE2
+
+#define dt_mm_enable_flush_zero() 0
+#define dt_mm_restore_flush_zero(mode) (void)mode;
+
+#if defined(__GNUC__)
+#define DT_PREFETCH(addr) __builtin_prefetch(addr,1,1)
+#define PREFETCH_NTA(addr) __builtin_prefetch(addr,1,0)
+#else
+#define DT_PREFETCH(addr)
+#define PREFETCH_NTA(addr)
+#endif
+
+// avoid cluttering the scalar codepath with #ifdefs by hiding the dependency on SSE2
+# define _mm_prefetch(where,hint)
+
+#endif /* __SSE2__ */
 
 G_END_DECLS
 

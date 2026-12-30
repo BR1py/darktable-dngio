@@ -15,9 +15,7 @@
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
-
-#include "common/gdk_event_utils.h"
-
+#include <assert.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -52,22 +50,18 @@ DT_MODULE_INTROSPECTION(5, dt_iop_tonecurve_params_t)
 static gboolean dt_iop_tonecurve_draw(GtkWidget *widget,
                                       cairo_t *crf,
                                       dt_iop_module_t *self);
-static void dt_iop_tonecurve_motion_notify(GtkEventControllerMotion *controller,
-                                                 gdouble x,
-                                                 gdouble y,
-                                                 dt_iop_module_t *self);
-static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
-                                           gint n_press,
-                                           gdouble x,
-                                           gdouble y,
+static gboolean dt_iop_tonecurve_motion_notify(GtkWidget *widget,
+                                               GdkEventMotion *event,
+                                               dt_iop_module_t *self);
+static gboolean dt_iop_tonecurve_button_press(GtkWidget *widget,
+                                              GdkEventButton *event,
+                                              dt_iop_module_t *self);
+static gboolean dt_iop_tonecurve_leave_notify(GtkWidget *widget,
+                                              GdkEventCrossing *event,
+                                              dt_iop_module_t *self);
+static gboolean dt_iop_tonecurve_key_press(GtkWidget *widget,
+                                           GdkEventKey *event,
                                            dt_iop_module_t *self);
-static void dt_iop_tonecurve_leave_notify(GtkEventControllerMotion *controller,
-                                           dt_iop_module_t *self);
-static gboolean dt_iop_tonecurve_key_press(GtkEventControllerKey *controller,
-                                            guint keyval,
-                                            guint keycode,
-                                            GdkModifierType state,
-                                            dt_iop_module_t *self);
 
 
 typedef enum tonecurve_channel_t
@@ -413,7 +407,7 @@ void process(dt_iop_module_t *self,
   float *const restrict out = (float*)o;
 
   DT_OMP_FOR()
-  for(size_t k = 0; k < 4*npixels; k += 4)
+  for(int k = 0; k < 4*npixels; k += 4)
   {
     const float L_in = in[k] / 100.0f;
 
@@ -724,12 +718,6 @@ void init_presets(dt_iop_module_so_t *self)
   }
 }
 
-static inline int _tonecurve_nodes(const int nodes)
-{
-  // stored counts index the fixed node arrays, and the last node at nodes - 1
-  return CLAMP(nodes, 1, DT_IOP_TONECURVE_MAXNODES);
-}
-
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
                    dt_dev_pixelpipe_t *pipe,
@@ -754,13 +742,13 @@ void commit_params(dt_iop_module_t *self,
       d->curve[ch] = dt_draw_curve_new(0.0, 1.0, p->tonecurve_type[ch]);
       d->curve_nodes[ch] = p->tonecurve_nodes[ch];
       d->curve_type[ch] = p->tonecurve_type[ch];
-      for(int k = 0; k < _tonecurve_nodes(p->tonecurve_nodes[ch]); k++)
+      for(int k = 0; k < p->tonecurve_nodes[ch]; k++)
         (void)dt_draw_curve_add_point(d->curve[ch],
                                       p->tonecurve[ch][k].x, p->tonecurve[ch][k].y);
     }
     else
     {
-      for(int k = 0; k < _tonecurve_nodes(p->tonecurve_nodes[ch]); k++)
+      for(int k = 0; k < p->tonecurve_nodes[ch]; k++)
         dt_draw_curve_set_point(d->curve[ch], k,
                                 p->tonecurve[ch][k].x, p->tonecurve[ch][k].y);
     }
@@ -806,7 +794,7 @@ void commit_params(dt_iop_module_t *self,
   d->preserve_colors = p->preserve_colors;
 
   // extrapolation for L-curve (right hand side only):
-  const float xm_L = p->tonecurve[ch_L][_tonecurve_nodes(p->tonecurve_nodes[ch_L]) - 1].x;
+  const float xm_L = p->tonecurve[ch_L][p->tonecurve_nodes[ch_L] - 1].x;
   const float x_L[4] = { 0.7f * xm_L, 0.8f * xm_L, 0.9f * xm_L, 1.0f * xm_L };
   const float y_L[4] = { d->table[ch_L][CLAMP((int)(x_L[0] * 0x10000ul), 0, 0xffff)],
                          d->table[ch_L][CLAMP((int)(x_L[1] * 0x10000ul), 0, 0xffff)],
@@ -815,7 +803,7 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_estimate_exp(x_L, y_L, 4, d->unbounded_coeffs_L);
 
   // extrapolation for a-curve right side:
-  const float xm_ar = p->tonecurve[ch_a][_tonecurve_nodes(p->tonecurve_nodes[ch_a]) - 1].x;
+  const float xm_ar = p->tonecurve[ch_a][p->tonecurve_nodes[ch_a] - 1].x;
   const float x_ar[4] = { 0.7f * xm_ar, 0.8f * xm_ar, 0.9f * xm_ar, 1.0f * xm_ar };
   const float y_ar[4] = { d->table[ch_a][CLAMP((int)(x_ar[0] * 0x10000ul), 0, 0xffff)],
                           d->table[ch_a][CLAMP((int)(x_ar[1] * 0x10000ul), 0, 0xffff)],
@@ -833,7 +821,7 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_estimate_exp(x_al, y_al, 4, d->unbounded_coeffs_ab + 3);
 
   // extrapolation for b-curve right side:
-  const float xm_br = p->tonecurve[ch_b][_tonecurve_nodes(p->tonecurve_nodes[ch_b]) - 1].x;
+  const float xm_br = p->tonecurve[ch_b][p->tonecurve_nodes[ch_b] - 1].x;
   const float x_br[4] = { 0.7f * xm_br, 0.8f * xm_br, 0.9f * xm_br, 1.0f * xm_br };
   const float y_br[4] = { d->table[ch_b][CLAMP((int)(x_br[0] * 0x10000ul), 0, 0xffff)],
                           d->table[ch_b][CLAMP((int)(x_br[1] * 0x10000ul), 0, 0xffff)],
@@ -916,10 +904,6 @@ void gui_update(dt_iop_module_t *self)
 {
   dt_iop_tonecurve_gui_data_t *g = self->gui_data;
   dt_iop_tonecurve_params_t *p = self->params;
-
-  // every GUI handler uses the stored count, and adding a node writes through it
-  for(int ch = 0; ch < ch_max; ch++)
-    p->tonecurve_nodes[ch] = _tonecurve_nodes(p->tonecurve_nodes[ch]);
 
   gui_changed(self, g->autoscale_ab, 0);
 
@@ -1173,36 +1157,40 @@ static gboolean _move_point_internal(dt_iop_module_t *self,
 
 #define TONECURVE_DEFAULT_STEP (0.001f)
 
-static void _scrolled(GtkEventControllerScroll *controller,
-                          gdouble dx,
-                          gdouble dy,
+static gboolean _scrolled(GtkWidget *widget,
+                          GdkEventScroll *event,
                           dt_iop_module_t *self)
 {
-  GtkWidget *widget = dt_gui_get_widget(controller);
   dt_iop_tonecurve_params_t *p = self->params;
   dt_iop_tonecurve_gui_data_t *g = self->gui_data;
 
-  if(dy == 0.0) return;
+  if(dt_gui_ignore_scroll(event))
+    return FALSE;
 
   const int ch = g->channel;
   const int autoscale_ab = p->tonecurve_autoscale_ab;
 
   // if autoscale_ab is on: do not modify a and b curves
-  if((autoscale_ab != DT_S_SCALE_MANUAL) && ch != ch_L) return;
+  if((autoscale_ab != DT_S_SCALE_MANUAL) && ch != ch_L)
+    return TRUE;
 
-  if(g->selected < 0) return;
+  if(g->selected < 0)
+    return TRUE;
 
-  dy *= -TONECURVE_DEFAULT_STEP;
-  _move_point_internal(self, widget, 0.0, dy, dt_key_modifier_state());
+  gdouble delta_y;
+  if(dt_gui_get_scroll_delta(event, &delta_y))
+  {
+    delta_y *= -TONECURVE_DEFAULT_STEP;
+    return _move_point_internal(self, widget, 0.0, delta_y, event->state);
+  }
+
+  return TRUE;
 }
 
-static gboolean dt_iop_tonecurve_key_press(GtkEventControllerKey *controller,
-                                                guint keyval,
-                                                guint keycode,
-                                                GdkModifierType state,
-                                                dt_iop_module_t *self)
+static gboolean dt_iop_tonecurve_key_press(GtkWidget *widget,
+                                           GdkEventKey *event,
+                                           dt_iop_module_t *self)
 {
-  GtkWidget *widget = dt_gui_get_widget(controller);
   dt_iop_tonecurve_params_t *p = self->params;
   dt_iop_tonecurve_gui_data_t *g = self->gui_data;
 
@@ -1218,22 +1206,22 @@ static gboolean dt_iop_tonecurve_key_press(GtkEventControllerKey *controller,
   int handled = 0;
   float dx = 0.0f, dy = 0.0f;
 
-  if(keyval == GDK_KEY_Up || keyval == GDK_KEY_KP_Up)
+  if(event->keyval == GDK_KEY_Up || event->keyval == GDK_KEY_KP_Up)
   {
     handled = 1;
     dy = TONECURVE_DEFAULT_STEP;
   }
-  else if(keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down)
+  else if(event->keyval == GDK_KEY_Down || event->keyval == GDK_KEY_KP_Down)
   {
     handled = 1;
     dy = -TONECURVE_DEFAULT_STEP;
   }
-  else if(keyval == GDK_KEY_Right || keyval == GDK_KEY_KP_Right)
+  else if(event->keyval == GDK_KEY_Right || event->keyval == GDK_KEY_KP_Right)
   {
     handled = 1;
     dx = TONECURVE_DEFAULT_STEP;
   }
-  else if(keyval == GDK_KEY_Left || keyval == GDK_KEY_KP_Left)
+  else if(event->keyval == GDK_KEY_Left || event->keyval == GDK_KEY_KP_Left)
   {
     handled = 1;
     dx = -TONECURVE_DEFAULT_STEP;
@@ -1241,7 +1229,7 @@ static gboolean dt_iop_tonecurve_key_press(GtkEventControllerKey *controller,
 
   if(!handled) return FALSE;
 
-  return _move_point_internal(self, widget, dx, dy, dt_key_modifier_state());
+  return _move_point_internal(self, widget, dx, dy, event->state);
 }
 
 #undef TONECURVE_DEFAULT_STEP
@@ -1290,7 +1278,7 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text
     (g->colorpicker,
      _("pick GUI color from image\nctrl+click or right-click to select an area"));
-  dt_action_define_iop(self, NULL, N_("pick color"), g->colorpicker, &dt_action_def_color_picker);
+  dt_action_define_iop(self, NULL, N_("pick color"), g->colorpicker, &dt_action_def_toggle);
 
   dt_gui_box_add(self->widget, dt_gui_hbox(dt_gui_expand(g->channel_tabs), 
                                            dt_gui_align_right(g->colorpicker)));
@@ -1302,19 +1290,21 @@ void gui_init(dt_iop_module_t *self)
   // FIXME: that tooltip goes in the way of the numbers when you hover a node to get a reading
   //gtk_widget_set_tooltip_text(GTK_WIDGET(g->area), _("double click to reset curve"));
 
+  gtk_widget_add_events(GTK_WIDGET(g->area), GDK_POINTER_MOTION_MASK | darktable.gui->scroll_mask
+                                           | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
+                                           | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
   gtk_widget_set_can_focus(GTK_WIDGET(g->area), TRUE);
   g_signal_connect(G_OBJECT(g->area), "draw", G_CALLBACK(dt_iop_tonecurve_draw), self);
-  gtk_widget_add_events(GTK_WIDGET(g->area),
-                        GDK_POINTER_MOTION_MASK | GDK_BUTTON_PRESS_MASK
-                        | GDK_BUTTON_RELEASE_MASK
-                        | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK
-                        | darktable.gui->scroll_mask);
-  dt_gui_connect_click(g->area, dt_iop_tonecurve_button_press, NULL, self);
-  dt_gui_connect_motion(g->area, dt_iop_tonecurve_motion_notify, NULL, dt_iop_tonecurve_leave_notify, self);
-  dt_gui_connect_scroll(g->area, GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES
-                                   | GTK_EVENT_CONTROLLER_SCROLL_DISCRETE,
-                        _scrolled, self);
-  dt_gui_connect_key(g->area, dt_iop_tonecurve_key_press, self);
+  g_signal_connect(G_OBJECT(g->area), "button-press-event",
+                   G_CALLBACK(dt_iop_tonecurve_button_press), self);
+  g_signal_connect(G_OBJECT(g->area), "motion-notify-event",
+                   G_CALLBACK(dt_iop_tonecurve_motion_notify), self);
+  g_signal_connect(G_OBJECT(g->area), "leave-notify-event",
+                   G_CALLBACK(dt_iop_tonecurve_leave_notify), self);
+  g_signal_connect(G_OBJECT(g->area), "scroll-event",
+                   G_CALLBACK(_scrolled), self);
+  g_signal_connect(G_OBJECT(g->area), "key-press-event",
+                   G_CALLBACK(dt_iop_tonecurve_key_press), self);
 
   g->interpolator = dt_bauhaus_combobox_new_interpolation(self);
   gtk_widget_set_tooltip_text
@@ -1353,13 +1343,15 @@ void gui_cleanup(dt_iop_module_t *self)
   dt_draw_curve_destroy(g->minmax_curve[ch_b]);
 }
 
-static void dt_iop_tonecurve_leave_notify(GtkEventControllerMotion *controller,
-                                               dt_iop_module_t *self)
+static gboolean dt_iop_tonecurve_leave_notify(GtkWidget *widget,
+                                              GdkEventCrossing *event,
+                                              dt_iop_module_t *self)
 {
   dt_iop_tonecurve_gui_data_t *g = self->gui_data;
-  if(!(dt_key_modifier_state() & GDK_BUTTON1_MASK))
+  if(!(event->state & GDK_BUTTON1_MASK))
     g->selected = -1;
-  gtk_widget_queue_draw(dt_gui_get_widget(controller));
+  gtk_widget_queue_draw(widget);
+  return FALSE;
 }
 
 static void picker_scale(const float *in, float *out)
@@ -1579,7 +1571,8 @@ static gboolean dt_iop_tonecurve_draw(GtkWidget *widget,
         cairo_save(cr);
         PangoLayout *layout;
         PangoRectangle ink;
-        PangoFontDescription *desc = dt_gui_get_font();
+        PangoFontDescription *desc =
+          pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
         pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
         pango_font_description_set_absolute_size(desc, PANGO_SCALE);
         layout = pango_cairo_create_layout(cr);
@@ -1672,7 +1665,8 @@ static gboolean dt_iop_tonecurve_draw(GtkWidget *widget,
     // draw information about current selected node
     PangoLayout *layout;
     PangoRectangle ink;
-    PangoFontDescription *desc = dt_gui_get_font();
+    PangoFontDescription *desc =
+      pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
     pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
     pango_font_description_set_absolute_size(desc, PANGO_SCALE);
     layout = pango_cairo_create_layout(cr);
@@ -1757,12 +1751,10 @@ static inline int _add_node(dt_iop_tonecurve_node_t *tonecurve,
   return selected;
 }
 
-static void dt_iop_tonecurve_motion_notify(GtkEventControllerMotion *controller,
-                                                  gdouble x,
-                                                  gdouble y,
-                                                  dt_iop_module_t *self)
+static gboolean dt_iop_tonecurve_motion_notify(GtkWidget *widget,
+                                               GdkEventMotion *event,
+                                               dt_iop_module_t *self)
 {
-  GtkWidget *widget = dt_gui_get_widget(controller);
   dt_iop_tonecurve_gui_data_t *g = self->gui_data;
   dt_iop_tonecurve_params_t *p = self->params;
 
@@ -1772,12 +1764,7 @@ static void dt_iop_tonecurve_motion_notify(GtkEventControllerMotion *controller,
   int autoscale_ab = p->tonecurve_autoscale_ab;
 
   // if autoscale_ab is on: do not modify a and b curves
-  if((autoscale_ab != DT_S_SCALE_MANUAL) && ch != ch_L)
-  {
-    if(g->selected >= 0) gtk_widget_grab_focus(widget);
-    gtk_widget_queue_draw(widget);
-    return;
-  }
+  if((autoscale_ab != DT_S_SCALE_MANUAL) && ch != ch_L) goto finally;
 
   const int inset = DT_GUI_CURVE_EDITOR_INSET;
   GtkAllocation allocation;
@@ -1785,15 +1772,15 @@ static void dt_iop_tonecurve_motion_notify(GtkEventControllerMotion *controller,
   int height = allocation.height - 2 * inset, width = allocation.width - 2 * inset;
   double old_m_x = g->mouse_x;
   double old_m_y = g->mouse_y;
-  g->mouse_x = x - inset;
-  g->mouse_y = y - inset;
+  g->mouse_x = event->x - inset;
+  g->mouse_y = event->y - inset;
 
   const float mx = CLAMP(g->mouse_x, 0, width) / width;
   const float my = 1.0f - CLAMP(g->mouse_y, 0, height) / height;
   const float linx = to_lin(mx, g->loglogscale, ch, g->semilog, 0),
               liny = to_lin(my, g->loglogscale, ch, g->semilog, 1);
 
-  if(dt_key_modifier_state() & GDK_BUTTON1_MASK)
+  if(event->state & GDK_BUTTON1_MASK)
   {
     // got a vertex selected:
     if(g->selected >= 0)
@@ -1807,7 +1794,7 @@ static void dt_iop_tonecurve_motion_notify(GtkEventControllerMotion *controller,
                        - to_lin(old_m_x / width - translate_mouse_x, g->loglogscale, ch, g->semilog, 0);
       const float dy = to_lin(1 - g->mouse_y / height - translate_mouse_y, g->loglogscale, ch, g->semilog, 1)
                        - to_lin(1 - old_m_y / height - translate_mouse_y, g->loglogscale, ch, g->semilog, 1);
-      _move_point_internal(self, widget, dx, dy, dt_key_modifier_state());
+      return _move_point_internal(self, widget, dx, dy, event->state);
     }
     else if(nodes < DT_IOP_TONECURVE_MAXNODES && g->selected >= -1)
     {
@@ -1835,17 +1822,16 @@ static void dt_iop_tonecurve_motion_notify(GtkEventControllerMotion *controller,
     }
     g->selected = nearest;
   }
+finally:
   if(g->selected >= 0) gtk_widget_grab_focus(widget);
   gtk_widget_queue_draw(widget);
+  return TRUE;
 }
 
-static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
-                                               gint n_press,
-                                               gdouble x,
-                                               gdouble y,
-                                               dt_iop_module_t *self)
+static gboolean dt_iop_tonecurve_button_press(GtkWidget *widget,
+                                              GdkEventButton *event,
+                                              dt_iop_module_t *self)
 {
-  GtkWidget *widget = dt_gui_get_widget(gesture);
   dt_iop_tonecurve_params_t *p = self->params;
   const dt_iop_tonecurve_params_t *const d = self->default_params;
   dt_iop_tonecurve_gui_data_t *g = self->gui_data;
@@ -1855,10 +1841,10 @@ static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
   int nodes = p->tonecurve_nodes[ch];
   dt_iop_tonecurve_node_t *tonecurve = p->tonecurve[ch];
 
-  if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_PRIMARY)
+  if(event->button == GDK_BUTTON_PRIMARY)
   {
-    if(n_press >= 1
-       && dt_modifier_is(dt_key_modifier_state(), GDK_CONTROL_MASK)
+    if(event->type == GDK_BUTTON_PRESS
+       && dt_modifier_is(event->state, GDK_CONTROL_MASK)
        && nodes < DT_IOP_TONECURVE_MAXNODES
        && g->selected == -1)
     {
@@ -1868,8 +1854,8 @@ static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
       GtkAllocation allocation;
       gtk_widget_get_allocation(widget, &allocation);
       int width = allocation.width - 2 * inset;
-      g->mouse_x = x - inset;
-      g->mouse_y = y - inset;
+      g->mouse_x = event->x - inset;
+      g->mouse_y = event->y - inset;
 
       const float mx = CLAMP(g->mouse_x, 0, width) / (float)width;
       const float linx = to_lin(mx, g->loglogscale, ch, g->semilog, 0);
@@ -1896,12 +1882,12 @@ static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
            (selected < nodes && tonecurve[selected].x - linx <= 0.025)))
       {
         // evaluate the curve at the current x position
-        const float curve_y = dt_draw_curve_calc_value(g->minmax_curve[ch], linx);
+        const float y = dt_draw_curve_calc_value(g->minmax_curve[ch], linx);
 
-        if(curve_y >= 0.0 && curve_y <= 1.0) // never add something outside the viewport, you couldn't change it afterwards
+        if(y >= 0.0 && y <= 1.0) // never add something outside the viewport, you couldn't change it afterwards
         {
           // create a new node
-          selected = _add_node(tonecurve, &p->tonecurve_nodes[ch], linx, curve_y);
+          selected = _add_node(tonecurve, &p->tonecurve_nodes[ch], linx, y);
 
           // maybe set the new one as being selected
           float min = .04f;
@@ -1909,7 +1895,7 @@ static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
           for(int k = 0; k < nodes; k++)
           {
             float other_y = to_log(tonecurve[k].y, g->loglogscale, ch, g->semilog, 1);
-            float dist = (curve_y - other_y) * (curve_y - other_y);
+            float dist = (y - other_y) * (y - other_y);
             if(dist < min) g->selected = selected;
           }
 
@@ -1917,9 +1903,9 @@ static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
           gtk_widget_queue_draw(GTK_WIDGET(g->area));
         }
       }
-
+      return TRUE;
     }
-    else if(n_press >= 2)
+    else if(event->type == GDK_2BUTTON_PRESS)
     {
       // reset current curve
       // if autoscale_ab is on: allow only reset of L curve
@@ -1948,23 +1934,18 @@ static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
           gtk_widget_queue_draw(GTK_WIDGET(g->area));
         }
       }
-
+      return TRUE;
     }
   }
-  else if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_SECONDARY && g->selected >= 0)
+  else if(event->button == GDK_BUTTON_SECONDARY && g->selected >= 0)
   {
-    // consume the event so it does not bubble to the module body's
-    // right-click handler (which opens the presets menu); the pre-migration
-    // button-press handler returned TRUE here
-    dt_gui_claim(gesture);
-
     if(g->selected == 0 || g->selected == nodes - 1)
     {
       float reset_value = g->selected == 0 ? 0 : 1;
       tonecurve[g->selected].y = tonecurve[g->selected].x = reset_value;
       gtk_widget_queue_draw(GTK_WIDGET(g->area));
       dt_dev_add_history_item_target(darktable.develop, self, TRUE, widget + ch);
-      return; // an endpoint reset must not fall through into node removal
+      return TRUE;
     }
 
     for(int k = g->selected; k < nodes - 1; k++)
@@ -1977,7 +1958,9 @@ static void dt_iop_tonecurve_button_press(GtkGestureSingle *gesture,
     p->tonecurve_nodes[ch]--;
     gtk_widget_queue_draw(GTK_WIDGET(g->area));
     dt_dev_add_history_item_target(darktable.develop, self, TRUE, widget + ch);
+    return TRUE;
   }
+  return FALSE;
 }
 
 // clang-format off

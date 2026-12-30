@@ -32,6 +32,7 @@ struct dt_nlmeans_param_t
   int decimate;         // set to 1 to search only half the patches in the neighborhood (default = 0)
   const float* const norm; // array of four per-channel weight factors
   dt_dev_pixelpipe_type_t pipetype;
+  int kernel_init;	// CL: initialization (runs once)
   int kernel_dist;	// CL: compute channel-normed squared pixel differences (runs for each patch)
   int kernel_horiz;	// CL: horizontal sum (runs for each patch)
   int kernel_vert;	// CL: vertical sum (runs for each patch)
@@ -42,9 +43,6 @@ typedef struct dt_nlmeans_param_t dt_nlmeans_param_t;
 void nlmeans_denoise(const float *const inbuf, float *const outbuf,
                      const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out,
                      const dt_nlmeans_param_t *const params);
-
-// width of the mirrored border that every search offset and patch fits into
-int nlmeans_border(const dt_nlmeans_param_t *const params);
 
 #ifdef HAVE_OPENCL
 int nlmeans_denoise_cl(const dt_nlmeans_param_t *const params, const int devid,

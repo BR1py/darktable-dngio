@@ -19,7 +19,6 @@
 #include "bauhaus/bauhaus.h"
 #include "common/debug.h"
 #include "common/imagebuf.h"
-#include "common/ras2vect.h"
 #include "common/undo.h"
 #include "control/conf.h"
 #include "control/control.h"
@@ -27,68 +26,7 @@
 #include "develop/imageop.h"
 #include "develop/masks.h"
 #include "develop/openmp_maths.h"
-
 #include <assert.h>
-
-// Per-form grow/shrink state. Every grow/shrink (whether from the scroll wheel
-// or the mask-manager slider) is a morph of one fixed `baseline` (the shape when
-// resizing started) by a signed offset in image pixels. Since the morph is lossy
-// and expensive, each computed result is cached keyed by that offset, so
-// re-visiting an offset — scrolling back and forth, or returning the slider to a
-// previous value — restores the exact prior shape with no recomputation and no
-// information loss. `offset_px` is the offset currently applied to the baseline.
-typedef struct
-{
-  GList *baseline;     // deep copy of the original points (offset 0); owns its data
-  GHashTable *results; // key: quantized signed offset px → GList* (deep copy)
-  float offset_px;     // signed offset currently applied to the baseline
-  guint settings;      // the tracing settings the cached results were made with
-} _resize_state_t;
-
-// Cache key quantization: 1/16 image-pixel buckets (offsets are integer px or a
-// percentage of a fixed baseline, so this never collides distinct requests).
-#define RESIZE_KEY_Q 16.0f
-
-// Accessed only from GUI-thread scroll/button/slider events — no mutex needed.
-static GHashTable *_resize_states = NULL;
-
-// Polygon area centroid (shoelace) of `n` points stored with the given stride
-// (number of floats between consecutive points; 2 for a packed x,y array). The
-// area centroid is rotation-invariant (rotating the shape about it leaves it
-// fixed), which is exactly what the clone/heal source rotation needs: a
-// bounding-box center would shift every time the shape is re-rotated and make
-// the source drift. Falls back to the arithmetic mean for a degenerate
-// (near-zero-area) polygon.
-static void _path_centroid(const float *const pts,
-                           const int n,
-                           const int stride,
-                           float *const ox,
-                           float *const oy)
-{
-  double a = 0.0, cx = 0.0, cy = 0.0, mx = 0.0, my = 0.0;
-  for(int i = 0; i < n; i++)
-  {
-    const int j = (i + 1) % n;
-    const double xi = pts[i * stride], yi = pts[i * stride + 1];
-    const double xj = pts[j * stride], yj = pts[j * stride + 1];
-    const double cr = xi * yj - xj * yi;
-    a += cr;
-    cx += (xi + xj) * cr;
-    cy += (yi + yj) * cr;
-    mx += xi;
-    my += yi;
-  }
-  if(fabs(a) > 1e-9)
-  {
-    *ox = (float)(cx / (3.0 * a));
-    *oy = (float)(cy / (3.0 * a));
-  }
-  else if(n > 0)
-  {
-    *ox = (float)(mx / n);
-    *oy = (float)(my / n);
-  }
-}
 
 static void _path_bounding_box_raw(const float *const points,
                                    const float *border,
@@ -134,29 +72,33 @@ static void _path_get_XY(const float p0x,
 }
 
 /**
- * Get the point of the path at pos t [0,1] AND the corresponding border point
+ * Get the point of the path at pos t [0,1]  AND the corresponding border point
  *
- * The border point is rad units away in the perpendicular direction. The
- * tangent used to derive that perpendicular comes from either the smoothed
- * per-corner tangent field (dense masks) or a finite-difference sample of
- * the curve (sparse masks) — see the body for the switch.
+ * The border point is rad units away in the perpendicular direction.
  *
- * @param seg_start segment start data, 7 floats:
- *                  [0..1] corner XY, [2..3] outgoing ctrl XY,
- *                  [4] signed border radius,
- *                  [5..6] smoothed unit tangent (0,0 if unset or rejected)
- * @param seg_end   segment end data, same layout (with incoming ctrl at [2..3])
- * @param t         position on the segment, between 0 and 1
- * @param rad       border radius at t (interpolated from the two endpoint radii)
- * @param xc        out: x coordinate of the point on the path
- * @param yc        out: y coordinate of the point on the path
- * @param xb        out: x coordinate of the point on the border
- *                  (DT_INVALID_COORDINATE if degenerate)
- * @param yb        out: y coordinate of the point on the border
- *                  (DT_INVALID_COORDINATE if degenerate)
+ * @param p0x x coordinate of the first bezier point
+ * @param p0y y coordinate of the first bezier point
+ * @param p1x x coordinate of the second bezier point
+ * @param p1y y coordinate of the second bezier point
+ * @param p2x x coordinate of the third bezier point
+ * @param p2y y coordinate of the third bezier point
+ * @param p3x x coordinate of the fourth bezier point
+ * @param p3y y coordinate of the fourth bezier point
+ * @param t position on the path, between 0 and 1
+ * @param rad radius of the border at t
+ * @param xc x coordinate of the point on the path
+ * @param yc y coordinate of the point on the path
+ * @param xb x coordinate of the point on the border
+ * @param yb y coordinate of the point on the border
  */
-static void _path_border_get_XY(const float *seg_start,
-                                const float *seg_end,
+static void _path_border_get_XY(const float p0x,
+                                const float p0y,
+                                const float p1x,
+                                const float p1y,
+                                const float p2x,
+                                const float p2y,
+                                const float p3x,
+                                const float p3y,
                                 const float t,
                                 const float rad,
                                 float *xc,
@@ -164,85 +106,46 @@ static void _path_border_get_XY(const float *seg_start,
                                 float *xb,
                                 float *yb)
 {
-  const float p0x = seg_start[0], p0y = seg_start[1];
-  const float p1x = seg_start[2], p1y = seg_start[3];
-  const float p2x = seg_end[2],   p2y = seg_end[3];
-  const float p3x = seg_end[0],   p3y = seg_end[1];
-
+  // we use double precision math here to avoid rounding issues in
+  // paths with sharp corners we get the point
   _path_get_XY(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, t, xc, yc);
 
-  double dx, dy;
-  const gboolean have_smoothed = (seg_start[5] != 0.0f || seg_start[6] != 0.0f)
-                              && (seg_end[5]   != 0.0f || seg_end[6]   != 0.0f);
-  if(have_smoothed)
+  // now we get derivative points
+  const double ti = 1.0 - (double)t;
+
+  const double t_t = (double)t * t;
+  const double ti_ti = ti * ti;
+  const double t_ti = t * ti;
+
+  const double a = 3.0 * ti_ti;
+  const double b = 3.0 * (ti_ti - 2.0 * t_ti);
+  const double c = 3.0 * (2.0 * t_ti - t_t);
+  const double d = 3.0 * t_t;
+
+  double dx = -p0x * a + p1x * b + p2x * c + p3x * d;
+  double dy = -p0y * a + p1y * b + p2y * c + p3y * d;
+
+  // ctrl coincides with corner (common in potrace output): fall back to
+  // a finite-difference sample of the curve for a valid tangent direction
+  if(dx == 0 && dy == 0)
   {
-    // slerp between smoothed per-corner tangents. keeps the vector on
-    // the unit circle so the border doesn't drift mid-segment
-    const double ax = (double)seg_start[5], ay = (double)seg_start[6];
-    const double bx = (double)seg_end[5],   by = (double)seg_end[6];
-    double dot = ax * bx + ay * by;
-    if(dot > 1.0) dot = 1.0;
-    else if(dot < -1.0) dot = -1.0;
-    const double theta = acos(dot);
-    const double sin_theta = sin(theta);
-    if(sin_theta < 1e-6)
+    const double dt = 0.1;
+    float xc2, yc2;
+    if((double)t + dt <= 1.0)
     {
-      const double ti = 1.0 - (double)t;
-      dx = ti * ax + (double)t * bx;
-      dy = ti * ay + (double)t * by;
+      _path_get_XY(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, t + (float)dt, &xc2, &yc2);
+      dx = (double)xc2 - (double)*xc;
+      dy = (double)yc2 - (double)*yc;
     }
     else
     {
-      const double wa = sin((1.0 - (double)t) * theta) / sin_theta;
-      const double wb = sin((double)t * theta) / sin_theta;
-      dx = wa * ax + wb * bx;
-      dy = wa * ay + wb * by;
-    }
-  }
-  else if(p0x == p1x && p0y == p1y && p1x == p2x && p1y == p2y && p2x == p3x && p2y == p3y)
-  {
-    // a segment of zero length, as between two sharp nodes on one spot,
-    // has no direction: one computed from it is rounding noise
-    dx = dy = 0.0;
-  }
-  else
-  {
-    // derivative in double precision to survive rounding on sharp corners
-    const double ti = 1.0 - (double)t;
-
-    const double t_t = (double)t * t;
-    const double ti_ti = ti * ti;
-    const double t_ti = t * ti;
-
-    const double a = 3.0 * ti_ti;
-    const double b = 3.0 * (ti_ti - 2.0 * t_ti);
-    const double c = 3.0 * (2.0 * t_ti - t_t);
-    const double d = 3.0 * t_t;
-
-    dx = -p0x * a + p1x * b + p2x * c + p3x * d;
-    dy = -p0y * a + p1y * b + p2y * c + p3y * d;
-
-    // ctrl coincides with corner (common in potrace output): fall back
-    // to a finite-difference sample of the curve for a valid tangent
-    if(dx == 0 && dy == 0)
-    {
-      const double dt = 0.1;
-      float xc2, yc2;
-      if((double)t + dt <= 1.0)
-      {
-        _path_get_XY(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, t + (float)dt, &xc2, &yc2);
-        dx = (double)xc2 - (double)*xc;
-        dy = (double)yc2 - (double)*yc;
-      }
-      else
-      {
-        _path_get_XY(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, t - (float)dt, &xc2, &yc2);
-        dx = (double)*xc - (double)xc2;
-        dy = (double)*yc - (double)yc2;
-      }
+      _path_get_XY(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, t - (float)dt, &xc2, &yc2);
+      dx = (double)*xc - (double)xc2;
+      dy = (double)*yc - (double)yc2;
     }
   }
 
+  // so we can have the resulting point
   if(dx == 0 && dy == 0)
   {
     *xb = DT_INVALID_COORDINATE;
@@ -481,7 +384,6 @@ void _set_ctrl_symmetric(const float x_ref,
  * @param[in] ctrl_scale the distance ratio to preserve, if required by the edit mode
  * @param[in] aspect_ratio the aspect ratio of the image
  */
-static
 void _update_bezier_ctrl_points(dt_masks_point_path_t* point,
                                 const float new_x,
                                 const float new_y,
@@ -592,34 +494,20 @@ static void _path_init_ctrl_points(dt_masks_form_t *form)
       dt_masks_point_path_t *point5 = pt5->data;
 
       float bx1 = 0.0f, by1 = 0.0f, bx2 = 0.0f, by2 = 0.0f;
-      _path_catmull_to_bezier(point1->corner[0],
-                              point1->corner[1],
-                              point2->corner[0],
-                              point2->corner[1],
-                              point3->corner[0],
-                              point3->corner[1],
-                              point4->corner[0],
-                              point4->corner[1],
-                              &bx1,
-                              &by1,
-                              &bx2,
-                              &by2);
+      _path_catmull_to_bezier(point1->corner[0], point1->corner[1],
+                              point2->corner[0], point2->corner[1],
+                              point3->corner[0], point3->corner[1],
+                              point4->corner[0], point4->corner[1],
+                              &bx1, &by1, &bx2, &by2);
       if(point2->ctrl2[0] == -1.0) point2->ctrl2[0] = bx1;
       if(point2->ctrl2[1] == -1.0) point2->ctrl2[1] = by1;
       point3->ctrl1[0] = bx2;
       point3->ctrl1[1] = by2;
-      _path_catmull_to_bezier(point2->corner[0],
-                              point2->corner[1],
-                              point3->corner[0],
-                              point3->corner[1],
-                              point4->corner[0],
-                              point4->corner[1],
-                              point5->corner[0],
-                              point5->corner[1],
-                              &bx1,
-                              &by1,
-                              &bx2,
-                              &by2);
+      _path_catmull_to_bezier(point2->corner[0], point2->corner[1],
+                              point3->corner[0], point3->corner[1],
+                              point4->corner[0], point4->corner[1],
+                              point5->corner[0], point5->corner[1],
+                              &bx1, &by1, &bx2, &by2);
       if(point4->ctrl1[0] == -1.0) point4->ctrl1[0] = bx2;
       if(point4->ctrl1[1] == -1.0) point4->ctrl1[1] = by2;
       point3->ctrl2[0] = bx1;
@@ -727,8 +615,6 @@ static int _path_fill_gaps(const int lastx,
  * @param fill_seg_indexes store the indexes of the points
  *                         added to the dynbufs
  * @param clockwise whether to turn clockwise or anti-clockwise
- * @param dense enables dense-mask guards: sweep the shorter way and
- *              skip < ~6 deg arcs
  */
 static void _path_points_fill_border_gaps(float *cmax,
                                           float *bmin,
@@ -736,8 +622,7 @@ static void _path_points_fill_border_gaps(float *cmax,
                                           dt_masks_dynbuf_t *dpoints,
                                           dt_masks_dynbuf_t *dborder,
                                           dt_masks_intbuf_t *fill_seg_indexes,
-                                          const gboolean clockwise,
-                                          const gboolean dense)
+                                          const gboolean clockwise)
 {
   // Degenerate geometry (e.g. a freshly-added node whose control points
   // coincide with its corner) can leave a border or center point unset
@@ -756,22 +641,14 @@ static void _path_points_fill_border_gaps(float *cmax,
 
   if(a1 == a2) return;
 
-  if(dense)
+  // we have to be sure that we turn in the correct direction
+  if(a2 < a1 && clockwise)
   {
-    // dense: sweep the shorter way and skip < ~6 deg arcs. avoids
-    // phantom near-2*pi wraps at corners where local geometry disagrees
-    // with the global winding, plus per-node noise bumps
-    if(a2 - a1 > M_PI)
-      a1 += 2.0 * M_PI;
-    else if(a1 - a2 > M_PI)
-      a2 += 2.0 * M_PI;
-    if(fabs(a2 - a1) < 0.1) return;
+    a2 += 2.0 * M_PI;
   }
-  else
+  if(a2 > a1 && !clockwise)
   {
-    // sparse: original clockwise-based logic; keeps concave features
-    if(a2 < a1 && clockwise) a2 += 2.0 * M_PI;
-    if(a2 > a1 && !clockwise) a1 += 2.0 * M_PI;
+    a1 += 2.0 * M_PI;
   }
 
   // we determine start and end radius too
@@ -795,7 +672,7 @@ static void _path_points_fill_border_gaps(float *cmax,
 
   // remember the indexes of the points we add
   const int start_pt_index = dt_masks_dynbuf_position(dpoints)/2;
-  dt_masks_intbuf_add_2(fill_seg_indexes, start_pt_index, start_pt_index + 2*(l-1));
+  dt_masks_intbuf_add2(fill_seg_indexes, start_pt_index, start_pt_index + 2*(l-1));
 
   // allocate entries in the dynbufs
   float *dpoints_ptr = dt_masks_dynbuf_reserve_n(dpoints, 2*(l-1));
@@ -847,14 +724,14 @@ static void _path_points_recurs(float *p1,
   //         that is offset from the bezier curve can make strange bends.
   if(path_min[0] == DT_INVALID_COORDINATE)
   {
-    _path_border_get_XY(p1, p2, tmin,
+    _path_border_get_XY(p1[0], p1[1], p1[2], p1[3], p2[2], p2[3], p2[0], p2[1], tmin,
                         _smoothstep(p1[4], p2[4], tmin),
                         path_min, path_min + 1,
                         border_min, border_min + 1);
   }
   if(path_max[0] == DT_INVALID_COORDINATE)
   {
-    _path_border_get_XY(p1, p2, tmax,
+    _path_border_get_XY(p1[0], p1[1], p1[2], p1[3], p2[2], p2[3], p2[0], p2[1], tmax,
                         _smoothstep(p1[4], p2[4], tmax),
                         path_max, path_max + 1,
                         border_max, border_max + 1);
@@ -1155,15 +1032,6 @@ static int _path_find_self_intersection(dt_masks_dynbuf_t *inter,
   const int border_first = _nb_wctrl_points(nb_corners); // index of the first non-control point
   const int nb_border_p = border_len - border_first;     // number of bp without control points
 
-  // an invalid sample takes the place of the one before it, which for
-  // the first sample is the last valid one
-  int last_valid = border_len - 1;
-  while(last_valid >= border_first
-        && (border[last_valid * 2] == DT_INVALID_COORDINATE
-            || border[last_valid * 2 + 1] == DT_INVALID_COORDINATE))
-    last_valid--;
-  if(last_valid < border_first) return 0;
-
   // we search extrema of the shape in x and y
   int xmin = INT_MAX, xmax = INT_MIN, ymin = INT_MAX, ymax = INT_MIN;
   int posextr[4] = { -1 }; // xmin,xmax,ymin,ymax
@@ -1171,9 +1039,8 @@ static int _path_find_self_intersection(dt_masks_dynbuf_t *inter,
   {
     if((border[i * 2] == DT_INVALID_COORDINATE) || (border[i * 2 + 1] == DT_INVALID_COORDINATE))
     {
-      const int src = i > border_first ? i - 1 : last_valid;
-      border[i * 2] = border[src * 2];
-      border[i * 2 + 1] = border[src * 2 + 1];
+      border[i * 2] = border[i * 2 - 2];
+      border[i * 2 + 1] = border[i * 2 - 1];
     }
     if(xmin > border[i * 2])
     {
@@ -1237,10 +1104,8 @@ static int _path_find_self_intersection(dt_masks_dynbuf_t *inter,
   // border[border_first] because it may be in a self-intersected
   // section so we choose a point where we are sure there's no intersection:
   // one from border shape extrema (here x_max).
-  // the border is closed: the last sample comes before the first one
-  const int prev = posextr[1] > border_first ? posextr[1] - 1 : border_len - 1;
-  int lastx = border[prev * 2];
-  int lasty = border[prev * 2 + 1];
+  int lastx = border[(posextr[1] - 1) * 2];
+  int lasty = border[(posextr[1] - 1) * 2 + 1];
 
   for(int ii = border_first; ii < border_len; ii++)
   {
@@ -1262,14 +1127,12 @@ static int _path_find_self_intersection(dt_masks_dynbuf_t *inter,
       const int xx = (dt_masks_dynbuf_buffer(extra))[j * 2];
       const int yy = (dt_masks_dynbuf_buffer(extra))[j * 2 + 1];
 
-      // check x and y: the pixel index alone can wrap into another row
-      if(xx < xmin || xx >= xmax || yy < ymin || yy >= ymax)
+      const int pixel = (yy - ymin) * wb + (xx - xmin);
+      if(pixel < 0 || pixel > ss)
       {
-        dt_masks_dynbuf_free(extra);
         dt_free_align(binter);
         return 0;
       }
-      const int pixel = (yy - ymin) * wb + (xx - xmin);
       if((xx == lastx && yy == lasty))
       {
         // we haven't move from last pixel.
@@ -1435,7 +1298,7 @@ static int _path_find_self_intersection(dt_masks_dynbuf_t *inter,
 /** this take care of gaps and self-intersection and iop distortions */
 static int _path_get_pts_border(dt_develop_t *dev,
                                 dt_masks_form_t *form,
-                                const int iop_order,
+                                const double iop_order,
                                 const int transf_direction,
                                 dt_dev_pixelpipe_t *pipe,
                                 float **points,
@@ -1512,72 +1375,7 @@ static int _path_get_pts_border(dt_develop_t *dev,
     dt_masks_dynbuf_add_zeros(dborder, 6 * nb);  // need six zeros for each border point
   }
 
-  // smoothed unit tangent per corner (chord across +/- N neighbours),
-  // consumed by _path_border_get_XY. decouples the feather from local
-  // per-node tangent noise on dense (AI-generated) paths. sparse masks
-  // skip it to preserve manual geometry
-  float *smoothed_tangents = NULL;
-  if(nb >= 30)
-  {
-    smoothed_tangents = dt_alloc_align_float(2 * nb);
-    if(smoothed_tangents)
-    {
-      float *corner_xy = dt_alloc_align_float(2 * nb);
-      if(corner_xy)
-      {
-        int i = 0;
-        for(const GList *l = form->points; l; l = g_list_next(l), i++)
-        {
-          const dt_masks_point_path_t *pt = l->data;
-          corner_xy[i * 2]     = pt->corner[0] * wd - dx;
-          corner_xy[i * 2 + 1] = pt->corner[1] * ht - dy;
-        }
-        const int N = MAX(1, (int)nb / 40);
-        for(int k = 0; k < (int)nb; k++)
-        {
-          const int kp = (k - N + (int)nb) % (int)nb;
-          const int kn = (k + N) % (int)nb;
-          const float tx = corner_xy[kn * 2]     - corner_xy[kp * 2];
-          const float ty = corner_xy[kn * 2 + 1] - corner_xy[kp * 2 + 1];
-          const float len = dt_fast_hypotf(tx, ty);
-
-          // the wide chord is only a valid tangent while it still points the
-          // way the path locally runs. Across a spike or notch narrower than
-          // 2N corners it spans the whole feature instead, and its normal
-          // then falls on the inside of one flank, dragging the border into
-          // the shape. Compare it with the immediate chord and drop it there;
-          // the segment falls back to the exact derivative in
-          // _path_border_get_XY, which is what happened before smoothing.
-          const int kp1 = (k - 1 + (int)nb) % (int)nb;
-          const int kn1 = (k + 1) % (int)nb;
-          const float lx = corner_xy[kn1 * 2]     - corner_xy[kp1 * 2];
-          const float ly = corner_xy[kn1 * 2 + 1] - corner_xy[kp1 * 2 + 1];
-          const float llen = dt_fast_hypotf(lx, ly);
-          const gboolean agrees = len > 0.0f && llen > 0.0f
-            && (tx * lx + ty * ly) / (len * llen) >= 0.5f;  // within ~60 degrees
-
-          if(agrees)
-          {
-            smoothed_tangents[k * 2]     = tx / len;
-            smoothed_tangents[k * 2 + 1] = ty / len;
-          }
-          else
-          {
-            smoothed_tangents[k * 2]     = 0.0f;
-            smoothed_tangents[k * 2 + 1] = 0.0f;
-          }
-        }
-        dt_free_align(corner_xy);
-      }
-      else
-      {
-        dt_free_align(smoothed_tangents);
-        smoothed_tangents = NULL;
-      }
-    }
-  }
-
-  float *border_init = dt_calloc_align_float((size_t)6 * nb);
+  float *border_init = dt_alloc_align_float((size_t)6 * nb);
   int cw = _path_is_clockwise(form);
   if(cw == 0) cw = -1;
 
@@ -1598,37 +1396,26 @@ static int _path_get_pts_border(dt_develop_t *dev,
     dt_masks_point_path_t *point1 = form_points->data;
     dt_masks_point_path_t *point2 = pt2->data;
     dt_masks_point_path_t *point3 = pt3->data;
-    const int k1 = k;
-    const int k2 = (k + 1) % (int)nb;
-    const int k3 = (k + 2) % (int)nb;
-    float p1[7] = { point1->corner[0] * wd - dx,
+    float p1[5] = { point1->corner[0] * wd - dx,
                     point1->corner[1] * ht - dy,
                     point1->ctrl2[0] * wd - dx,
                     point1->ctrl2[1] * ht - dy,
-                    cw * point1->border[1] * MIN(wd, ht),
-                    smoothed_tangents ? smoothed_tangents[k1 * 2]     : 0.0f,
-                    smoothed_tangents ? smoothed_tangents[k1 * 2 + 1] : 0.0f };
-    float p2[7] = { point2->corner[0] * wd - dx,
+                    cw * point1->border[1] * MIN(wd, ht) };
+    float p2[5] = { point2->corner[0] * wd - dx,
                     point2->corner[1] * ht - dy,
                     point2->ctrl1[0] * wd - dx,
                     point2->ctrl1[1] * ht - dy,
-                    cw * point2->border[0] * MIN(wd, ht),
-                    smoothed_tangents ? smoothed_tangents[k2 * 2]     : 0.0f,
-                    smoothed_tangents ? smoothed_tangents[k2 * 2 + 1] : 0.0f };
-    float p3[7] = { point2->corner[0] * wd - dx,
+                    cw * point2->border[0] * MIN(wd, ht) };
+    float p3[5] = { point2->corner[0] * wd - dx,
                     point2->corner[1] * ht - dy,
                     point2->ctrl2[0] * wd - dx,
                     point2->ctrl2[1] * ht - dy,
-                    cw * point2->border[1] * MIN(wd, ht),
-                    smoothed_tangents ? smoothed_tangents[k2 * 2]     : 0.0f,
-                    smoothed_tangents ? smoothed_tangents[k2 * 2 + 1] : 0.0f };
-    float p4[7] = { point3->corner[0] * wd - dx,
+                    cw * point2->border[1] * MIN(wd, ht) };
+    float p4[5] = { point3->corner[0] * wd - dx,
                     point3->corner[1] * ht - dy,
                     point3->ctrl1[0] * wd - dx,
                     point3->ctrl1[1] * ht - dy,
-                    cw * point3->border[0] * MIN(wd, ht),
-                    smoothed_tangents ? smoothed_tangents[k3 * 2]     : 0.0f,
-                    smoothed_tangents ? smoothed_tangents[k3 * 2 + 1] : 0.0f };
+                    cw * point3->border[0] * MIN(wd, ht) };
 
     // advance form_points for next iteration so that it tracks the
     // kth element of form->points
@@ -1663,20 +1450,8 @@ static int _path_get_pts_border(dt_develop_t *dev,
       {
         if(dt_masks_dynbuf_get(dborder, - 2) == DT_INVALID_COORDINATE)
         {
-          if(dt_masks_dynbuf_position(dborder) >= 6 * nb + 4)
-          {
-            dt_masks_dynbuf_set(dborder, -2, dt_masks_dynbuf_get(dborder, -4));
-            dt_masks_dynbuf_set(dborder, -1, dt_masks_dynbuf_get(dborder, -3));
-          }
-          else
-          {
-            // the node header, not a sample, precedes the first segment's
-            // only sample: use where the next segment's border starts
-            float next_c[2], next_b[2];
-            _path_border_get_XY(p3, p4, 0.00001f, p3[4], next_c, next_c + 1, next_b, next_b + 1);
-            dt_masks_dynbuf_set(dborder, -2, next_b[0]);
-            dt_masks_dynbuf_set(dborder, -1, next_b[1]);
-          }
+          dt_masks_dynbuf_set(dborder, -2, dt_masks_dynbuf_get(dborder, -4));
+          dt_masks_dynbuf_set(dborder, -1, dt_masks_dynbuf_get(dborder, -3));
         }
         rb[0] = dt_masks_dynbuf_get(dborder, -2);
         rb[1] = dt_masks_dynbuf_get(dborder, -1);
@@ -1697,25 +1472,12 @@ static int _path_get_pts_border(dt_develop_t *dev,
       // result in bmax[0] NOT being set to DT_INVALID_COORDINATE when
       // t=0 and the two points in p3 are identical (as is the case on
       // a control node set to sharp corner)
-      _path_border_get_XY(p3, p4, 0.00001f, p3[4], cmin, cmin + 1, bmax, bmax + 1);
+      _path_border_get_XY(p3[0], p3[1], p3[2], p3[3], p4[2], p4[3], p4[0], p4[1],
+                          0.00001f, p3[4], cmin, cmin + 1, bmax, bmax + 1);
       if(bmax[0] == DT_INVALID_COORDINATE)
       {
-        _path_border_get_XY(p3, p4, 0.00001f, p3[4], cmin, cmin + 1, bmax, bmax + 1);
-      }
-      // the last segment closes on the border's first valid sample,
-      // which is past the first segment when that one has zero length
-      if(bmax[0] == DT_INVALID_COORDINATE && k == nb - 1)
-      {
-        const float *const db = dt_masks_dynbuf_buffer(dborder);
-        for(size_t i = 6 * nb; i < dt_masks_dynbuf_position(dborder); i += 2)
-        {
-          if(db[i] != DT_INVALID_COORDINATE)
-          {
-            bmax[0] = db[i];
-            bmax[1] = db[i + 1];
-            break;
-          }
-        }
+        _path_border_get_XY(p3[0], p3[1], p3[2], p3[3], p4[2], p4[3], p4[0], p4[1],
+                            0.00001f, p3[4], cmin, cmin + 1, bmax, bmax + 1);
       }
       if(bmax[0] - rb[0] > 1
          || bmax[0] - rb[0] < -1
@@ -1725,8 +1487,7 @@ static int _path_get_pts_border(dt_develop_t *dev,
 
         _path_points_fill_border_gaps(rc, rb, bmax,
                                       dpoints, dborder, gap_fill_segs,
-                                      _path_is_clockwise(form),
-                                      smoothed_tangents != NULL);
+                                      _path_is_clockwise(form));
       }
     }
   }
@@ -1752,33 +1513,6 @@ static int _path_get_pts_border(dt_develop_t *dev,
   {
 
     inter_count = _path_find_self_intersection(intersections, gap_fill_segs, nb, *border, *border_count);
-
-    // the search fills invalid samples in from valid ones. A border with
-    // none, as when all nodes sit on one spot, goes onto the path, whose
-    // samples match the border's one for one
-    if(*points_count == *border_count)
-    {
-      for(int i = _nb_wctrl_points(nb); i < *border_count; i++)
-      {
-        if((*border)[i * 2] == DT_INVALID_COORDINATE)
-        {
-          (*border)[i * 2] = (*points)[i * 2];
-          (*border)[i * 2 + 1] = (*points)[i * 2 + 1];
-        }
-      }
-    }
-
-    // a feather handle copied its segment's first sample before the
-    // search filled the invalid ones in
-    for(int k = 0; k < nb; k++)
-    {
-      if((*border)[k * 6] == DT_INVALID_COORDINATE)
-      {
-        const int pb = -border_init[k * 6 + 2];
-        (*border)[k * 6] = (*border)[pb];
-        (*border)[k * 6 + 1] = (*border)[pb + 1];
-      }
-    }
 
     dt_print(DT_DEBUG_MASKS | DT_DEBUG_PERF,
              "[masks %s] path_points self-intersect took %0.04f sec", form->name,
@@ -1812,38 +1546,6 @@ static int _path_get_pts_border(dt_develop_t *dev,
         ptsbuf[i * 2 + 1] += dy;
       }
 
-      // rotate the source outline by form->source[2] around its area centroid.
-      // The centroid is rotation-invariant, so re-rotating (or rotating the
-      // target, which the source geometry inherits) keeps the source in place;
-      // retouch.c rotates the cloned/healed source around the centroid of the
-      // rasterized mask, which approximates this outline centroid (they differ
-      // only by the feather), so the overlay tracks the sampled region.
-      if(!feqf(form->source[2], 0.0f, 0.01f))
-      {
-        // area centroid of the source = rotation pivot. The buffer starts with
-        // nb*3 control-point entries (ctrl1/corner/ctrl2 per node) that are NOT
-        // in boundary order, so only the dense outline that follows is a valid
-        // polygon for the shoelace centroid.
-        float cx = 0.0f, cy = 0.0f;
-        const int off = _nb_wctrl_points(nb);
-        if(*points_count - off >= 3)
-          _path_centroid(&ptsbuf[off * 2], *points_count - off, 2, &cx, &cy);
-        else
-          _path_centroid(ptsbuf, *points_count, 2, &cx, &cy);
-
-        const float rc = cosf(form->source[2]);
-        const float rs = sinf(form->source[2]);
-
-        DT_OMP_FOR(if(*points_count > 100))
-        for(int i = 0; i < *points_count; i++)
-        {
-          const float rx = ptsbuf[i * 2]     - cx;
-          const float ry = ptsbuf[i * 2 + 1] - cy;
-          ptsbuf[i * 2]     = cx + rx * rc - ry * rs;
-          ptsbuf[i * 2 + 1] = cy + rx * rs + ry * rc;
-        }
-      }
-
       // we apply the rest of the distortions (those after the module)
       // so we have now the SOURCE points in final image reference
       if(!dt_dev_distort_transform_plus(dev, pipe, iop_order,
@@ -1860,7 +1562,6 @@ static int _path_get_pts_border(dt_develop_t *dev,
     dt_masks_intbuf_free(gap_fill_segs);
 
     dt_free_align(border_init);
-    dt_free_align(smoothed_tangents);
     return 1;
   }
   // Note: the if(source) branch above always returns, so this is not really an else-if.
@@ -1916,7 +1617,6 @@ static int _path_get_pts_border(dt_develop_t *dev,
       dt_masks_dynbuf_free(intersections);
       dt_masks_intbuf_free(gap_fill_segs);
       dt_free_align(border_init);
-      dt_free_align(smoothed_tangents);
       return 1;
     }
   }
@@ -1926,7 +1626,6 @@ fail:
   dt_masks_dynbuf_free(intersections);
   dt_masks_intbuf_free(gap_fill_segs);
   dt_free_align(border_init);
-  dt_free_align(smoothed_tangents);
   dt_free_align(*points);
   *points = NULL;
   *points_count = 0;
@@ -1945,7 +1644,7 @@ static void _path_get_distance(const float x,
                                const int corner_count,
                                gboolean *inside,
                                gboolean *inside_border,
-                               int *nearest,
+                               int *near,
                                gboolean *inside_source,
                                float *dist)
 {
@@ -1953,7 +1652,7 @@ static void _path_get_distance(const float x,
   *inside_source = FALSE;
   *inside = FALSE;
   *inside_border = FALSE;
-  *nearest = -1;
+  *near = -1;
   *dist = FLT_MAX;
 
   if(!gui) return;
@@ -1995,36 +1694,14 @@ static void _path_get_distance(const float x,
   // we check if it's inside borders
   if(!dt_masks_point_in_form_near(x, y, gpt->border,
                                   _nb_wctrl_points(corner_count), gpt->border_count,
-                                  as, nearest))
+                                  as, near))
   {
-    if(*nearest != -1)
+    if(*near != -1)
     {
       *inside_border = TRUE;
     }
     else
-    {
-      // the ray cast misses a node inside a border loop left uncut around
-      // a sharp inward corner: test the nodes and feather handles as
-      // _path_events_mouse_moved() does, so they can still be grabbed
-      if(gpt->points_count >= _nb_wctrl_points(corner_count)
-         && gpt->border_count >= _nb_wctrl_points(corner_count))
-      {
-        for(int k = 0; k < corner_count; k++)
-        {
-          const float *const corner = &gpt->points[k * 6 + 2];
-          const float *const handle = &gpt->border[k * 6];
-          if((fabsf(x - corner[0]) < as && fabsf(y - corner[1]) < as)
-             || (fabsf(x - handle[0]) < as && fabsf(y - handle[1]) < as))
-          {
-            *nearest = k;
-            *dist = fminf(sqf(x - corner[0]) + sqf(y - corner[1]),
-                          sqf(x - handle[0]) + sqf(y - handle[1]));
-            return;
-          }
-        }
-      }
       return;
-    }
   }
   else
     *inside_border = TRUE;
@@ -2072,9 +1749,9 @@ static void _path_get_distance(const float x,
       if(dd < as2)
       {
         if(current_seg == 0)
-          *nearest = corner_count - 1;
+          *near = corner_count - 1;
         else
-          *nearest = current_seg - 1;
+          *near = current_seg - 1;
       }
     }
 
@@ -2095,1369 +1772,10 @@ static int _path_get_points_border(dt_develop_t *dev,
                                    const dt_iop_module_t *module)
 {
   if(source && !module) return 0;
-  const int ioporder = (module) ? module->iop_order : 0;
+  const double ioporder = (module) ? module->iop_order : 0.0f;
   return _path_get_pts_border(dev, form, ioporder,
                               DT_DEV_TRANSFORM_DIR_ALL, dev->preview_pipe, points,
                               points_count, border, border_count, source);
-}
-
-static GList *_copy_points(const GList *points)
-{
-  GList *copy = NULL;
-  for(const GList *l = points; l; l = g_list_next(l))
-  {
-    dt_masks_point_path_t *pt = malloc(sizeof(dt_masks_point_path_t));
-    memcpy(pt, l->data, sizeof(dt_masks_point_path_t));
-    copy = g_list_prepend(copy, pt);
-  }
-  return g_list_reverse(copy);
-}
-
-// hashtable value destructor for a cached result (a points list)
-static void _resize_result_free(gpointer data)
-{
-  g_list_free_full((GList *)data, free);
-}
-
-// hashtable value destructor for a per-form resize state
-static void _resize_state_free(gpointer data)
-{
-  _resize_state_t *st = data;
-  g_list_free_full(st->baseline, free);
-  g_hash_table_destroy(st->results);
-  free(st);
-}
-
-// Drop the resize baseline + result cache for a form. Called whenever the shape
-// is changed by something other than a resize or a move (node edits, deletion),
-// so the next resize re-captures a fresh baseline from the edited shape.
-static void _resize_state_invalidate(const dt_mask_id_t formid)
-{
-  if(_resize_states)
-    g_hash_table_remove(_resize_states, GINT_TO_POINTER(formid));
-}
-
-static void _translate_points(const GList *points, const float dx, const float dy)
-{
-  for(const GList *l = points; l; l = g_list_next(l))
-  {
-    dt_masks_point_path_t *pt = l->data;
-    pt->corner[0] += dx;
-    pt->corner[1] += dy;
-    pt->ctrl1[0] += dx;
-    pt->ctrl1[1] += dy;
-    pt->ctrl2[0] += dx;
-    pt->ctrl2[1] += dy;
-  }
-}
-
-// A move of the whole path carries its baseline and the shapes kept for it
-// along, so it keeps the offset it has and going back to 0 restores the
-// original outline where the path now is. Dropping them instead would make the
-// moved outline the new 0, and with it any click on the shape that releases
-// without moving.
-void dt_masks_path_resize_follow_move(const dt_mask_id_t formid, const float dx, const float dy)
-{
-  _resize_state_t *st =
-    _resize_states ? g_hash_table_lookup(_resize_states, GINT_TO_POINTER(formid)) : NULL;
-  if(!st) return;
-
-  _translate_points(st->baseline, dx, dy);
-  GHashTableIter it;
-  gpointer shape;
-  g_hash_table_iter_init(&it, st->results);
-  while(g_hash_table_iter_next(&it, NULL, &shape))
-    _translate_points(shape, dx, dy);
-}
-
-// The settings a morph depends on, so that a cached result made under others is
-// not handed back after the user changed them.
-static guint _resize_settings(void)
-{
-  guint h = g_str_hash(dt_conf_get_string_const("masks/path_resize_resolution"));
-  h = h * 31 + g_str_hash(dt_conf_get_string_const("masks/path_resize_curve_smoothing"));
-  return h;
-}
-
-// Fetch (lazily creating) the resize state for a form, capturing the current
-// points as the baseline on first use. Callers must only invoke this while
-// form->points still holds the un-resized shape (true on the first resize after
-// a selection or an invalidating edit).
-static _resize_state_t *_resize_state_get(dt_masks_form_t *form)
-{
-  if(!_resize_states)
-    _resize_states = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, _resize_state_free);
-
-  _resize_state_t *st = g_hash_table_lookup(_resize_states, GINT_TO_POINTER(form->formid));
-  if(!st)
-  {
-    st = calloc(1, sizeof(_resize_state_t));
-    st->baseline = _copy_points(form->points);
-    st->results = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, _resize_result_free);
-    st->offset_px = 0.0f;
-    st->settings = _resize_settings();
-    g_hash_table_insert(_resize_states, GINT_TO_POINTER(form->formid), st);
-  }
-  return st;
-}
-
-// One row of Meijster phase 2: the lower-envelope-of-parabolas 1D transform.
-// g[] holds the squared phase-1 distances on entry and the full 2D squared
-// distances on exit; s/t/row are caller-provided scratch of rw ints each.
-static void _edt_row(int *const g, int *const s, int *const t, int *const row, const int rw)
-{
-  for(int x = 0; x < rw; x++)
-    row[x] = g[x];
-
-  int q = 0;
-  s[0] = 0;
-  t[0] = 0;
-
-  // build lower envelope of parabolas f(x, i) = row[i] + (x-i)^2
-  for(int u = 1; u < rw; u++)
-  {
-    // pop parabolas whose contribution at t[q] is exceeded by the new one at u
-    while(q >= 0)
-    {
-      const long fq = (long)row[s[q]] + (long)(t[q] - s[q]) * (t[q] - s[q]);
-      const long fu = (long)row[u] + (long)(t[q] - u) * (t[q] - u);
-      if(fq <= fu)
-        break;
-      q--;
-    }
-    if(q < 0)
-    {
-      q = 0;
-      s[0] = u;
-      t[0] = 0;
-    }
-    else
-    {
-      // intersection (sep): first x where parabola u beats s[q]. The numerator
-      // can be negative, so use a floor division (the denominator is always
-      // positive) — C truncates toward zero, which would bias the transition by
-      // one pixel for negative numerators.
-      const int si = s[q];
-      const long num = (long)u * u - (long)si * si + (long)row[u] - (long)row[si];
-      const long den = 2L * (u - si);
-      long quo = num / den;
-      if(num % den != 0 && num < 0)
-        quo--;
-      const int w = (int)quo + 1;
-      if(w < rw)
-      {
-        q++;
-        s[q] = u;
-        t[q] = w;
-      }
-    }
-  }
-
-  // scan right to left, assigning each pixel to its closest parabola
-  for(int u = rw - 1; u >= 0; u--)
-  {
-    g[u] = row[s[q]] + (u - s[q]) * (u - s[q]);
-    if(u == t[q])
-      q--;
-  }
-}
-
-/* Compute the squared Euclidean distance transform of a binary seed image.
- * seeds[y*rw+x] = 1 → seed (distance 0), 0 → non-seed.
- * dist2[y*rw+x]  = squared pixel distance to the nearest seed.
- * Uses the Meijster 2000 two-pass separable algorithm, O(rw*rh) time.
- */
-static void _edt_compute(const int *seeds, int *dist2, const int rw, const int rh)
-{
-  const int INF = rw + rh + 1; // safe upper bound on any distance
-
-  // ── Phase 1: per-column vertical distances (squared) ──────────────────────
-  // dist2[y*rw+x] ← (min vertical distance from (x,y) to any seed in column x)^2
-  // Walking one column at a time strides a whole row of memory per step, which
-  // dominates the transform. Instead a thread takes a band of columns and runs
-  // down it row by row, carrying the distance of each column of the band, so
-  // every access is to a few contiguous cache lines.
-  enum { BAND = 64 };
-  DT_OMP_FOR()
-  for(int x0 = 0; x0 < rw; x0 += BAND)
-  {
-    const int x1 = MIN(rw, x0 + BAND);
-    int d[BAND];
-
-    // forward scan: distance to nearest seed above
-    for(int x = x0; x < x1; x++)
-      d[x - x0] = INF;
-    for(int y = 0; y < rh; y++)
-      for(int x = x0; x < x1; x++)
-      {
-        int *c = &d[x - x0];
-        if(seeds[(size_t)y * rw + x])
-          *c = 0;
-        else if(*c < INF)
-          (*c)++;
-        dist2[(size_t)y * rw + x] = *c;
-      }
-
-    // backward scan: update with the distance to nearest seed below, and
-    // square the vertical distances
-    for(int x = x0; x < x1; x++)
-      d[x - x0] = INF;
-    for(int y = rh - 1; y >= 0; y--)
-      for(int x = x0; x < x1; x++)
-      {
-        int *c = &d[x - x0];
-        if(seeds[(size_t)y * rw + x])
-          *c = 0;
-        else if(*c < INF)
-          (*c)++;
-        const int v = MIN(*c, dist2[(size_t)y * rw + x]);
-        dist2[(size_t)y * rw + x] = (v < INF) ? v * v : INF * INF;
-      }
-  }
-
-  // ── Phase 2: per-row parabola envelope → full 2D squared distances ────────
-  // For each row y, compute: dist2[y*rw+x] = min_{x'} (g[x'] + (x-x')^2)
-  // where g[x'] = dist2[y*rw+x'] from phase 1.
-  // Rows are independent, so we parallelize. Each thread gets its own s/t/row
-  // scratch buffers (3 × rw ints) to avoid per-row heap allocation inside the loop.
-  const size_t nthreads = dt_get_num_threads();
-  int *scratch = malloc(3 * nthreads * (size_t)rw * sizeof(int));
-  if(scratch)
-  {
-    DT_OMP_FOR()
-    for(int y = 0; y < rh; y++)
-    {
-      const int tid = dt_get_thread_num();
-      int *s = scratch + ((size_t)tid * 3 + 0) * rw;   // parabola center indices
-      int *t = scratch + ((size_t)tid * 3 + 1) * rw;   // transition points
-      int *row = scratch + ((size_t)tid * 3 + 2) * rw; // copy of g before overwrite
-      _edt_row(&dist2[y * rw], s, t, row, rw);
-    }
-    free(scratch);
-  }
-  else
-  {
-    // fallback: sequential with a single shared set of scratch buffers
-    int *s = malloc((size_t)rw * sizeof(int));
-    int *t = malloc((size_t)rw * sizeof(int));
-    int *row = malloc((size_t)rw * sizeof(int));
-    if(s && t && row)
-      for(int y = 0; y < rh; y++)
-        _edt_row(&dist2[y * rw], s, t, row, rw);
-    free(s);
-    free(t);
-    free(row);
-  }
-}
-
-// A clone/retouch source is anchored to the path's first node (see
-// _path_get_points_border: the source mask is offset by first_corner - source).
-// A resize relocates that node, which would drag the source along. Pass the
-// first node's corner captured *before* the resize; this shifts form->source by
-// the same delta so the source area stays put.
-static void _path_keep_source(dt_masks_form_t *form, const float old_fx, const float old_fy)
-{
-  if(!(form->type & DT_MASKS_CLONE) || !form->points)
-    return;
-  const dt_masks_point_path_t *pt = form->points->data;
-  form->source[0] += pt->corner[0] - old_fx;
-  form->source[1] += pt->corner[1] - old_fy;
-}
-
-// Legacy "resize": scale every node towards/away from the form's centroid.
-// Unlike grow/shrink (inset/outset), this changes the shape's overall size
-// while preserving its proportions and node count.
-// Returns TRUE if the shape was modified (caller commits the history item and
-// recreates the gui), FALSE if a size bound was hit and nothing changed.
-static gboolean _path_resize_centroid(dt_masks_form_t *form, const int up)
-{
-  // get the center of gravity of the form (like if it was a simple polygon)
-  float bx = 0.0f;
-  float by = 0.0f;
-  float surf = 0.0f;
-
-  for(const GList *form_points = form->points; form_points; form_points = g_list_next(form_points))
-  {
-    const GList *next = g_list_next_wraparound(form_points, form->points); // next w/ wrap
-    dt_masks_point_path_t *point1 = form_points->data; // kth element of form->points
-    dt_masks_point_path_t *point2 = next->data;
-
-    surf += point1->corner[0] * point2->corner[1] - point2->corner[0] * point1->corner[1];
-
-    bx += (point1->corner[0] + point2->corner[0]) *
-          (point1->corner[0] * point2->corner[1] - point2->corner[0] * point1->corner[1]);
-    by += (point1->corner[1] + point2->corner[1]) *
-          (point1->corner[0] * point2->corner[1] - point2->corner[0] * point1->corner[1]);
-  }
-  bx /= 3.0f * surf;
-  by /= 3.0f * surf;
-
-  surf = sqrtf(fabsf(surf));
-  if(!up && surf < 0.001f)
-    return FALSE;
-  if(up && surf > 2.0f)
-    return FALSE;
-
-  // first node's position before the scale, to keep a clone source anchored
-  const dt_masks_point_path_t *first = form->points->data;
-  const float old_fx = first->corner[0], old_fy = first->corner[1];
-
-  // now we move each point
-  for(GList *l = form->points; l; l = g_list_next(l))
-  {
-    dt_masks_point_path_t *point = l->data;
-    const float x = dt_masks_change_size(up, point->corner[0] - bx, -FLT_MAX, FLT_MAX);
-    const float y = dt_masks_change_size(up, point->corner[1] - by, -FLT_MAX, FLT_MAX);
-
-    // we stretch ctrl points
-    const float ct1x =
-      dt_masks_change_size(up, point->ctrl1[0] - point->corner[0], -FLT_MAX, FLT_MAX);
-    const float ct1y =
-      dt_masks_change_size(up, point->ctrl1[1] - point->corner[1], -FLT_MAX, FLT_MAX);
-    const float ct2x =
-      dt_masks_change_size(up, point->ctrl2[0] - point->corner[0], -FLT_MAX, FLT_MAX);
-    const float ct2y =
-      dt_masks_change_size(up, point->ctrl2[1] - point->corner[1], -FLT_MAX, FLT_MAX);
-
-    // and we set the new points
-    point->corner[0] = bx + x;
-    point->corner[1] = by + y;
-    point->ctrl1[0] = point->corner[0] + ct1x;
-    point->ctrl1[1] = point->corner[1] + ct1y;
-    point->ctrl2[0] = point->corner[0] + ct2x;
-    point->ctrl2[1] = point->corner[1] + ct2y;
-  }
-
-  // now the redraw/save stuff
-  _path_init_ctrl_points(form);
-  _path_keep_source(form, old_fx, old_fy);
-
-  surf = dt_masks_change_size(up, surf, -FLT_MAX, FLT_MAX);
-  dt_toast_log(_("size: %3.2f%%"), surf * 50.0f);
-  return TRUE;
-}
-
-// Largest baseline bounding-box dimension in image pixels (min 1). Used to
-// convert "% of path size" amounts to/from an absolute image-pixel offset.
-// Seeds from the first node, as corners may lie outside [0,1] for off-canvas
-// paths.
-static float _path_bbox_max_px(const GList *points, const float iwidth, const float iheight)
-{
-  const dt_masks_point_path_t *first = points->data;
-  float bbx0 = first->corner[0], bbx1 = first->corner[0];
-  float bby0 = first->corner[1], bby1 = first->corner[1];
-  for(const GList *pl = points; pl; pl = g_list_next(pl))
-  {
-    const dt_masks_point_path_t *bpt = pl->data;
-    bbx0 = fminf(bbx0, bpt->corner[0]);
-    bbx1 = fmaxf(bbx1, bpt->corner[0]);
-    bby0 = fminf(bby0, bpt->corner[1]);
-    bby1 = fmaxf(bby1, bpt->corner[1]);
-  }
-  return fmaxf(fmaxf((bbx1 - bbx0) * iwidth, (bby1 - bby0) * iheight), 1.0f);
-}
-
-// Mean feather (border) across all nodes, so re-vectorized nodes inherit it.
-static float _path_mean_border(dt_masks_form_t *form)
-{
-  const guint nb = g_list_length(form->points);
-  float mean = 0.0f;
-  for(const GList *bl = form->points; bl; bl = g_list_next(bl))
-  {
-    const dt_masks_point_path_t *bp = bl->data;
-    mean += bp->border[0] + bp->border[1];
-  }
-  return fmaxf(0.0005f, mean / (2.0f * (float)nb));
-}
-
-// Convert a (positive) resize amount in the chosen unit to an absolute offset in
-// image pixels. For "% of path size" the percentage is of the baseline bounding
-// box, so `points` must be the fixed baseline to keep results cache-stable.
-static float _path_offset_px(const GList *points,
-                             const float iwidth,
-                             const float iheight,
-                             const int amount,
-                             const gboolean use_percent)
-{
-  if(!use_percent)
-    return (float)amount;
-  return (float)amount / 100.0f * _path_bbox_max_px(points, iwidth, iheight);
-}
-
-// Inverse of _path_offset_px: an absolute (signed) image-pixel offset back to an
-// amount in the chosen unit, for displaying the current offset on the slider.
-static float _path_offset_amount(const GList *points,
-                                 const float iwidth,
-                                 const float iheight,
-                                 const float offset_px,
-                                 const gboolean use_percent)
-{
-  if(!use_percent)
-    return offset_px;
-  return offset_px / _path_bbox_max_px(points, iwidth, iheight) * 100.0f;
-}
-
-// Stepwise offset radius read from config (used by the scroll-wheel gesture).
-static float _path_resize_offset_px(
-  const GList *points, const float iwidth, const float iheight, int *amount, gboolean *use_percent)
-{
-  const int resize_amount = MAX(1, dt_conf_get_int("masks/path_resize_amount"));
-  const gboolean pct =
-    !g_strcmp0(dt_conf_get_string_const("masks/path_resize_unit"), "% of path size");
-  *amount = resize_amount;
-  *use_percent = pct;
-  return _path_offset_px(points, iwidth, iheight, resize_amount, pct);
-}
-
-// Raster canvas the grow/shrink pipeline works on. It is anchored on the shape,
-// not on the image: `x0`/`y0` are the canvas origin in image pixels and `scale`
-// converts image pixels to raster pixels. The canvas is padded well beyond the
-// shape so a grow never runs into its edge (which would flatten the outline
-// along the border instead of letting it expand off-canvas).
-typedef struct _path_canvas_t
-{
-  int rw, rh;   // raster size in pixels
-  float x0, y0; // canvas origin in image pixels (may be negative)
-  float scale;  // image px → raster px
-  float iw, ih; // image size in pixels, for the normalized ↔ image mapping
-} _path_canvas_t;
-
-// normalized mask coords → raster pixel coords
-static inline float _canvas_x(const _path_canvas_t *c, const float nx)
-{
-  return (nx * c->iw - c->x0) * c->scale;
-}
-static inline float _canvas_y(const _path_canvas_t *c, const float ny)
-{
-  return (ny * c->ih - c->y0) * c->scale;
-}
-
-// Rasterize the closed bezier path into a binary float mask following the
-// ras2forms convention: value < 0.5 → inside, value >= 0.5 → outside.
-// Returns a buffer owned by the caller (dt_free_align), or NULL on allocation
-// failure.
-static float *_path_rasterize(dt_masks_form_t *form, const _path_canvas_t *c)
-{
-  const int rw = c->rw, rh = c->rh;
-  // Render the path as alpha=1 on a cleared A8 surface, then invert.
-  cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_A8, rw, rh);
-  cairo_t *cr2 = cairo_create(surf);
-  cairo_set_operator(cr2, CAIRO_OPERATOR_SOURCE);
-  cairo_set_source_rgba(cr2, 0, 0, 0, 0);
-  cairo_paint(cr2);
-  cairo_set_source_rgba(cr2, 0, 0, 0, 1);
-
-  _path_init_ctrl_points(form); // ensure ctrl1/ctrl2 are valid
-
-  {
-    const GList *seg = form->points;
-    const dt_masks_point_path_t *first = seg->data;
-    cairo_move_to(cr2, _canvas_x(c, first->corner[0]), _canvas_y(c, first->corner[1]));
-    for(; seg; seg = g_list_next(seg))
-    {
-      const dt_masks_point_path_t *a = seg->data;
-      const GList *seg2 = g_list_next_wraparound(seg, form->points);
-      const dt_masks_point_path_t *b = seg2->data;
-      cairo_curve_to(cr2,
-                     _canvas_x(c, a->ctrl2[0]),
-                     _canvas_y(c, a->ctrl2[1]),
-                     _canvas_x(c, b->ctrl1[0]),
-                     _canvas_y(c, b->ctrl1[1]),
-                     _canvas_x(c, b->corner[0]),
-                     _canvas_y(c, b->corner[1]));
-    }
-  }
-  cairo_close_path(cr2);
-  cairo_fill(cr2);
-  cairo_surface_flush(surf);
-
-  const unsigned char *pixels = cairo_image_surface_get_data(surf);
-  const int pstride = cairo_image_surface_get_stride(surf);
-
-  float *mask = dt_alloc_align_float((size_t)rw * rh);
-  if(mask)
-  {
-    DT_OMP_FOR()
-    for(int y = 0; y < rh; y++)
-      for(int x = 0; x < rw; x++)
-        mask[y * rw + x] = (pixels[y * pstride + x] > 127) ? 0.0f : 1.0f;
-  }
-
-  cairo_destroy(cr2);
-  cairo_surface_destroy(surf);
-  return mask;
-}
-
-// Inset (shrink, up=FALSE) / outset (grow, up=TRUE) the binary mask by r_float
-// pixels using an exact Euclidean distance transform (Meijster). Returns a new
-// binary buffer in the same <0.5-inside convention (caller frees), or NULL on
-// allocation failure. Does not free `mask`.
-static float *
-_path_morph_edt(const float *mask, const int rw, const int rh, const float r_float, const int up)
-{
-  // grow (up=TRUE):  seeds = inside pixels; new inside if dist ≤ r_float
-  // shrink (up=FALSE): seeds = outside pixels; new inside if original
-  //                    inside AND dist to outside > r_float
-  const size_t npx = (size_t)rw * rh;
-  // g_try_malloc_n (not g_malloc_n) so a large allocation that fails returns
-  // NULL and we no-op the resize, instead of aborting the whole application.
-  int *seeds_map = g_try_malloc_n(npx, sizeof(int));
-  int *dist2 = g_try_malloc_n(npx, sizeof(int));
-  float *morphed = dt_alloc_align_float(npx);
-  if(!seeds_map || !dist2 || !morphed)
-  {
-    g_free(seeds_map);
-    g_free(dist2);
-    dt_free_align(morphed);
-    return NULL;
-  }
-
-  DT_OMP_FOR()
-  for(size_t i = 0; i < npx; i++)
-    seeds_map[i] = up ? (mask[i] < 0.5f ? 1 : 0) : (mask[i] >= 0.5f ? 1 : 0);
-
-  _edt_compute(seeds_map, dist2, rw, rh);
-  g_free(seeds_map);
-
-  const float r2 = r_float * r_float;
-  DT_OMP_FOR()
-  for(size_t i = 0; i < npx; i++)
-  {
-    if(up)
-      morphed[i] = ((float)dist2[i] <= r2) ? 0.0f : 1.0f;
-    else
-      morphed[i] = (mask[i] < 0.5f && (float)dist2[i] > r2) ? 0.0f : 1.0f;
-  }
-  g_free(dist2);
-  return morphed;
-}
-
-typedef struct _v2_t
-{
-  double x, y;
-} _v2_t;
-
-static inline _v2_t _v2_sub(const _v2_t a, const _v2_t b)
-{
-  return (_v2_t){ a.x - b.x, a.y - b.y };
-}
-
-static inline double _v2_dot(const _v2_t a, const _v2_t b)
-{
-  return a.x * b.x + a.y * b.y;
-}
-
-static inline double _v2_len(const _v2_t a)
-{
-  return sqrt(_v2_dot(a, a));
-}
-
-static inline _v2_t _v2_unit(const _v2_t a)
-{
-  const double l = _v2_len(a);
-  return l > 1e-12 ? (_v2_t){ a.x / l, a.y / l } : (_v2_t){ 0.0, 0.0 };
-}
-
-// Squared distance from p to the segment a-b.
-static double _v2_seg_dist2(const _v2_t p, const _v2_t a, const _v2_t b)
-{
-  const _v2_t ab = _v2_sub(b, a), ap = _v2_sub(p, a);
-  const double l2 = _v2_dot(ab, ab);
-  const double t = l2 > 0.0 ? CLAMP(_v2_dot(ap, ab) / l2, 0.0, 1.0) : 0.0;
-  const _v2_t d = { ap.x - t * ab.x, ap.y - t * ab.y };
-  return _v2_dot(d, d);
-}
-
-static inline _v2_t _q_at(const GArray *q, const int i)
-{
-  const int n = (int)q->len;
-  return g_array_index(q, _v2_t, ((i % n) + n) % n);
-}
-
-// Sample the closed bezier outline of a re-vectorized form (in raster pixels)
-// one pixel apart along its length. Potrace's handles make the speed along a
-// segment very uneven, so the curve is first sampled finely and then resampled
-// by arclength: the windows below count samples and expect them evenly spaced.
-static GArray *_path_flatten(const GList *points)
-{
-  GArray *fine = g_array_new(FALSE, FALSE, sizeof(_v2_t));
-  for(const GList *l = points; l; l = g_list_next(l))
-  {
-    const dt_masks_point_path_t *a = l->data;
-    const dt_masks_point_path_t *b = g_list_next_wraparound(l, points)->data;
-    const _v2_t p0 = { a->corner[0], a->corner[1] }, p1 = { a->ctrl2[0], a->ctrl2[1] };
-    const _v2_t p2 = { b->ctrl1[0], b->ctrl1[1] }, p3 = { b->corner[0], b->corner[1] };
-    const double len = _v2_len(_v2_sub(p1, p0)) + _v2_len(_v2_sub(p2, p1)) + _v2_len(_v2_sub(p3, p2));
-    const int n = CLAMP((int)ceil(4.0 * len), 4, 16384);
-    for(int k = 0; k < n; k++)
-    {
-      const double t = (double)k / n, u = 1.0 - t;
-      const double w0 = u * u * u, w1 = 3.0 * u * u * t, w2 = 3.0 * u * t * t, w3 = t * t * t;
-      const _v2_t p = { w0 * p0.x + w1 * p1.x + w2 * p2.x + w3 * p3.x,
-                        w0 * p0.y + w1 * p1.y + w2 * p2.y + w3 * p3.y };
-      g_array_append_val(fine, p);
-    }
-  }
-
-  GArray *q = g_array_new(FALSE, FALSE, sizeof(_v2_t));
-  const int nf = (int)fine->len;
-  double next = 0.0, walked = 0.0;
-  for(int i = 0; i < nf; i++)
-  {
-    const _v2_t a = _q_at(fine, i), b = _q_at(fine, i + 1);
-    const double seg = _v2_len(_v2_sub(b, a));
-    while(next <= walked + seg && seg > 0.0)
-    {
-      const double t = (next - walked) / seg;
-      const _v2_t p = { a.x + t * (b.x - a.x), a.y + t * (b.y - a.y) };
-      g_array_append_val(q, p);
-      next += 1.0;
-    }
-    walked += seg;
-  }
-  g_array_free(fine, TRUE);
-  return q;
-}
-
-static double _outline_area2(const GArray *q)
-{
-  double a = 0.0;
-  for(int i = 0; i < (int)q->len; i++)
-  {
-    const _v2_t p = _q_at(q, i), n = _q_at(q, i + 1);
-    a += p.x * n.y - n.x * p.y;
-  }
-  return a;
-}
-
-static void _outline_reverse(GArray *q)
-{
-  for(guint i = 0, j = q->len - 1; i < j; i++, j--)
-  {
-    const _v2_t t = g_array_index(q, _v2_t, i);
-    g_array_index(q, _v2_t, i) = g_array_index(q, _v2_t, j);
-    g_array_index(q, _v2_t, j) = t;
-  }
-}
-
-// Directions the outline arrives at and leaves sample k along, measured over a
-// pixel or two: the outline is a smooth potrace curve, not the staircase of the
-// raster, and a longer window would tilt the tangent where a straight edge
-// meets an arc. They are one
-// direction at a smooth node; at a sharp corner they differ, which is what
-// keeps the corner when the handles are fitted.
-static void _outline_tangents(const GArray *q, const int k, _v2_t *tin, _v2_t *tout)
-{
-  const double window = 1.5;
-  const int maxsteps = (int)q->len / 4;
-  int back = k, fwd = k;
-  double acc = 0.0;
-  for(int s = 0; s < maxsteps && acc < window; s++, back--)
-    acc += _v2_len(_v2_sub(_q_at(q, back), _q_at(q, back - 1)));
-  acc = 0.0;
-  for(int s = 0; s < maxsteps && acc < window; s++, fwd++)
-    acc += _v2_len(_v2_sub(_q_at(q, fwd + 1), _q_at(q, fwd)));
-
-  const _v2_t here = _q_at(q, k);
-  const _v2_t vin = _v2_unit(_v2_sub(here, _q_at(q, back)));
-  const _v2_t vout = _v2_unit(_v2_sub(_q_at(q, fwd), here));
-  if(_v2_dot(vin, vout) < 0.82) // more than ~35 degrees: a corner
-  {
-    *tin = vin;
-    *tout = vout;
-  }
-  else
-  {
-    *tin = *tout = _v2_unit(_v2_sub(_q_at(q, fwd), _q_at(q, back)));
-  }
-}
-
-// Fit one cubic to the samples q[i0..i0+m], leaving q[i0] along `t0` and
-// arriving at q[i0+m] along `t1`, by least squares on the two handle lengths
-// (Schneider), refining the sample parameters a few times by Newton steps.
-// Returns the largest distance of a sample from the fitted curve and where it
-// is, as an offset in 1..m-1 from i0.
-static double _fit_span(const GArray *q,
-                        const int i0,
-                        const int m,
-                        const _v2_t t0,
-                        const _v2_t t1,
-                        double *h0,
-                        double *h1,
-                        int *worst)
-{
-  const _v2_t p0 = _q_at(q, i0), p3 = _q_at(q, i0 + m);
-  const double chord = _v2_len(_v2_sub(p3, p0));
-  double *u = g_malloc((size_t)(m + 1) * sizeof(double));
-  u[0] = 0.0;
-  for(int k = 1; k <= m; k++)
-    u[k] = u[k - 1] + _v2_len(_v2_sub(_q_at(q, i0 + k), _q_at(q, i0 + k - 1)));
-  const double total = u[m] > 0.0 ? u[m] : 1.0;
-  for(int k = 0; k <= m; k++)
-    u[k] /= total;
-
-  double a1 = chord / 3.0, a2 = chord / 3.0;
-  _v2_t c1 = p0, c2 = p3;
-  for(int pass = 0; pass < 4; pass++)
-  {
-    double c00 = 0.0, c01 = 0.0, c11 = 0.0, x0 = 0.0, x1 = 0.0;
-    for(int k = 0; k <= m; k++)
-    {
-      const double t = u[k], v = 1.0 - t;
-      const double b0 = v * v * v, b1 = 3.0 * v * v * t, b2 = 3.0 * v * t * t, b3 = t * t * t;
-      const _v2_t e1 = { t0.x * b1, t0.y * b1 }, e2 = { -t1.x * b2, -t1.y * b2 };
-      const _v2_t qk = _q_at(q, i0 + k);
-      const _v2_t r = { qk.x - (b0 + b1) * p0.x - (b2 + b3) * p3.x,
-                        qk.y - (b0 + b1) * p0.y - (b2 + b3) * p3.y };
-      c00 += _v2_dot(e1, e1);
-      c01 += _v2_dot(e1, e2);
-      c11 += _v2_dot(e2, e2);
-      x0 += _v2_dot(e1, r);
-      x1 += _v2_dot(e2, r);
-    }
-    const double det = c00 * c11 - c01 * c01;
-    a1 = a2 = chord / 3.0;
-    if(fabs(det) > 1e-12)
-    {
-      const double s1 = (x0 * c11 - x1 * c01) / det, s2 = (c00 * x1 - c01 * x0) / det;
-      // a handle that comes out negative or tiny would fold the curve back
-      if(s1 > 1e-3 * chord && s2 > 1e-3 * chord)
-      {
-        a1 = fmin(s1, chord);
-        a2 = fmin(s2, chord);
-      }
-    }
-    c1 = (_v2_t){ p0.x + a1 * t0.x, p0.y + a1 * t0.y };
-    c2 = (_v2_t){ p3.x - a2 * t1.x, p3.y - a2 * t1.y };
-
-    // Newton step on each sample's parameter, towards the curve's closest point
-    for(int k = 1; k < m; k++)
-    {
-      const double t = u[k], v = 1.0 - t;
-      const double b0 = v * v * v, b1 = 3.0 * v * v * t, b2 = 3.0 * v * t * t, b3 = t * t * t;
-      const _v2_t pt = { b0 * p0.x + b1 * c1.x + b2 * c2.x + b3 * p3.x,
-                         b0 * p0.y + b1 * c1.y + b2 * c2.y + b3 * p3.y };
-      const _v2_t d1 = { 3.0 * (v * v * (c1.x - p0.x) + 2.0 * v * t * (c2.x - c1.x) + t * t * (p3.x - c2.x)),
-                         3.0 * (v * v * (c1.y - p0.y) + 2.0 * v * t * (c2.y - c1.y) + t * t * (p3.y - c2.y)) };
-      const _v2_t d2 = { 6.0 * (v * (c2.x - 2.0 * c1.x + p0.x) + t * (p3.x - 2.0 * c2.x + c1.x)),
-                         6.0 * (v * (c2.y - 2.0 * c1.y + p0.y) + t * (p3.y - 2.0 * c2.y + c1.y)) };
-      const _v2_t diff = _v2_sub(pt, _q_at(q, i0 + k));
-      const double den = _v2_dot(d1, d1) + _v2_dot(diff, d2);
-      if(fabs(den) > 1e-12)
-        u[k] = CLAMP(t - _v2_dot(diff, d1) / den, u[k - 1], 1.0);
-    }
-  }
-  *h0 = a1;
-  *h1 = a2;
-
-  // distance of the samples to the fitted curve, itself sampled finely
-  enum { NB = 32 };
-  _v2_t bz[NB + 1];
-  for(int j = 0; j <= NB; j++)
-  {
-    const double t = (double)j / NB, v = 1.0 - t;
-    const double b0 = v * v * v, b1 = 3.0 * v * v * t, b2 = 3.0 * v * t * t, b3 = t * t * t;
-    bz[j] = (_v2_t){ b0 * p0.x + b1 * c1.x + b2 * c2.x + b3 * p3.x,
-                     b0 * p0.y + b1 * c1.y + b2 * c2.y + b3 * p3.y };
-  }
-  double worst2 = 0.0;
-  *worst = m / 2;
-  for(int k = 1; k < m; k++)
-  {
-    const _v2_t qk = _q_at(q, i0 + k);
-    double d2 = 1e30;
-    for(int j = 0; j < NB; j++)
-      d2 = fmin(d2, _v2_seg_dist2(qk, bz[j], bz[j + 1]));
-    if(d2 > worst2)
-    {
-      worst2 = d2;
-      *worst = k;
-    }
-  }
-  g_free(u);
-  return sqrt(worst2);
-}
-
-// Signed turn of the outline at sample k, between the way in and the way out
-// `w` samples away.
-static double _outline_bend(const GArray *q, const int k, const int w)
-{
-  const _v2_t a = _v2_sub(_q_at(q, k), _q_at(q, k - w)), b = _v2_sub(_q_at(q, k + w), _q_at(q, k));
-  return atan2(a.x * b.y - a.y * b.x, _v2_dot(a, b));
-}
-
-// The sample of q[i0..i0+m] (as an offset from i0) where the outline's bend
-// changes the most, e.g. where a straight edge runs into the arc of a rounded
-// corner, or 0 if it changes nowhere to speak of. A cubic cannot follow an arc
-// and a line at once, and splitting there is what lets each side fit on its own.
-// The change is judged against the span's own sharpest bend, so that it is found
-// as well on the wide arc of a large offset as on the tight one of a small one.
-static int _outline_break(const GArray *q, const int i0, const int m)
-{
-  const int w = 3;
-  if(m < 4 * w + 2)
-    return 0;
-
-  double peak = 0.0;
-  for(int k = w; k <= m - w; k++)
-    peak = fmax(peak, fabs(_outline_bend(q, i0 + k, w)));
-  if(peak < 0.004) // rad: the outline is straight, there is nothing to find
-    return 0;
-
-  double best = 0.3 * peak;
-  int at = 0;
-  for(int k = 2 * w; k <= m - 2 * w; k++)
-  {
-    const double jump = fabs(_outline_bend(q, i0 + k + w, w) - _outline_bend(q, i0 + k - w, w));
-    if(jump > best)
-    {
-      best = jump;
-      at = k;
-    }
-  }
-  return at;
-}
-
-// One fitted cubic of the outline: from sample `start` to `end`, leaving along
-// `t0` with handle length `h0` and arriving along `t1` with handle length `h1`.
-typedef struct _span_t
-{
-  int start, end;
-  _v2_t t0, t1;
-  double h0, h1;
-} _span_t;
-
-// Append to `spans` the cubics that follow the outline q[i0..i0+m] to within
-// `tol` pixels, splitting it wherever one cubic is not enough. Splitting is what
-// lets a few original nodes follow a shape that the offset has deformed, without
-// every re-trace choosing its own node set.
-static void _fit_split(const GArray *q,
-                       const int i0,
-                       const int m,
-                       const double tol,
-                       const int depth,
-                       GArray *spans)
-{
-  _span_t sp = { .start = i0 % (int)q->len, .end = (i0 + m) % (int)q->len };
-  _v2_t unused;
-  _outline_tangents(q, i0, &unused, &sp.t0);
-  _outline_tangents(q, i0 + m, &sp.t1, &unused);
-  int worst;
-  double err = _fit_span(q, i0, m, sp.t0, sp.t1, &sp.h0, &sp.h1, &worst);
-
-  if(err > tol)
-  {
-    // a nearly straight run can miss only because its end tangents are tilted by
-    // the curve that ends it. Aiming them along the chord is then a kink too
-    // small to see, and the run fits.
-    const _v2_t chord = _v2_unit(_v2_sub(_q_at(q, i0 + m), _q_at(q, i0)));
-    if(_v2_dot(chord, sp.t0) > 0.9986 && _v2_dot(chord, sp.t1) > 0.9986) // 3 degrees
-    {
-      _span_t alt = sp;
-      alt.t0 = alt.t1 = chord;
-      int w;
-      if(_fit_span(q, i0, m, alt.t0, alt.t1, &alt.h0, &alt.h1, &w) <= tol)
-      {
-        g_array_append_val(spans, alt);
-        return;
-      }
-    }
-  }
-
-  if(err > tol && m >= 8)
-  {
-    // the worst sample or the sharpest change of bend is where a cubic gives up,
-    // but on a jagged run that can peel off a sliver at a time: after a few
-    // tries halve the run, which always ends
-    const int brk = depth < 8 ? _outline_break(q, i0, m) : 0;
-    const int k = depth >= 8 ? m / 2 : brk ? brk : CLAMP(worst, 2, m - 2);
-    _fit_split(q, i0, k, tol, depth + 1, spans);
-    _fit_split(q, i0 + k, m - k, tol, depth + 1, spans);
-  }
-  else
-  {
-    g_array_append_val(spans, sp);
-  }
-}
-
-// Re-vectorize a binary mask back into path points via potrace, anchored on the
-// nodes of the shape it was made from. Potrace picks whatever nodes suit each
-// raster, so tracing every offset alone gives a node set that changes from one
-// step to the next. Instead the traced outline is only used as a curve: each
-// original node moves to where it lands on it (the point nearest to the node
-// pushed `offset_px` along its outward normal), and the handles are fitted to
-// the outline between them, with extra nodes only where a cubic cannot follow it.
-// Coordinates are normalized to [0,1] and `mean_border` is stamped on every node.
-// Returns a newly-owned points list (caller frees), or NULL if no usable
-// boundary was produced. Does not free `morphed`.
-static GList *_path_revectorize(float *morphed,
-                                const _path_canvas_t *c,
-                                const double alphamax,
-                                const double tol_px,
-                                const float mean_border,
-                                const GList *anchors,
-                                const double offset_px)
-{
-  const int rw = c->rw, rh = c->rh;
-  // out_signs runs parallel to new_forms: '+' for outer boundaries, '-' for
-  // holes. A hole can have more nodes than the outer contour, so select on the
-  // sign first and only use node count as a tie-breaker among outer boundaries.
-  GList *signs = NULL;
-  GList *new_forms = ras2forms(morphed, rw, rh, NULL, 0.5f, 2, alphamax, &signs);
-
-  dt_masks_form_t *best = NULL;
-  int best_n = 0;
-  GList *sl = signs;
-  for(GList *fl = new_forms; fl; fl = g_list_next(fl))
-  {
-    dt_masks_form_t *f = fl->data;
-    const gboolean outer = !sl || GPOINTER_TO_INT(sl->data) == '+';
-    const int npts = g_list_length(f->points);
-    if(outer && npts > best_n)
-    {
-      best_n = npts;
-      best = f;
-    }
-    if(sl)
-      sl = g_list_next(sl);
-  }
-  g_list_free(signs);
-
-  if(!best || best_n < 3)
-  {
-    dt_print(DT_DEBUG_MASKS, "[masks path] inset REJECTED: ras2forms empty");
-    g_list_free_full(new_forms, (GDestroyNotify)dt_masks_free_form);
-    return NULL;
-  }
-
-  dt_print(DT_DEBUG_MASKS,
-           "[masks path] ras2forms: %d forms, best=%d pts",
-           g_list_length(new_forms),
-           best_n);
-
-  // the traced outline, in raster pixels, running the way the anchors do
-  GArray *q = _path_flatten(best->points);
-  g_list_free_full(new_forms, (GDestroyNotify)dt_masks_free_form);
-
-  const int nq = (int)q->len;
-  if(nq < 12)
-  {
-    g_array_free(q, TRUE);
-    return NULL;
-  }
-  const int na = (int)g_list_length((GList *)anchors);
-  GArray *at = g_array_new(FALSE, FALSE, sizeof(_v2_t)); // anchors, raster px
-  for(const GList *l = anchors; l; l = g_list_next(l))
-  {
-    const dt_masks_point_path_t *pt = l->data;
-    const _v2_t p = { _canvas_x(c, pt->corner[0]), _canvas_y(c, pt->corner[1]) };
-    g_array_append_val(at, p);
-  }
-  const double area = _outline_area2(at);
-  if(area * _outline_area2(q) < 0.0)
-    _outline_reverse(q);
-
-  // where each anchor lands: the outline sample nearest its offset position
-  int *land = g_malloc((size_t)na * sizeof(int));
-  int ai = 0;
-  for(const GList *l = anchors; l; l = g_list_next(l), ai++)
-  {
-    const dt_masks_point_path_t *pt = l->data;
-    const _v2_t p = g_array_index(at, _v2_t, ai);
-    // outward normal: the tangent turned away from the side the area lies on
-    _v2_t tan = { pt->ctrl2[0] * c->iw - pt->ctrl1[0] * c->iw,
-                  pt->ctrl2[1] * c->ih - pt->ctrl1[1] * c->ih };
-    if(_v2_len(tan) < 1e-9)
-    {
-      const dt_masks_point_path_t *nx = g_list_next_wraparound(l, anchors)->data;
-      const dt_masks_point_path_t *pv = g_list_prev_wraparound(l)->data;
-      tan = (_v2_t){ (nx->corner[0] - pv->corner[0]) * c->iw, (nx->corner[1] - pv->corner[1]) * c->ih };
-    }
-    tan = _v2_unit(tan);
-    const double sgn = area >= 0.0 ? 1.0 : -1.0;
-    const _v2_t target = { p.x + sgn * offset_px * tan.y, p.y - sgn * offset_px * tan.x };
-    double best_d2 = 1e30;
-    land[ai] = 0;
-    for(int k = 0; k < nq; k++)
-    {
-      const _v2_t d = _v2_sub(_q_at(q, k), target);
-      const double d2 = _v2_dot(d, d);
-      if(d2 < best_d2)
-      {
-        best_d2 = d2;
-        land[ai] = k;
-      }
-    }
-  }
-
-  // keep the anchors that still come in order along the outline, so a part the
-  // offset has squeezed out simply loses its nodes. A jagged outline scatters
-  // the landings, and a single one that lands far ahead must not cost every
-  // node behind it: follow the landings as a walk around the outline and keep
-  // the longest run of them that keeps advancing
-  GArray *keep = g_array_new(FALSE, FALSE, sizeof(int));
-  {
-    long *pos = g_malloc((size_t)na * sizeof(long));
-    int *tail = g_malloc((size_t)na * sizeof(int)); // tail[l]: end of the best run of length l+1
-    int *prev = g_malloc((size_t)na * sizeof(int));
-    int runs = 0;
-    for(int i = 0; i < na; i++)
-    {
-      int d = i ? (land[i] - land[i - 1]) % nq : 0;
-      if(d < 0)
-        d += nq;
-      if(d > nq / 2)
-        d -= nq;
-      pos[i] = i ? pos[i - 1] + d : 0;
-
-      int lo = 0, hi = runs;
-      while(lo < hi)
-      {
-        const int mid = (lo + hi) / 2;
-        if(pos[tail[mid]] < pos[i])
-          lo = mid + 1;
-        else
-          hi = mid;
-      }
-      prev[i] = lo ? tail[lo - 1] : -1;
-      tail[lo] = i;
-      if(lo == runs)
-        runs++;
-    }
-
-    int *run = g_malloc((size_t)(runs > 0 ? runs : 1) * sizeof(int));
-    int n = 0;
-    for(int i = runs ? tail[runs - 1] : -1; i >= 0; i = prev[i])
-      run[n++] = i;
-    // from the start of the run, one lap at most and no two nodes on one sample
-    long first = 0, last = 0;
-    for(int j = n - 1; j >= 0; j--)
-    {
-      const long here = pos[run[j]];
-      if(j == n - 1)
-        first = last = here;
-      else if(here > last + 1 && here - first < nq - 2)
-        last = here;
-      else
-        continue;
-      g_array_append_val(keep, land[run[j]]);
-    }
-    g_free(run);
-    g_free(prev);
-    g_free(tail);
-    g_free(pos);
-  }
-  g_free(land);
-  g_array_free(at, TRUE);
-  if(keep->len < 3)
-  {
-    // everything collapsed onto itself: spread a few nodes over the outline
-    g_array_set_size(keep, 0);
-    for(int i = 0; i < 4; i++)
-    {
-      const int k = (i * nq / 4) % nq;
-      g_array_append_val(keep, k);
-    }
-  }
-
-  // fit the cubics, adding the nodes they need
-  GArray *spans = g_array_new(FALSE, FALSE, sizeof(_span_t));
-  for(int j = 0; j < (int)keep->len; j++)
-  {
-    const int i0 = g_array_index(keep, int, j);
-    const int i1 = g_array_index(keep, int, (j + 1) % keep->len);
-    const int m = ((i1 - i0) % nq + nq) % nq;
-    if(m > 0)
-      _fit_split(q, i0, m, tol_px, 0, spans);
-  }
-  g_array_free(keep, TRUE);
-
-  // each span starts at a node and ends where the next one starts: the node
-  // takes its outgoing handle from the span it opens, its incoming one from the
-  // span it closes
-  const int nn = (int)spans->len;
-  GList *points = NULL;
-  if(nn >= 3)
-  {
-    const float ux = 1.0f / (c->scale * c->iw), uy = 1.0f / (c->scale * c->ih);
-    const float nx0 = c->x0 / c->iw, ny0 = c->y0 / c->ih;
-    for(int j = 0; j < nn; j++)
-    {
-      const _span_t *out = &g_array_index(spans, _span_t, j);
-      const _span_t *in = &g_array_index(spans, _span_t, (j + nn - 1) % nn);
-      const _v2_t here = _q_at(q, out->start);
-      const _v2_t c1 = { here.x - in->h1 * in->t1.x, here.y - in->h1 * in->t1.y };
-      const _v2_t c2 = { here.x + out->h0 * out->t0.x, here.y + out->h0 * out->t0.y };
-
-      dt_masks_point_path_t *pt = calloc(1, sizeof(dt_masks_point_path_t));
-      pt->corner[0] = here.x * ux + nx0;
-      pt->corner[1] = here.y * uy + ny0;
-      pt->ctrl1[0] = c1.x * ux + nx0;
-      pt->ctrl1[1] = c1.y * uy + ny0;
-      pt->ctrl2[0] = c2.x * ux + nx0;
-      pt->ctrl2[1] = c2.y * uy + ny0;
-      pt->border[0] = pt->border[1] = mean_border;
-      pt->state = DT_MASKS_POINT_STATE_USER;
-      points = g_list_prepend(points, pt);
-    }
-    points = g_list_reverse(points);
-  }
-  g_array_free(spans, TRUE);
-  g_array_free(q, TRUE);
-  return points;
-}
-
-// One-shot grow/shrink of form->points by offset_img_px image pixels (up=TRUE
-// grows / outsets, FALSE shrinks / insets): rasterize → EDT offset → re-vectorize
-// → swap in the new points. The caller owns the baseline, the result cache and
-// re-anchoring a clone source. Returns TRUE on success, FALSE on a no-op (too few
-// points, an allocation failure or an empty re-vectorization — form->points is
-// left untouched in that case).
-static gboolean _path_morph_core(dt_masks_form_t *form, const float offset_img_px, const int up)
-{
-  if(g_list_length(form->points) < 3)
-    return FALSE;
-
-  float iwidth, iheight, dummy_w, dummy_h;
-  dt_masks_get_image_size(&dummy_w, &dummy_h, &iwidth, &iheight);
-  if(iwidth <= 0.0f || iheight <= 0.0f)
-    return FALSE;
-
-  // The raster canvas is anchored on the shape's own bounding box, not on the
-  // image: rasterizing on an image-sized canvas would clip everything growing
-  // past the border and re-vectorize it as a straight line along that border.
-  // Pad the box by the grow offset plus some slack, so the morphed outline is
-  // always surrounded by empty canvas and off-image parts survive intact.
-  _path_init_ctrl_points(form); // ctrl points take part in the bbox
-  const dt_masks_point_path_t *bfirst = form->points->data;
-  float bbx0 = bfirst->corner[0], bbx1 = bfirst->corner[0];
-  float bby0 = bfirst->corner[1], bby1 = bfirst->corner[1];
-  for(const GList *pl = form->points; pl; pl = g_list_next(pl))
-  {
-    const dt_masks_point_path_t *p = pl->data;
-    const float xs[3] = { p->corner[0], p->ctrl1[0], p->ctrl2[0] };
-    const float ys[3] = { p->corner[1], p->ctrl1[1], p->ctrl2[1] };
-    for(int k = 0; k < 3; k++)
-    {
-      bbx0 = fminf(bbx0, xs[k]);
-      bbx1 = fmaxf(bbx1, xs[k]);
-      bby0 = fminf(bby0, ys[k]);
-      bby1 = fmaxf(bby1, ys[k]);
-    }
-  }
-
-  // bbox in image pixels, padded by the offset (only a grow needs the room, but
-  // padding a shrink too costs nothing and keeps the mapping uniform) plus a
-  // slack margin that guarantees a few empty pixels around the traced boundary.
-  const float bw_img = fmaxf(1.0f, (bbx1 - bbx0) * iwidth);
-  const float bh_img = fmaxf(1.0f, (bby1 - bby0) * iheight);
-  const float pad_img = fmaxf(offset_img_px, 0.0f) + fmaxf(2.0f, 0.02f * fmaxf(bw_img, bh_img));
-  const float cw_img = bw_img + 2.0f * pad_img;
-  const float ch_img = bh_img + 2.0f * pad_img;
-
-  // Raster resolution and the offset radius (in raster pixels). The tracing
-  // resolution applies to the padded canvas, so the raster cost stays constant
-  // no matter how far the shape extends beyond the image.
-  const char *res_str = dt_conf_get_string_const("masks/path_resize_resolution");
-  const int res_pref = res_str ? atoi(res_str) : 0;
-  const int trace_res = (res_pref > 0) ? res_pref : 2048;
-  // the canvas is anchored on the shape, so a small shape would be blown up to
-  // the full resolution; past two raster pixels per image pixel that only costs
-  // time, the outline cannot get more exact than the image it is drawn on
-  const float rscale = fminf((float)trace_res / fmaxf(cw_img, ch_img), 2.0f);
-
-  const _path_canvas_t canvas = { .rw = MAX(1, (int)(cw_img * rscale + 0.5f)),
-                                  .rh = MAX(1, (int)(ch_img * rscale + 0.5f)),
-                                  .x0 = bbx0 * iwidth - pad_img,
-                                  .y0 = bby0 * iheight - pad_img,
-                                  .scale = rscale,
-                                  .iw = iwidth,
-                                  .ih = iheight };
-  const int rw = canvas.rw, rh = canvas.rh;
-
-  // radius in raster pixels (float for sub-pixel EDT threshold)
-  const float r_float = fmaxf(0.5f, offset_img_px * rscale);
-
-  dt_print(DT_DEBUG_MASKS,
-           "[masks path] inset: rw=%d rh=%d org=%.1f,%.1f r_float=%.2f up=%d",
-           rw,
-           rh,
-           canvas.x0,
-           canvas.y0,
-           r_float,
-           up);
-
-  // New nodes inherit the original mean feather.
-  const float mean_border = _path_mean_border(form);
-
-  // Curve smoothing sets how far the fitted outline may stray from the traced
-  // one. The tolerance is a geometric error expressed in *image* pixels, so it
-  // means the same regardless of the internal tracing resolution; it is then
-  // converted to raster pixels for the fit.
-  const char *smoothing = dt_conf_get_string_const("masks/path_resize_curve_smoothing");
-  const gboolean sharp = !g_strcmp0(smoothing, "sharp");
-  const double alphamax = sharp ? 0.0 : 1.3;
-  const double tol_img = sharp ? 0.5 : 2.0;
-  // The traced outline itself wanders by about a raster pixel (potrace fits it
-  // to within 0.8 of one, on top of the staircase it started from). A tolerance
-  // inside that wobble would make the nodes depend on it, and on a large path,
-  // traced coarsely, they would appear and vanish from one step to the next.
-  // "sharp" asks for the opposite, so it keeps its tolerance
-  const double tol_px = sharp ? tol_img * rscale : fmax(tol_img * rscale, 3.0);
-
-  // rasterize → EDT inset/outset → re-vectorize
-  float *mask = _path_rasterize(form, &canvas);
-  if(!mask)
-    return FALSE;
-
-  float *morphed = _path_morph_edt(mask, rw, rh, r_float, up);
-  dt_free_align(mask);
-  if(!morphed)
-    return FALSE;
-
-  GList *new_points = _path_revectorize(morphed,
-                                        &canvas,
-                                        alphamax,
-                                        tol_px,
-                                        mean_border,
-                                        form->points,
-                                        up ? r_float : -r_float);
-  dt_free_align(morphed);
-  if(!new_points)
-    return FALSE;
-
-  g_list_free_full(form->points, free);
-  form->points = new_points;
-
-  return TRUE;
-}
-
-// Set the path to its baseline morphed by a signed absolute offset (image px),
-// reusing or filling the per-form result cache so every distinct offset is
-// computed from the baseline exactly once. A clone source is re-anchored to the
-// shape on screen. Returns TRUE if a usable shape resulted; FALSE if the morph
-// erased it (the baseline is restored in that case).
-static gboolean
-_path_resize_apply(dt_masks_form_t *form, _resize_state_t *st, const float offset_px)
-{
-  // first node of the *currently displayed* shape, to keep a clone source put
-  const dt_masks_point_path_t *disp = form->points ? form->points->data : NULL;
-  const float old_fx = disp ? disp->corner[0] : 0.0f;
-  const float old_fy = disp ? disp->corner[1] : 0.0f;
-
-  const guint settings = _resize_settings();
-  if(settings != st->settings)
-  {
-    g_hash_table_remove_all(st->results);
-    st->settings = settings;
-  }
-
-  const int key = (int)lroundf(offset_px * RESIZE_KEY_Q);
-  const GList *src =
-    (key == 0) ? st->baseline : g_hash_table_lookup(st->results, GINT_TO_POINTER(key));
-
-  if(src)
-  {
-    // baseline (offset 0) or a cached result: restore it verbatim, no morph
-    g_list_free_full(form->points, free);
-    form->points = _copy_points(src);
-    _path_keep_source(form, old_fx, old_fy);
-    st->offset_px = offset_px;
-    return TRUE;
-  }
-
-  // cache miss: morph a fresh baseline copy, keeping the displayed shape until
-  // the morph succeeds so an over-shrink leaves the current shape (and offset)
-  // untouched instead of snapping back to the baseline.
-  GList *prev = form->points;
-  form->points = _copy_points(st->baseline);
-  if(!_path_morph_core(form, fabsf(offset_px), offset_px > 0.0f))
-  {
-    g_list_free_full(form->points, free);
-    form->points = prev;
-    return FALSE;
-  }
-  g_list_free_full(prev, free);
-  g_hash_table_insert(st->results, GINT_TO_POINTER(key), _copy_points(form->points));
-  _path_keep_source(form, old_fx, old_fy);
-  st->offset_px = offset_px;
-  return TRUE;
-}
-
-// Stepwise grow/shrink driven by the scroll wheel: advance the cumulative offset
-// by one config-sized step from the baseline. Reversing direction or revisiting
-// an offset restores the cached shape losslessly.
-static gboolean _path_resize_morph(dt_masks_form_t *form, const int up)
-{
-  if(g_list_length(form->points) < 3)
-    return FALSE;
-
-  float iwidth, iheight, dummy_w, dummy_h;
-  dt_masks_get_image_size(&dummy_w, &dummy_h, &iwidth, &iheight);
-  if(iwidth <= 0.0f || iheight <= 0.0f)
-    return FALSE;
-
-  _resize_state_t *st = _resize_state_get(form);
-
-  int step_amount;
-  gboolean use_percent;
-  const float step_px =
-    _path_resize_offset_px(st->baseline, iwidth, iheight, &step_amount, &use_percent);
-
-  const float target = st->offset_px + (up ? step_px : -step_px);
-  if(!_path_resize_apply(form, st, target))
-    return FALSE;
-
-  // toast the cumulative offset in the configured unit
-  const int disp =
-    (int)roundf(_path_offset_amount(st->baseline, iwidth, iheight, st->offset_px, use_percent));
-  dt_toast_log(_("resize: %+d %s"), disp, use_percent ? "%" : "px");
-  return TRUE;
-}
-
-// Grow/shrink to an absolute signed amount in the given unit (the mask editor's
-// slider). The amount is measured from the baseline, so +3 then +8 then +3 again
-// lands back on the cached +3 result and 0 restores the baseline. Returns TRUE if
-// a usable shape resulted.
-static gboolean
-_path_resize_amount(dt_masks_form_t *const form, const int amount, const gboolean use_percent)
-{
-  if(!form || g_list_length(form->points) < 3)
-    return FALSE;
-
-  float iwidth, iheight, dummy_w, dummy_h;
-  dt_masks_get_image_size(&dummy_w, &dummy_h, &iwidth, &iheight);
-  if(iwidth <= 0.0f || iheight <= 0.0f)
-    return FALSE;
-
-  _resize_state_t *st = _resize_state_get(form);
-  const float sign = (amount < 0) ? -1.0f : 1.0f;
-  const float offset_px =
-    sign * _path_offset_px(st->baseline, iwidth, iheight, abs(amount), use_percent);
-
-  return _path_resize_apply(form, st, offset_px);
-}
-
-// Report the resize offset currently applied to a form, in the requested unit,
-// so the slider can mirror it (e.g. after a scroll-wheel resize). Returns FALSE
-// (amount 0) when the form has no active resize state.
-static gboolean
-_path_resize_get(dt_masks_form_t *const form, const gboolean use_percent, float *amount)
-{
-  *amount = 0.0f;
-  if(!_resize_states || !form)
-    return FALSE;
-  _resize_state_t *st = g_hash_table_lookup(_resize_states, GINT_TO_POINTER(form->formid));
-  if(!st)
-    return FALSE;
-
-  float iwidth, iheight, dummy_w, dummy_h;
-  dt_masks_get_image_size(&dummy_w, &dummy_h, &iwidth, &iheight);
-  if(iwidth <= 0.0f || iheight <= 0.0f)
-    return FALSE;
-
-  *amount = _path_offset_amount(st->baseline, iwidth, iheight, st->offset_px, use_percent);
-  return TRUE;
 }
 
 static int _path_events_mouse_scrolled(dt_iop_module_t *module,
@@ -3486,7 +1804,7 @@ static int _path_events_mouse_scrolled(dt_iop_module_t *module,
     if(dt_modifier_is(state, GDK_CONTROL_MASK))
     {
       // we try to change the opacity
-      dt_masks_form_change_opacity(module, form, parentid, up ? 0.05f : -0.05f);
+      dt_masks_form_change_opacity(form, parentid, up ? 0.05f : -0.05f);
     }
     else
     {
@@ -3529,26 +1847,73 @@ static int _path_events_mouse_scrolled(dt_iop_module_t *module,
            0.5f);
 
         dt_conf_set_float(DT_MASKS_CONF(form->type, path, border), masks_border);
-        // a resize restores the baseline's borders wholesale, so drop it
-        // here as _path_modify_property does for the same property
-        _resize_state_invalidate(form->formid);
-        dt_toast_log(_("fade-out border: %3.2f%%"),
+        dt_toast_log(_("feather size: %3.2f%%"),
                      feather_size * 50.0f / g_list_length(form->points));
-      }
-      else if(dt_modifier_is(state, GDK_CONTROL_MASK | GDK_SHIFT_MASK) &&
-              gui->edit_mode == DT_MASKS_EDIT_FULL)
-      {
-        // legacy resize: scale all nodes towards/away from the centroid
-        if(!_path_resize_centroid(form, up))
-          return 1;
-        // the scaled outline is the new baseline for shrink/grow
-        _resize_state_invalidate(form->formid);
       }
       else if(gui->edit_mode == DT_MASKS_EDIT_FULL)
       {
-        // grow/shrink: rasterize, inset/outset, re-vectorize
-        if(!_path_resize_morph(form, up))
-          return 1;
+        // get the center of gravity of the form (like if it was a simple polygon)
+        float bx = 0.0f;
+        float by = 0.0f;
+        float surf = 0.0f;
+
+        for(const GList *form_points = form->points;
+            form_points;
+            form_points = g_list_next(form_points))
+        {
+          const GList *next =
+            g_list_next_wraparound(form_points, form->points); // next w/ wrap
+          dt_masks_point_path_t *point1 = form_points->data; // kth element of form->points
+          dt_masks_point_path_t *point2 = next->data;
+
+          surf += point1->corner[0] * point2->corner[1]
+            - point2->corner[0] * point1->corner[1];
+
+          bx += (point1->corner[0] + point2->corner[0])
+                * (point1->corner[0] * point2->corner[1]
+                   - point2->corner[0] * point1->corner[1]);
+          by += (point1->corner[1] + point2->corner[1])
+                * (point1->corner[0] * point2->corner[1]
+                   - point2->corner[0] * point1->corner[1]);
+        }
+        bx /= 3.0f * surf;
+        by /= 3.0f * surf;
+
+        surf = sqrtf(fabsf(surf));
+        if(!up && surf < 0.001f) return 1;
+        if(up && surf > 2.0f) return 1;
+
+        // now we move each point
+        for(GList *l = form->points; l; l = g_list_next(l))
+        {
+          dt_masks_point_path_t *point = l->data;
+          const float x = dt_masks_change_size(up, point->corner[0] - bx, -FLT_MAX, FLT_MAX);
+          const float y = dt_masks_change_size(up, point->corner[1] - by, -FLT_MAX, FLT_MAX);
+
+          // we stretch ctrl points
+          const float ct1x = dt_masks_change_size
+            (up, point->ctrl1[0] - point->corner[0], -FLT_MAX, FLT_MAX);
+          const float ct1y = dt_masks_change_size
+            (up, point->ctrl1[1] - point->corner[1], -FLT_MAX, FLT_MAX);
+          const float ct2x = dt_masks_change_size
+            (up, point->ctrl2[0] - point->corner[0], -FLT_MAX, FLT_MAX);
+          const float ct2y = dt_masks_change_size
+            (up, point->ctrl2[1] - point->corner[1], -FLT_MAX, FLT_MAX);
+
+          // and we set the new points
+          point->corner[0] = bx + x;
+          point->corner[1] = by + y;
+          point->ctrl1[0] = point->corner[0] + ct1x;
+          point->ctrl1[1] = point->corner[1] + ct1y;
+          point->ctrl2[0] = point->corner[0] + ct2x;
+          point->ctrl2[1] = point->corner[1] + ct2y;
+        }
+
+        // now the redraw/save stuff
+        _path_init_ctrl_points(form);
+
+        surf = dt_masks_change_size(up, surf, -FLT_MAX, FLT_MAX);
+        dt_toast_log(_("size: %3.2f%%"), surf * 50.0f);
       }
       else
       {
@@ -3653,6 +2018,7 @@ static int _path_events_button_pressed(dt_iop_module_t *module,
         dt_masks_iop_update(crea_module);
       }
 
+      dt_dev_masks_selection_change(darktable.develop, crea_module, form->formid);
       gui->creation_module = NULL;
 
       if(gui->creation_continuous)
@@ -3769,72 +2135,20 @@ static int _path_events_button_pressed(dt_iop_module_t *module,
       dt_control_queue_redraw_center();
       return 1;
     }
-    else if((gui->form_selected || gui->source_selected) && gui->edit_mode == DT_MASKS_EDIT_FULL &&
-            dt_modifiers_include(state, GDK_CONTROL_MASK))
-    {
-      // Modifier scheme (matches the rotate combo used elsewhere for masks):
-      // - CTRL: rotate only the shape under the pointer (source or target)
-      // - CTRL+SHIFT: rotate both shapes together about their centroids
-      gui->rotate_about_source = FALSE;
-      if(dt_modifiers_include(state, GDK_SHIFT_MASK))
-      {
-        gui->form_rotating = TRUE;
-        gui->counter_rotate_source = FALSE; // joint rotation
-        // If the joint rotation was grabbed on the source, the mouse circles the
-        // source centroid; measure its angular sweep there so the rotation gain
-        // matches grabbing the target (see rotate_about_source in masks.h).
-        gui->rotate_about_source = gui->source_selected;
-      }
-      else if(gui->source_selected)
-      {
-        gui->source_rotating = TRUE; // source only
-      }
-      else
-      {
-        gui->form_rotating = TRUE;
-        gui->counter_rotate_source = TRUE; // target only, source stays put
-      }
-
-      gui->point_edited = -1;
-      gui->seg_selected = -1;
-
-      // the rotation pivot is recomputed each motion event from the displayed
-      // outline (see the form_rotating/source_rotating branches in mouse_moved);
-      // here we only record the initial mouse position for the incremental delta
-      gui->scrollx = gui->scrolly = 0.0f;
-      gui->dx = pzx;
-      gui->dy = pzy;
-      return 1;
-    }
     else if(gui->source_selected && gui->edit_mode == DT_MASKS_EDIT_FULL)
     {
       if(!gpt) return 0;
       // we start the form dragging
       gui->source_dragging = TRUE;
       gui->point_edited = -1;
-      // Anchor the drag on the (unrotated) source position rather than the
-      // displayed corner gpt->source[2]: when the source is rotated
-      // (source[2] != 0) the displayed corner differs from form->source, so
-      // grabbing the corner would snap the anchor onto it and make the source
-      // jump on every click. Use the forward-transformed source position so the
-      // offset is computed against the same point that form->source represents.
-      float anchor[2] = { form->source[0] * iwidth, form->source[1] * iheight };
-      dt_dev_distort_transform(darktable.develop, anchor, 1);
-      gui->dx = anchor[0] - gui->posx;
-      gui->dy = anchor[1] - gui->posy;
+      gui->dx = gpt->source[2] - gui->posx;
+      gui->dy = gpt->source[3] - gui->posy;
       return 1;
     }
     else if(gui->form_selected && gui->edit_mode == DT_MASKS_EDIT_FULL)
     {
       gui->form_dragging = TRUE;
       gui->point_edited = -1;
-      // gpt is only refreshed by a redraw (dt_masks_gui_form_create, from
-      // post_expose). If the shape or the view changed since, as after an
-      // edit elsewhere or on the first click in edit mode, its corner is stale
-      // and the drag would jump the shape away, so it is refreshed here, for
-      // one shape only. gpt stays the same struct
-      dt_masks_gui_form_create(form, gui, index, module);
-      if(!gpt->points || gpt->points_count == 0) return 0;
       gui->dx = gpt->points[2] - gui->posx;
       gui->dy = gpt->points[3] - gui->posy;
       return 1;
@@ -3903,19 +2217,6 @@ static int _path_events_button_pressed(dt_iop_module_t *module,
                                              point->ctrl1[0], point->ctrl1[1],
                                              point->ctrl2[0], point->ctrl2[1],
                                              iwidth/iheight);
-      // a handle on its corner, or within rounding of it, has no usable
-      // length or direction, so there is no ratio or angle to keep: moving
-      // the other one with it would throw that one to infinity. Lengths are
-      // in image heights, as in _get_ctrl_scale(), so the limit is a pixel
-      const float aspect = iwidth / iheight;
-      const float len1 = dt_fast_hypotf((point->ctrl1[0] - point->corner[0]) * aspect,
-                                        point->ctrl1[1] - point->corner[1]);
-      const float len2 = dt_fast_hypotf((point->ctrl2[0] - point->corner[0]) * aspect,
-                                        point->ctrl2[1] - point->corner[1]);
-      if(!(len1 >= 1.0f / iheight && len2 >= 1.0f / iheight)
-         && (gui->bezier_mode == DT_MASKS_BEZIER_NONE
-             || gui->bezier_mode == DT_MASKS_BEZIER_SING_SYMM))
-        gui->bezier_mode = DT_MASKS_BEZIER_SINGLE;
 
       dt_control_queue_redraw_center();
       return 1;
@@ -3930,10 +2231,7 @@ static int _path_events_button_pressed(dt_iop_module_t *module,
     else if(gui->seg_selected >= 0)
     {
       gui->point_edited = -1;
-      // add a node with SHIFT+click on a segment. This used to be CTRL+click,
-      // but CTRL is now reserved for the rotate gesture, and SHIFT matches the
-      // add-node modifier used by brushes.
-      if(dt_modifier_is(state, GDK_SHIFT_MASK))
+      if(dt_modifier_is(state, GDK_CONTROL_MASK))
       {
         // we add a new point to the path
         dt_masks_point_path_t *bzpt = malloc(sizeof(dt_masks_point_path_t));
@@ -4008,8 +2306,7 @@ static int _path_events_button_pressed(dt_iop_module_t *module,
       }
 
       // we delete or remove the shape
-      _resize_state_invalidate(form->formid);
-      dt_masks_remove_shape(module, form, parentid);
+      dt_masks_form_remove(module, NULL, form);
       dt_control_queue_redraw_center();
       return 1;
     }
@@ -4025,7 +2322,6 @@ static int _path_events_button_pressed(dt_iop_module_t *module,
     gui->point_selected = -1;
     _path_init_ctrl_points(form);
 
-    _resize_state_invalidate(form->formid);
     dt_dev_add_masks_history_item(darktable.develop, module, TRUE);
 
     // we recreate the form points
@@ -4081,7 +2377,8 @@ static int _path_events_button_pressed(dt_iop_module_t *module,
     }
 
     // we remove the shape
-    dt_masks_remove_shape(module, form, parentid);
+    dt_dev_masks_list_remove(darktable.develop, form->formid, parentid);
+    dt_masks_form_remove(module, dt_masks_get_from_id(darktable.develop, parentid), form);
     return 1;
   }
 
@@ -4104,21 +2401,33 @@ static int _path_events_button_released(dt_iop_module_t *module,
   dt_masks_form_gui_points_t *gpt = g_list_nth_data(gui->points, index);
   if(!gpt) return 0;
 
+  float wd, ht; // Backbuffer width and height
+  float iwidth, iheight; // Image width and height
+  dt_masks_get_image_size(&wd, &ht, &iwidth, &iheight);
+
   if(gui->form_dragging)
   {
-    // the move was already applied incrementally, tick by tick, in
-    // mouse_moved (each tick recomputes its own delta from the *current*
-    // corner, so the shape is already at the correct final position by the
-    // time the button comes up) -- just finalise. Do NOT recompute pts from
-    // this release event's own pzx/pzy and re-apply a second, independent
-    // delta here: that used the constant press-time anchor (gui->dx/dy)
-    // against whatever position this one event happens to carry, so any
-    // discrepancy between it and the last mouse_moved tick's position -- a
-    // slightly stale/short release event is enough -- silently re-moved the
-    // already-correctly-placed shape a second time, observed live as the
-    // shape snapping to a wrong position (typically the image's top-left
-    // corner) right on mouse-up.
+    // we end the form dragging
     gui->form_dragging = FALSE;
+
+    // we get point0 new values
+    dt_masks_point_path_t *point = form->points->data;
+    float pts[2] = { pzx * wd + gui->dx, pzy * ht + gui->dy };
+    dt_dev_distort_backtransform(darktable.develop, pts, 1);
+    const float dx = pts[0] / iwidth - point->corner[0];
+    const float dy = pts[1] / iheight - point->corner[1];
+
+    // we move all points
+    for(GList *points = form->points; points; points = g_list_next(points))
+    {
+      point = (dt_masks_point_path_t *)points->data;
+      point->corner[0] += dx;
+      point->corner[1] += dy;
+      point->ctrl1[0] += dx;
+      point->ctrl1[1] += dy;
+      point->ctrl2[0] += dx;
+      point->ctrl2[1] += dy;
+    }
 
     dt_dev_add_masks_history_item(darktable.develop, module, TRUE);
 
@@ -4127,39 +2436,16 @@ static int _path_events_button_released(dt_iop_module_t *module,
 
     return 1;
   }
-  else if(gui->form_rotating)
-  {
-    // rotation was applied incrementally in mouse_moved; just finalise
-    gui->form_rotating = FALSE;
-    gui->rotate_about_source = FALSE;
-    gui->scrollx = gui->scrolly = 0.0f;
-    // the shape changed, so the shrink/grow baseline is stale
-    _resize_state_invalidate(form->formid);
-
-    dt_dev_add_masks_history_item(darktable.develop, module, TRUE);
-    dt_masks_gui_form_create(form, gui, index, module);
-
-    return 1;
-  }
-  else if(gui->source_rotating)
-  {
-    gui->source_rotating = FALSE;
-    gui->scrollx = gui->scrolly = 0.0f;
-
-    dt_dev_add_masks_history_item(darktable.develop, module, TRUE);
-    dt_masks_gui_form_create(form, gui, index, module);
-
-    return 1;
-  }
   else if(gui->source_dragging)
   {
-    // same reasoning as gui->form_dragging just above: mouse_moved already
-    // set form->source fresh on every tick, so recomputing it again here
-    // from this release event's own pzx/pzy is redundant and risks
-    // re-moving the already-correctly-placed source a second time if this
-    // event's position ever diverges from the last tick's.
+    // we end the form dragging
     gui->source_dragging = FALSE;
 
+    // we change the source value
+    float pts[2] = { pzx * wd + gui->dx, pzy * ht + gui->dy };
+    dt_dev_distort_backtransform(darktable.develop, pts, 1);
+    form->source[0] = pts[0] / iwidth;
+    form->source[1] = pts[1] / iheight;
     dt_dev_add_masks_history_item(darktable.develop, module, TRUE);
 
     // we recreate the form points
@@ -4171,22 +2457,13 @@ static int _path_events_button_released(dt_iop_module_t *module,
   {
     gui->seg_dragging = -1;
     gpt->clockwise = _path_is_clockwise(form);
-    _resize_state_invalidate(form->formid);
     dt_dev_add_masks_history_item(darktable.develop, module, TRUE);
     return 1;
   }
   else if(gui->point_dragging >= 0)
   {
-    // the move was already applied, tick by tick, in mouse_moved (each tick
-    // sets point->corner/ctrl1/ctrl2 to their fresh absolute position) -- the
-    // node is already at the correct final position by the time the button
-    // comes up. Do NOT recompute pts from this release event's own pzx/pzy
-    // and re-apply a second, independent delta on top here: same anti-pattern
-    // as gui->form_dragging above, just at node granularity -- an event whose
-    // position happens to differ from the last mouse_moved tick (e.g. a
-    // spurious/stale release carrying a leftover (0,0)) silently re-moved the
-    // already-correctly-placed node a second time, observed live as the node
-    // snapping to the image's top-left corner right on mouse-up.
+    dt_masks_point_path_t *point
+        = (dt_masks_point_path_t *)g_list_nth_data(form->points, gui->point_dragging);
     gui->point_dragging = -1;
     if(gui->scrollx != 0.0f || gui->scrolly != 0.0f)
     {
@@ -4194,8 +2471,20 @@ static int _path_events_button_released(dt_iop_module_t *module,
       return 1;
     }
     gui->scrollx = gui->scrolly = 0;
+    float pts[2] = { pzx * wd, pzy * ht };
+    dt_dev_distort_backtransform(darktable.develop, pts, 1);
+    const float dx = pts[0] / iwidth - point->corner[0];
+    const float dy = pts[1] / iheight - point->corner[1];
 
-    _resize_state_invalidate(form->formid);
+    point->corner[0] += dx;
+    point->corner[1] += dy;
+    point->ctrl1[0] += dx;
+    point->ctrl1[1] += dy;
+    point->ctrl2[0] += dx;
+    point->ctrl2[1] += dy;
+
+    _path_init_ctrl_points(form);
+
     dt_dev_add_masks_history_item(darktable.develop, module, TRUE);
 
     // we recreate the form points
@@ -4209,12 +2498,17 @@ static int _path_events_button_released(dt_iop_module_t *module,
     dt_masks_point_path_t *point
         = (dt_masks_point_path_t *)g_list_nth_data(form->points, gui->feather_dragging);
     gui->feather_dragging = -1;
+    float pts[2] = { pzx * wd, pzy * ht };
+    dt_dev_distort_backtransform(darktable.develop, pts, 1);
+
+    _update_bezier_ctrl_points(point, pts[0] / iwidth, pts[1] / iheight,
+                               gui->bezier_ctrl, gui->bezier_mode,
+                               gui->bezier_ctrl_angle, gui->bezier_ctrl_scale, iwidth/iheight);
     gui->bezier_mode = DT_MASKS_BEZIER_NONE;
     point->state = DT_MASKS_POINT_STATE_USER;
 
     _path_init_ctrl_points(form);
 
-    _resize_state_invalidate(form->formid);
     dt_dev_add_masks_history_item(darktable.develop, module, TRUE);
 
     // we recreate the form points
@@ -4398,7 +2692,6 @@ static int _path_events_mouse_moved(dt_iop_module_t *module,
   else if(gui->form_dragging || gui->source_dragging)
   {
     float pts[2] = { pzx * wd + gui->dx, pzy * ht + gui->dy };
-    dt_masks_clamp_move_pts(pts, wd, ht);
     dt_dev_distort_backtransform(darktable.develop, pts, 1);
 
     // we move all points
@@ -4417,7 +2710,6 @@ static int _path_events_mouse_moved(dt_iop_module_t *module,
         point->ctrl2[0] += dx;
         point->ctrl2[1] += dy;
       }
-      dt_masks_path_resize_follow_move(form->formid, dx, dy);
     }
     else
     {
@@ -4426,147 +2718,6 @@ static int _path_events_mouse_moved(dt_iop_module_t *module,
     }
 
     // we recreate the form points
-    dt_masks_gui_form_create(form, gui, index, module);
-    dt_control_queue_redraw_center();
-    return 1;
-  }
-  else if(gui->source_rotating)
-  {
-    if(!gpt || gpt->source_count < 6)
-    {
-      gui->dx = pzx;
-      gui->dy = pzy;
-      return 1;
-    }
-
-    const float cmx = pzx * wd;
-    const float cmy = pzy * ht;
-    const float pmx = gui->dx * wd;
-    const float pmy = gui->dy * ht;
-
-    // Rotate the source around its area centroid (computed from the dense
-    // outline, which follows the nb*3 control-point entries). The centroid is
-    // rotation-invariant, so the source spins in place; it is the same pivot used
-    // by the source display and (approximately) the pixel sampler, so the overlay
-    // tracks the cloned/healed result. The destination is untouched.
-    const int off = _nb_wctrl_points(g_list_length(form->points));
-    float cx = cmx, cy = cmy;
-    if(gpt->source_count - off >= 3)
-      _path_centroid(&gpt->source[off * 2], gpt->source_count - off, 2, &cx, &cy);
-
-    float dv = atan2f(cmy - cy, cmx - cx) - atan2f(pmy - cy, pmx - cx);
-    if(fabsf(dv) > M_PI_F)
-      dv -= copysignf(DT_2PI_F, dv);
-
-    form->source[2] += dv;
-
-    gui->dx = pzx;
-    gui->dy = pzy;
-
-    dt_masks_gui_form_create(form, gui, index, module);
-    dt_control_queue_redraw_center();
-    return 1;
-  }
-  else if(gui->form_rotating)
-  {
-    // Rotate in screen (backbuffer pixel) space for perfect visual pivot.
-    // The outer gpt (fetched at top of function) already has the current display positions.
-    if(!gpt || gpt->points_count < 6)
-    {
-      // not enough data; just swallow the event
-      gui->dx = pzx;
-      gui->dy = pzy;
-      return 1;
-    }
-
-    // current and previous mouse in backbuffer pixels
-    const float cmx = pzx * wd;
-    const float cmy = pzy * ht;
-    const float pmx = gui->dx * wd;
-    const float pmy = gui->dy * ht;
-
-    // area centroid of the shape on screen, computed from the dense outline
-    // (which follows the nb*3 control-point entries) so the destination spins
-    // around its rotation-invariant centroid -- the same point the source and
-    // the rasterized mask rotate about (see the note in _path_get_pts_border).
-    const int nc = g_list_length(form->points);
-    const int off = _nb_wctrl_points(nc);
-    float cx = cmx, cy = cmy;
-    if(gpt->points_count - off >= 3)
-      _path_centroid(&gpt->points[off * 2], gpt->points_count - off, 2, &cx, &cy);
-
-    // Pivot used to read the mouse's angular sweep. For a joint rotation grabbed
-    // on the source, the mouse circles the source centroid, which is offset from
-    // the destination centroid; measuring the sweep about the destination would
-    // under-report the angle (smaller subtended angle at a distant pivot) and
-    // make the source feel "heavier" to rotate. Measure about the source centroid
-    // in that case. The destination geometry is still rotated about cx,cy below.
-    float mx = cx, my = cy;
-    if(gui->rotate_about_source && gpt->source_count - off >= 3)
-      _path_centroid(&gpt->source[off * 2], gpt->source_count - off, 2, &mx, &my);
-
-    float dv = atan2f(cmy - my, cmx - mx) - atan2f(pmy - my, pmx - mx);
-    if(fabsf(dv) > M_PI_F)
-      dv -= copysignf(DT_2PI_F, dv);
-    const float c = cosf(dv);
-    const float s = sinf(dv);
-
-    // The source is derived from the destination shape (translated by the
-    // source-to-target offset), so rotating the destination geometry already
-    // rotates the source by the same amount around its own centroid -- provided
-    // that offset stays constant. Remember the reference corner (first node,
-    // which anchors the offset) so we can hold the offset fixed below; otherwise
-    // the source would orbit the destination instead of spinning in place.
-    dt_masks_point_path_t *const pt0 = form->points ? form->points->data : NULL;
-    const float ref_old[2] = { pt0 ? pt0->corner[0] : 0.f, pt0 ? pt0->corner[1] : 0.f };
-
-    // Rotate each node's three control points (ctrl1, corner, ctrl2) around the
-    // screen centroid and project them back to image coordinates in one batch,
-    // then scatter the result into the path nodes.
-    float *const npts = dt_alloc_align_float((size_t)nc * 6);
-    if(npts)
-    {
-      dt_masks_rotate_ctrl_points(
-        darktable.develop, gpt->points, gpt->points_count, nc, cx, cy, c, s, iwidth, iheight, npts);
-
-      int k = 0;
-      for(GList *l = form->points; l; l = g_list_next(l), k++)
-      {
-        dt_masks_point_path_t *pt = l->data;
-        pt->ctrl1[0] = npts[k * 6 + 0];
-        pt->ctrl1[1] = npts[k * 6 + 1];
-        pt->corner[0] = npts[k * 6 + 2];
-        pt->corner[1] = npts[k * 6 + 3];
-        pt->ctrl2[0] = npts[k * 6 + 4];
-        pt->ctrl2[1] = npts[k * 6 + 5];
-      }
-      dt_free_align(npts);
-    }
-
-    // Source bookkeeping only matters for clone/heal forms (those with a source).
-    // - joint rotation: both shapes rotate by dv. The source inherits the
-    //   rotation from the destination geometry, so source[2] is left untouched.
-    // - target-only rotation: cancel that inherited rotation so the source keeps
-    //   its current orientation.
-    if(form->type & DT_MASKS_CLONE)
-    {
-      if(gui->counter_rotate_source)
-        form->source[2] -= dv;
-
-      // Hold the source-to-target offset constant by shifting the source anchor
-      // by the displacement of the reference corner. This keeps the source
-      // centroid in place (it spins or stays, but never orbits).
-      if(pt0)
-      {
-        form->source[0] += pt0->corner[0] - ref_old[0];
-        form->source[1] += pt0->corner[1] - ref_old[1];
-      }
-    }
-
-    // remember current mouse (backbuffer-normalized) for next incremental step
-    gui->dx = pzx;
-    gui->dy = pzy;
-
     dt_masks_gui_form_create(form, gui, index, module);
     dt_control_queue_redraw_center();
     return 1;
@@ -4599,6 +2750,7 @@ static int _path_events_mouse_moved(dt_iop_module_t *module,
       {
         gui->feather_selected = k;
         gui->bezier_ctrl = DT_MASKS_PATH_CTRL1;
+        dt_control_queue_redraw_center();
         return 1;
       }
 
@@ -4609,6 +2761,7 @@ static int _path_events_mouse_moved(dt_iop_module_t *module,
       {
         gui->feather_selected = k;
         gui->bezier_ctrl = DT_MASKS_PATH_CTRL2;
+        dt_control_queue_redraw_center();
         return 1;
       }
     }
@@ -4619,6 +2772,7 @@ static int _path_events_mouse_moved(dt_iop_module_t *module,
        && pzy - gpt->points[k * 6 + 3] < as)
     {
       gui->point_selected = k;
+      dt_control_queue_redraw_center();
       return 1;
     }
   }
@@ -4633,6 +2787,7 @@ static int _path_events_mouse_moved(dt_iop_module_t *module,
        && pzy - gpt->points[k * 6 + 3] < as)
     {
       gui->point_selected = k;
+      dt_control_queue_redraw_center();
       return 1;
     }
 
@@ -4643,24 +2798,20 @@ static int _path_events_mouse_moved(dt_iop_module_t *module,
        && pzy - gpt->border[k * 6 + 1] < as)
     {
       gui->point_border_selected = k;
+      dt_control_queue_redraw_center();
       return 1;
     }
   }
 
   // are we inside the form or the borders or near a segment ???
   gboolean in = FALSE, inb = FALSE, ins = FALSE;
-  int nearest = 0;
+  int near = 0;
   float dist = 0;
-  _path_get_distance(pzx, pzy, as, gui, index, nb, &in, &inb, &nearest, &ins, &dist);
-  // Note: segment selection is intentionally NOT gated on select_only_border
-  // (SHIFT). SHIFT now also means "add a node on a segment" (matching brushes),
-  // and SHIFT is what sets select_only_border -- gating here would make the
-  // segment deselect under SHIFT and break add-node. Border handles are matched
-  // earlier (and return first), so this only enables SHIFT+click add-node.
-  gui->seg_selected = dist < sqf(as) ? nearest : -1;
+  _path_get_distance(pzx, pzy, as, gui, index, nb, &in, &inb, &near, &ins, &dist);
+  gui->seg_selected = !gui->select_only_border && dist < sqf(as) ? near : -1;
 
   // no segment selected, set form or source selection
-  if(nearest < 0)
+  if(near < 0)
   {
     if(ins)
     {
@@ -4677,6 +2828,7 @@ static int _path_events_mouse_moved(dt_iop_module_t *module,
       gui->form_selected = TRUE;
     }
   }
+  dt_control_queue_redraw_center();
   if(!gui->form_selected && !gui->border_selected && gui->seg_selected < 0)
     return 0;
   if(gui->edit_mode != DT_MASKS_EDIT_FULL)
@@ -4697,25 +2849,26 @@ static void _path_events_post_expose(cairo_t *cr,
   // draw path
   if(gpt->points_count > _nb_wctrl_points(nb) + 6)
   {
+    cairo_move_to(cr, gpt->points[nb * 6], gpt->points[nb * 6 + 1]);
     int seg = 1, seg2 = 0;
-    int start = _nb_wctrl_points(nb);
-    for(int i = start; i < gpt->points_count; i++)
+    for(int i = _nb_wctrl_points(nb); i < gpt->points_count; i++)
     {
+      cairo_line_to(cr, gpt->points[i * 2], gpt->points[i * 2 + 1]);
       // we decide to highlight the form segment by segment
       if(gpt->points[i * 2 + 1] == gpt->points[seg * 6 + 3]
          && gpt->points[i * 2] == gpt->points[seg * 6 + 2])
       {
         // this is the end of the last segment, so we have to draw it
 
-        dt_masks_stroke_polyline
-          (cr, gpt->points, start, i, FALSE, FALSE, FALSE,
+        dt_masks_line_stroke
+          (cr, FALSE, FALSE,
            (gui->group_selected == index)
            && (gui->form_selected || gui->form_dragging || gui->seg_selected == seg2),
            zoom_scale);
         // and we update the segment number
         seg = (seg + 1) % nb;
         seg2++;
-        start = i;
+        cairo_move_to(cr, gpt->points[i * 2], gpt->points[i * 2 + 1]);
       }
     }
   }
@@ -4756,26 +2909,25 @@ static void _path_events_post_expose(cairo_t *cr,
       || gui->group_selected == index)
      && gpt->border_count > _nb_wctrl_points(nb) + 6)
   {
-    int start = -1;
+    int dep = 1;
     for(int i = _nb_wctrl_points(nb); i < gpt->border_count; i++)
     {
       if(gpt->border[i * 2] == DT_INVALID_COORDINATE)
       {
-        // break the polyline at each self-intersection cut so cairo
-        // doesn't draw a shortcut line_to across the invalid region
-        if(start >= 0)
-          dt_masks_stroke_polyline(cr, gpt->border, start, i - 1, FALSE, TRUE, FALSE,
-                                   gui->border_selected, zoom_scale);
-        start = -1;
         if(gpt->border[i * 2 + 1] == DT_INVALID_COORDINATE) break;
         i = gpt->border[i * 2 + 1] - 1;
         continue;
       }
-      if(start < 0) start = i;
+      if(dep)
+      {
+        cairo_move_to(cr, gpt->border[i * 2], gpt->border[i * 2 + 1]);
+        dep = 0;
+      }
+      else
+        cairo_line_to(cr, gpt->border[i * 2], gpt->border[i * 2 + 1]);
     }
-    if(start >= 0)
-      dt_masks_stroke_polyline(cr, gpt->border, start, gpt->border_count - 1, FALSE, TRUE, FALSE,
-                               gui->border_selected, zoom_scale);
+    // we execute the drawing
+    dt_masks_line_stroke(cr, TRUE, FALSE, gui->border_selected, zoom_scale);
 
     // we draw the path segment by segment
     for(int k = 0; k < nb; k++)
@@ -4871,8 +3023,15 @@ static void _path_events_post_expose(cairo_t *cr,
     dt_masks_stroke_arrow(cr, gui, index, zoom_scale);
 
     // we draw the source
-    dt_masks_stroke_polyline
-      (cr, gpt->source, _nb_wctrl_points(nb), gpt->source_count - 1, TRUE, FALSE, TRUE,
+    cairo_move_to(cr, gpt->source[nb * 6], gpt->source[nb * 6 + 1]);
+
+    for(int i = _nb_wctrl_points(nb); i < gpt->source_count; i++)
+      cairo_line_to(cr, gpt->source[i * 2], gpt->source[i * 2 + 1]);
+
+    cairo_line_to(cr, gpt->source[nb * 6], gpt->source[nb * 6 + 1]);
+
+    dt_masks_line_stroke
+      (cr, FALSE, TRUE,
        (gui->group_selected == index) && (gui->form_selected || gui->form_dragging),
        zoom_scale);
   }
@@ -5010,7 +3169,7 @@ static void _path_falloff(float *const restrict buffer,
                           const int bw)
 {
   // segment length
-  int l = dt_fast_hypotf(p1[0] - p0[0], p1[1] - p0[1]) + 1;
+  int l = sqrtf(sqf(p1[0] - p0[0]) + sqf(p1[1] - p0[1])) + 1;
 
   const float lx = p1[0] - p0[0];
   const float ly = p1[1] - p0[1];
@@ -5435,7 +3594,8 @@ static void _path_falloff_roi(float *buffer,
                               const int bh)
 {
   // segment length
-  const int l = dt_fast_hypotf(p1[0] - p0[0], p1[1] - p0[1]) + 1;
+  const int l = sqrtf((p1[0] - p0[0]) * (p1[0] - p0[0])
+                      + (p1[1] - p0[1]) * (p1[1] - p0[1])) + 1;
 
   const float lx = p1[0] - p0[0];
   const float ly = p1[1] - p0[1];
@@ -5462,13 +3622,12 @@ static void _path_falloff_roi(float *buffer,
 }
 
 // build a stamp which can be combined with other shapes in the same group
-// prerequisite: 'buffer' is all zeros, unless extent is given
+// prerequisite: 'buffer' is all zeros
 static int _path_get_mask_roi(const dt_iop_module_t *const module,
                               const dt_dev_pixelpipe_iop_t *const piece,
                               dt_masks_form_t *const form,
                               const dt_iop_roi_t *roi,
-                              float *buffer,
-                              dt_masks_extent_t *const extent)
+                              float *buffer)
 {
   if(!module) return 0;
   double start = dt_get_debug_wtime();
@@ -5595,7 +3754,6 @@ static int _path_get_mask_roi(const dt_iop_module_t *const module,
   {
     dt_free_align(points);
     dt_free_align(border);
-    if(extent) *extent = (dt_masks_extent_t){ 0, 0, 0, 0 };
     return 1;
   }
 
@@ -5607,20 +3765,6 @@ static int _path_get_mask_roi(const dt_iop_module_t *const module,
   dt_print(DT_DEBUG_MASKS | DT_DEBUG_PERF,
            "[masks %s] path_fill min max took %0.04f sec", form->name,
            dt_get_lap_time(&start2));
-
-  if(extent)
-  {
-    // what the fills below write: the path and its feather, plus the pixel
-    // either side that the falloff adds against rounding gaps
-    const int x0 = CLAMP(floorf(xmin) - 3.0f, 0.0f, (float)width);
-    const int y0 = CLAMP(floorf(ymin) - 3.0f, 0.0f, (float)height);
-    const int x1 = CLAMP(ceilf(xmax) + 4.0f, (float)x0, (float)width);
-    const int y1 = CLAMP(ceilf(ymax) + 4.0f, (float)y0, (float)height);
-    DT_OMP_FOR()
-    for(int y = y0; y < y1; y++)
-      memset(buffer + (size_t)y * width + x0, 0, sizeof(float) * (x1 - x0));
-    *extent = (dt_masks_extent_t){ x0, y0, x1, y1 };
-  }
 
   dt_print(DT_DEBUG_MASKS | DT_DEBUG_PERF,
            "[masks %s] path_fill clear mask took %0.04f sec", form->name,
@@ -5661,7 +3805,6 @@ static int _path_get_mask_roi(const dt_iop_module_t *const module,
       // roi lies completely within path
       for(size_t k = 0; k < (size_t)width * height; k++)
         buffer[k] = 1.0f;
-      if(extent) *extent = (dt_masks_extent_t){ 0, 0, width, height };
     }
     else
     {
@@ -5721,7 +3864,7 @@ static int _path_get_mask_roi(const dt_iop_module_t *const module,
       const int yymin = MAX(ymin, 0);
       const int yymax = MIN(ymax, height - 1);
 
-      DT_OMP_FOR_CAP_THREADS(MIN(8, dt_get_num_threads()), )
+      DT_OMP_FOR(num_threads(MIN(8, dt_get_num_threads())))
       for(int yy = yymin; yy <= yymax; yy++)
       {
         int state = 0;
@@ -5840,21 +3983,12 @@ static GSList *_path_setup_mouse_actions(const dt_masks_form_t *const form)
                                      _("[PATH on node] remove the node"));
   lm = dt_mouse_action_create_simple(lm, DT_MOUSE_ACTION_RIGHT, 0,
                                      _("[PATH on feather] reset curvature"));
-  lm = dt_mouse_action_create_simple(
-    lm, DT_MOUSE_ACTION_LEFT, GDK_SHIFT_MASK, _("[PATH on segment] add node"));
-  lm = dt_mouse_action_create_simple(lm,
-                                     DT_MOUSE_ACTION_LEFT_DRAG,
-                                     GDK_CONTROL_MASK,
-                                     _("[PATH] rotate shape (source only on a clone source)"));
-  lm = dt_mouse_action_create_simple(lm,
-                                     DT_MOUSE_ACTION_LEFT_DRAG,
-                                     GDK_SHIFT_MASK | GDK_CONTROL_MASK,
-                                     _("[PATH] rotate shape and source together"));
-  lm = dt_mouse_action_create_simple(lm, DT_MOUSE_ACTION_SCROLL, 0, _("[PATH] grow/shrink"));
-  lm = dt_mouse_action_create_simple(
-    lm, DT_MOUSE_ACTION_SCROLL, GDK_CONTROL_MASK | GDK_SHIFT_MASK, _("[PATH] resize"));
-  lm = dt_mouse_action_create_simple(lm, DT_MOUSE_ACTION_SCROLL, GDK_SHIFT_MASK,
-                                     _("[PATH] change fade-out border"));
+  lm = dt_mouse_action_create_simple(lm, DT_MOUSE_ACTION_LEFT, GDK_CONTROL_MASK,
+                                     _("[PATH on segment] add node"));
+  lm = dt_mouse_action_create_simple(lm, DT_MOUSE_ACTION_SCROLL, 0,
+                                     _("[PATH] change size"));
+  lm = dt_mouse_action_create_simple(lm, DT_MOUSE_ACTION_SCROLL,
+                                     GDK_SHIFT_MASK, _("[PATH] change feather size"));
   lm = dt_mouse_action_create_simple(lm, DT_MOUSE_ACTION_SCROLL,
                                      GDK_CONTROL_MASK, _("[PATH] change opacity"));
   return lm;
@@ -5899,28 +4033,15 @@ static void _path_set_hint_message(const dt_masks_form_gui_t *const gui,
               msgbuf_len);
   else if(gui->seg_selected >= 0)
     g_strlcat(msgbuf,
-              _("<b>move segment</b>: drag, <b>add node</b>: shift+click\n"
+              _("<b>move segment</b>: drag, <b>add node</b>: ctrl+click\n"
                 "<b>remove path</b>: right-click"),
               msgbuf_len);
-  else if(gui->source_selected)
-    // the source only exists for clone/heal forms, so joint rotation always applies here
-    g_strlcat(msgbuf,
-              _("<b>move</b>: drag, <b>rotate source</b>: ctrl+drag, "
-                "<b>rotate both</b>: shift+ctrl+drag"),
-              msgbuf_len);
   else if(gui->form_selected)
-  {
-    g_snprintf(
-      msgbuf, msgbuf_len,
-      _("<b>grow/shrink</b>: scroll, <b>resize</b>: ctrl+shift+scroll\n"
-        "<b>fade-out border</b>: shift+scroll, <b>opacity</b>: ctrl+scroll (%d%%), "
-        "<b>rotate</b>: ctrl+drag"),
-      opacity);
-    // joint rotation of both shapes only makes sense when there is a source
-    // (clone/heal forms, e.g. in the retouch module)
-    if(form->type & DT_MASKS_CLONE)
-      g_strlcat(msgbuf, _(", <b>rotate both</b>: shift+ctrl+drag"), msgbuf_len);
-  }
+    g_snprintf(msgbuf,
+               msgbuf_len,
+               _("<b>size</b>: scroll, <b>feather size</b>: shift+scroll\n"
+                 "<b>opacity</b>: ctrl+scroll (%d%%)"),
+               opacity);
 }
 
 static void _path_duplicate_points(dt_develop_t *const dev,
@@ -5956,11 +4077,6 @@ static void _path_modify_property(dt_masks_form_t *const form,
                                   float *max)
 {
   float ratio = (!old_val || !new_val) ? 1.0f : new_val / old_val;
-
-  // a genuine user change (not a no-op refresh, where old_val == new_val). When
-  // it mutates the shape we must drop the shrink/grow baseline so a subsequent
-  // resize re-captures the edited shape, instead of composing on the stale one.
-  const gboolean geom_changed = (ratio != 1.0f);
 
   switch(prop)
   {
@@ -6021,8 +4137,6 @@ static void _path_modify_property(dt_masks_form_t *const form,
       *min = fmaxf(*min, 0.001f / surf);
       *sum += surf / 2.0f;
       ++*count;
-      if(geom_changed)
-        _resize_state_invalidate(form->formid);
       break;
     case DT_MASKS_PROPERTY_FEATHER:;
       for(const GList *l = form->points; l; l = g_list_next(l))
@@ -6035,73 +4149,6 @@ static void _path_modify_property(dt_masks_form_t *const form,
         *min = fmaxf(*min, fmaxf(0.0005f / point->border[0], 0.0005f / point->border[1]));
         *count += 2;
       }
-      if(geom_changed)
-        _resize_state_invalidate(form->formid);
-      break;
-    case DT_MASKS_PROPERTY_ROTATION:;
-      // Paths have no stored rotation angle. This reuses the exact
-      // machinery of the canvas CTRL+drag rotation (dt_masks_rotate_ctrl_points +
-      // _path_centroid over the display buffer).
-      if(new_val != old_val && form->points)
-      {
-        dt_develop_t *const dev = darktable.develop;
-        dt_masks_form_gui_t *const gui = dev->form_gui;
-        const dt_masks_form_t *const fv = dev->form_visible;
-
-        // the display buffer for this form lives in gui->points at the form's
-        // index within the visible group (0 for a standalone shape)
-        int idx = 0;
-        if(gui && fv && (fv->type & DT_MASKS_GROUP))
-        {
-          int p = 0;
-          for(const GList *l = fv->points; l; l = g_list_next(l), p++)
-            if(((dt_masks_point_group_t *)l->data)->formid == form->formid)
-            {
-              idx = p;
-              break;
-            }
-        }
-        dt_masks_form_gui_points_t *const gpt = gui ? g_list_nth_data(gui->points, idx) : NULL;
-
-        const int nc = g_list_length(form->points);
-        const int off = _nb_wctrl_points(nc);
-        if(gpt && gpt->points_count - off >= 3)
-        {
-          float dwidth, dheight, iwidth, iheight;
-          dt_masks_get_image_size(&dwidth, &dheight, &iwidth, &iheight);
-
-          // rotation-invariant area centroid of the on-screen outline, the same
-          // pivot the canvas rotation uses
-          float cx = 0.0f, cy = 0.0f;
-          _path_centroid(&gpt->points[off * 2], gpt->points_count - off, 2, &cx, &cy);
-
-          const float a = deg2radf(new_val - old_val);
-          const float c = cosf(a), s = sinf(a);
-          float *const npts = dt_alloc_align_float((size_t)nc * 6);
-          if(npts)
-          {
-            dt_masks_rotate_ctrl_points(
-              dev, gpt->points, gpt->points_count, nc, cx, cy, c, s, iwidth, iheight, npts);
-            int k = 0;
-            for(GList *l = form->points; l; l = g_list_next(l), k++)
-            {
-              dt_masks_point_path_t *pt = l->data;
-              pt->ctrl1[0] = npts[k * 6 + 0];
-              pt->ctrl1[1] = npts[k * 6 + 1];
-              pt->corner[0] = npts[k * 6 + 2];
-              pt->corner[1] = npts[k * 6 + 3];
-              pt->ctrl2[0] = npts[k * 6 + 4];
-              pt->ctrl2[1] = npts[k * 6 + 5];
-            }
-            dt_free_align(npts);
-          }
-          // the shape changed, so the shrink/grow baseline is stale
-          _resize_state_invalidate(form->formid);
-        }
-      }
-      // relative dial: report the slider's own value so it stays where set
-      *sum += new_val;
-      ++*count;
       break;
     default:;
   }
@@ -6115,8 +4162,6 @@ const dt_masks_functions_t dt_masks_functions_path = {
   .set_form_name = _path_set_form_name,
   .set_hint_message = _path_set_hint_message,
   .modify_property = _path_modify_property,
-  .resize = _path_resize_amount,
-  .resize_get = _path_resize_get,
   .duplicate_points = _path_duplicate_points,
   .initial_source_pos = _path_initial_source_pos,
   .get_distance = _path_get_distance,
@@ -6131,6 +4176,7 @@ const dt_masks_functions_t dt_masks_functions_path = {
   .button_released = _path_events_button_released,
   .post_expose = _path_events_post_expose
 };
+
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

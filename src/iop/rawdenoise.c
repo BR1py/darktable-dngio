@@ -16,7 +16,6 @@
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
-#include "common/gdk_event_utils.h"
 #include "bauhaus/bauhaus.h"
 #include "common/darktable.h"
 #include "common/imagebuf.h"
@@ -25,13 +24,11 @@
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
-#include "develop/tiling.h"
 #include "develop/openmp_maths.h"
 #include "dtgtk/drawingarea.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "iop/iop_api.h"
-#include "common/opencl.h"
 
 #include <gtk/gtk.h>
 #include <stdlib.h>
@@ -87,10 +84,6 @@ typedef struct dt_iop_rawdenoise_data_t
 
 typedef struct dt_iop_rawdenoise_global_data_t
 {
-  int kernel_rawdenoise_extract;
-  int kernel_rawdenoise_scatter;
-  int kernel_rawdenoise_dwt_vert;
-  int kernel_rawdenoise_dwt_horiz;
 } dt_iop_rawdenoise_global_data_t;
 
 int legacy_params(dt_iop_module_t *self,
@@ -317,12 +310,6 @@ static void wavelet_denoise_xtrans(const float *const restrict in,
   const int width = roi->width;
   const int height = roi->height;
   const size_t size = (size_t)width * height;
-  // regions smaller than a CFA period may lack matching sensels for the border interpolation
-  if(width < 6 || height < 6)
-  {
-    memcpy(out, in, sizeof(float) * size);
-    return;
-  }
   // allocate a buffer for the particular color channel to be denoise; we add two rows to simplify the
   // channel-extraction code (no special case for top/bottom row)
   float *const img = dt_alloc_align_float((size_t)width * (height+2));
@@ -339,100 +326,124 @@ static void wavelet_denoise_xtrans(const float *const restrict in,
     float noise[DT_IOP_RAWDENOISE_BANDS];
     compute_channel_noise(noise, c, data);
 
-    // negative values mark border positions that no matching sensel fills; vstransform() is nonnegative
-    // so these positions can be filled from the completed plane before wavelet filtering
+    // ensure a defined value for every pixel in the top and bottom rows, even if they are more than
+    // one pixel away from the nearest neighbor of the same color and thus the simple interpolation
+    // used in the following loop does not set them
     for(size_t col = 0; col < width; col++)
     {
-      fimg[col] = -1.0f;
-      fimg[(size_t)(height-1)*width + col] = -1.0f;
+      fimg[col] = 0.5f;
+      fimg[(size_t)(height-1)*width + col] = 0.5f;
     }
-    // build the plane in one pass, top to bottom: sensels are also copied into the neighboring rows, so
-    // the order of the writes decides which value a position keeps; splitting the rows among threads
-    // would make the result depend on the thread count
-    for(size_t row = 0; row < height; row++)
+    const size_t nthreads = dt_get_num_threads();
+    const size_t chunksize = (height + nthreads - 1) / nthreads;
+    DT_OMP_FOR(num_threads(nthreads))
+    for(size_t chunk = 0; chunk < nthreads; chunk++)
     {
-      const float *const restrict inp = in + row * width;
-      float *const restrict fimgp = fimg + row * width;
-      // handle red/blue pixel in first column
-      if(c != 1 && FCNxtrans(row, 0, xtrans) == c)
+      const size_t start = chunk * chunksize;
+      const size_t pastend = MIN(start + chunksize,height);
+      for(size_t row = start; row < pastend; row++)
       {
-        // copy to neighbors above and right
-        const float d = vstransform(inp[0]);
-        fimgp[0] = fimgp[-width] = fimgp[-width+1] = d;
-      }
-      for(size_t col = (c != 1); col < width-1; col++)
-      {
-        if(FCNxtrans(row, col, xtrans) == c)
+        const float *const restrict inp = in + row * width;
+        float *const restrict fimgp = fimg + row * width;
+        // handle red/blue pixel in first column
+        if(c != 1 && FCNxtrans(row, 0, xtrans) == c)
         {
-          // the pixel at the current location has the desired color, so apply sqrt() as a variance-stablizing
-          // transform, and then do cheap nearest-neighbor interpolation by copying it to appropriate neighbors
-          const float d = vstransform(inp[col]);
-          fimgp[col] = d;
-          if(c == 1) // green pixel
+          // copy to neighbors above and right
+          const float d = vstransform(inp[0]);
+          fimgp[0] = fimgp[-width] = fimgp[-width+1] = d;
+        }
+        for(size_t col = (c != 1); col < width-1; col++)
+        {
+          if(FCNxtrans(row, col, xtrans) == c)
           {
-            // Copy to the right and down.  The X-Trans color layout is such that copying to those two neighbors
-            // results in all positions being filled except in the left-most and right-most columns and sometimes
-            // the topmost and bottom-most rows (depending on how the ROI aligns with the CFA).
-            fimgp[col+1] = fimgp[col+width] = d;
+            // the pixel at the current location has the desired color, so apply sqrt() as a variance-stablizing
+            // transform, and then do cheap nearest-neighbor interpolation by copying it to appropriate neighbors
+            const float d = vstransform(inp[col]);
+            fimgp[col] = d;
+            if(c == 1) // green pixel
+            {
+              // Copy to the right and down.  The X-Trans color layout is such that copying to those two neighbors
+              // results in all positions being filled except in the left-most and right-most columns and sometimes
+              // the topmost and bottom-most rows (depending on how the ROI aligns with the CFA).
+              fimgp[col+1] = fimgp[col+width] = d;
+            }
+            else // red or blue pixel
+            {
+              // Copy value to all eight neighbors; it's OK to copy to the row above even when we're in row 0 (or
+              // the row below when in the last row) because the destination is sandwiched between other buffers
+              // that will be overwritten afterwards anyway.  We need to copy to all adjacent positions because
+              // there may be two green pixels between nearest red/red or blue/blue, so each will cover one of the
+              // greens.
+              fimgp[col-width-1] = fimgp[col-width] = fimgp[col-width+1] = d; // row above
+              fimgp[col-1] = fimgp[col+1] = d;                                // left and right
+              if(row < pastend-1)
+                fimgp[col+width-1] = fimgp[col+width] = fimgp[col+width+1] = d; // row below
+            }
           }
-          else // red or blue pixel
+        }
+        // leftmost and rightmost pixel in the row may still need to be filled in from a neighbor
+        if(FCNxtrans(row, 0, xtrans) != c)
+        {
+          int src = 0;	// fallback is current sensel even if it has the wrong color
+          if(row > 1 && FCNxtrans(row-1, 0, xtrans) == c)
+            src = -width;
+          else if(FCNxtrans(row, 1, xtrans) == c)
+            src = 1;
+          else if(row > 1 && FCNxtrans(row-1, 1, xtrans) == c)
+            src = -width + 1;
+          fimgp[0] = vstransform(inp[src]);
+        }
+        // check the right-most pixel; if it's the desired color and not green, copy it to the neighbors
+        if(c != 1 && FCNxtrans(row, width-1, xtrans) == c)
+        {
+          // copy to neighbors above and left
+          const float d = vstransform(inp[width-1]);
+          fimgp[width-2] = fimgp[width-1] = fimgp[-1] = d;
+        }
+        else if(FCNxtrans(row, width-1, xtrans) != c)
+        {
+          int src = width-1;	// fallback is current sensel even if it has the wrong color
+          if(FCNxtrans(row, width-2, xtrans) == c)
+            src = width-2;
+          else if(row > 1 && FCNxtrans(row-1, width-1, xtrans) == c)
+            src = -1;
+          else if(row > 1 && FCNxtrans(row-1, width-2, xtrans) == c)
+            src = -2;
+          fimgp[width-1] = vstransform(inp[src]);
+        }
+      }
+      if(pastend < height)
+      {
+        // Another slice follows us, and by updating the last row of our slice, we've clobbered values that
+        // were previously written by the other thread.  Restore them.
+        const float *const restrict inp = in + pastend * width;
+        float *const restrict fimgp = fimg + pastend * width;
+        for(size_t col = 0; col < width-1; col++)
+        {
+          if(FCNxtrans(pastend, col, xtrans) == c)
           {
-            // Copy value to all eight neighbors; it's OK to copy to the row above even when we're in row 0 (or
-            // the row below when in the last row) because the destination is then one of the two extra rows of
-            // the buffer, which dwt_denoise() never reads.  We need to copy to all adjacent positions because
-            // there may be two green pixels between nearest red/red or blue/blue, so each will cover one of the
-            // greens.
-            fimgp[col-width-1] = fimgp[col-width] = fimgp[col-width+1] = d; // row above
-            fimgp[col-1] = fimgp[col+1] = d;                                // left and right
-            fimgp[col+width-1] = fimgp[col+width] = fimgp[col+width+1] = d; // row below
+            const float d = vstransform(inp[col]);
+            if(c == 1) // green pixel
+            {
+              if(FCNxtrans(pastend, col+1, xtrans) != c)
+                fimgp[col] = fimgp[col+1] = d;  // copy to the right
+            }
+            else // red/blue pixel
+            {
+              // copy the pixel's adjusted value to the prior row and left and right (if not at edge)
+              fimgp[col-width] = fimgp[col-width+1] = d;
+              if(col > 0) fimgp[col-width-1] = d;
+            }
+          }
+          // some red and blue values may need to be restored from the row TWO past the end of our slice
+          if(c != 1 && pastend+1 < height && FCNxtrans(pastend+1, col, xtrans) == c)
+          {
+            const float d = vstransform(inp[col+width]);
+            fimgp[col] = fimgp[col+1] = d;
+            if(col > 0) fimgp[col-1] = d;
           }
         }
       }
-      // leftmost and rightmost pixel in the row may still need to be filled in from a neighbor
-      if(FCNxtrans(row, 0, xtrans) != c)
-      {
-        int src = 0;	// fallback is current sensel even if it has the wrong color
-        if(row > 0 && FCNxtrans(row-1, 0, xtrans) == c)
-          src = -width;
-        else if(FCNxtrans(row, 1, xtrans) == c)
-          src = 1;
-        else if(row > 0 && FCNxtrans(row-1, 1, xtrans) == c)
-          src = -width + 1;
-        fimgp[0] = (src == 0 && (row == 0 || row == height-1)) ? -1.0f : vstransform(inp[src]);
-      }
-      // check the right-most pixel; if it's the desired color and not green, copy it to the neighbors
-      if(c != 1 && FCNxtrans(row, width-1, xtrans) == c)
-      {
-        // copy to neighbors above and left
-        const float d = vstransform(inp[width-1]);
-        fimgp[width-2] = fimgp[width-1] = fimgp[-1] = d;
-      }
-      else if(FCNxtrans(row, width-1, xtrans) != c)
-      {
-        int src = width-1;	// fallback is current sensel even if it has the wrong color
-        if(FCNxtrans(row, width-2, xtrans) == c)
-          src = width-2;
-        else if(row > 0 && FCNxtrans(row-1, width-1, xtrans) == c)
-          src = -1;
-        else if(row > 0 && FCNxtrans(row-1, width-2, xtrans) == c)
-          src = -2;
-        fimgp[width-1] = (src == width-1 && (row == 0 || row == height-1)) ? -1.0f : vstransform(inp[src]);
-      }
-      else // green right-most pixel in the green plane
-      {
-        // the loop above stops one column short, so it never writes this sensel into the plane. If the left
-        // neighbor is green, the position would keep that neighbor's value. Otherwise it would keep the value
-        // the red pass left there, or an unset position in the top and bottom rows
-        fimgp[width-1] = vstransform(inp[width-1]);
-      }
-    }
-
-    // missing neighbors beyond the border leave holes; extend the completed plane one row outward
-    float *const last = fimg + (size_t)(height-1)*width;
-    for(size_t col = 0; col < width; col++)
-    {
-      if(fimg[col] < 0.0f) fimg[col] = fimg[width + col];
-      if(last[col] < 0.0f) last[col] = fimg[(size_t)(height-2)*width + col];
     }
 
     // perform the wavelet decomposition and denoising
@@ -475,120 +486,6 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
     else
       wavelet_denoise_xtrans(ivoid, ovoid, roi_in, d, xtrans);
   }
-}
-
-#ifdef HAVE_OPENCL
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
-                     dt_develop_tiling_t *tiling)
-{
-  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
-  // process_cl() adds three quarter-size planes for the Bayer wavelets
-  tiling->factor_cl += 0.75f;
-}
-
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_rawdenoise_data_t *const d = piece->data;
-  const dt_iop_rawdenoise_global_data_t *const gd = self->global_data;
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  if(!(d->threshold > 0.0f))
-  {
-    const size_t region[2] = { width, height };
-    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-  }
-
-  // the X-Trans planes are built sequentially, see wavelet_denoise_xtrans()
-  const uint32_t filters = piece->filters;
-  if(filters == 9u) return DT_OPENCL_PROCESS_CL;
-
-  const int maxhalfwidth = width / 2 + (width & 1);
-  const int maxhalfheight = height / 2 + (height & 1);
-  const size_t size = (size_t)maxhalfwidth * maxhalfheight * sizeof(float);
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem dev_fimg = dt_opencl_alloc_device_buffer(devid, size);
-  cl_mem dev_interm = dt_opencl_alloc_device_buffer(devid, size);
-  cl_mem dev_accum = dt_opencl_alloc_device_buffer(devid, size);
-  if(!dev_fimg || !dev_interm || !dev_accum) goto error;
-
-  for(int c = 0; c < 4; c++) /* denoise R,G1,B,G3 individually */
-  {
-    const int color = FC(c % 2, c / 2, filters);
-    float noise[DT_IOP_RAWDENOISE_BANDS];
-    compute_channel_noise(noise, color, d);
-
-    // as in wavelet_denoise()
-    const int halfwidth = width / 2 + (width & (~(c >> 1)) & 1);
-    const int halfheight = height / 2 + (height & (~c) & 1);
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rawdenoise_extract, halfwidth, halfheight,
-            CLARG(dev_in), CLARG(dev_fimg), CLARG(c), CLARG(halfwidth), CLARG(halfheight));
-    if(err != CL_SUCCESS) goto error;
-
-    err = dt_opencl_fill_buffer(devid, dev_accum, size / sizeof(float), 1, 0.0f);
-    if(err != CL_SUCCESS) goto error;
-
-    for(int lev = 0; lev < DT_IOP_RAWDENOISE_BANDS; lev++)
-    {
-      const int last = lev + 1 == DT_IOP_RAWDENOISE_BANDS;
-      const int vscale = MIN(1 << lev, halfheight - 1);
-      const int hscale = MIN(1 << lev, halfwidth - 1);
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rawdenoise_dwt_vert, halfwidth, halfheight,
-              CLARG(dev_fimg), CLARG(dev_interm), CLARG(halfwidth), CLARG(halfheight), CLARG(vscale));
-      if(err != CL_SUCCESS) goto error;
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rawdenoise_dwt_horiz, halfwidth, halfheight,
-              CLARG(dev_interm), CLARG(dev_fimg), CLARG(dev_accum),
-              CLARG(halfwidth), CLARG(halfheight), CLARG(hscale), CLARG(noise[lev]), CLARG(last));
-      if(err != CL_SUCCESS) goto error;
-    }
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rawdenoise_scatter, halfwidth, halfheight,
-            CLARG(dev_fimg), CLARG(dev_out), CLARG(c), CLARG(halfwidth), CLARG(halfheight));
-    if(err != CL_SUCCESS) goto error;
-  }
-
-error:
-  dt_opencl_release_mem_object(dev_fimg);
-  dt_opencl_release_mem_object(dev_interm);
-  dt_opencl_release_mem_object(dev_accum);
-  return err;
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 20; // dwt.cl, from programs.conf
-  dt_iop_rawdenoise_global_data_t *gd = malloc(sizeof(dt_iop_rawdenoise_global_data_t));
-  self->data = gd;
-  gd->kernel_rawdenoise_extract = dt_opencl_create_kernel(program, "rawdenoise_extract");
-  gd->kernel_rawdenoise_scatter = dt_opencl_create_kernel(program, "rawdenoise_scatter");
-  gd->kernel_rawdenoise_dwt_vert = dt_opencl_create_kernel(program, "rawdenoise_dwt_vert");
-  gd->kernel_rawdenoise_dwt_horiz = dt_opencl_create_kernel(program, "rawdenoise_dwt_horiz");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_rawdenoise_global_data_t *gd = self->data;
-  if(gd)
-  {
-    dt_opencl_free_kernel(gd->kernel_rawdenoise_extract);
-    dt_opencl_free_kernel(gd->kernel_rawdenoise_scatter);
-    dt_opencl_free_kernel(gd->kernel_rawdenoise_dwt_vert);
-    dt_opencl_free_kernel(gd->kernel_rawdenoise_dwt_horiz);
-  }
-  free(self->data);
-  self->data = NULL;
 }
 
 void init(dt_iop_module_t *self)
@@ -825,7 +722,7 @@ static gboolean rawdenoise_draw(GtkWidget *widget, cairo_t *crf, dt_iop_module_t
   // draw labels:
   PangoLayout *layout;
   PangoRectangle ink;
-  PangoFontDescription *desc = dt_gui_get_font();
+  PangoFontDescription *desc = pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
   pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
   pango_font_description_set_absolute_size(desc, (.08 * height) * PANGO_SCALE);
   layout = pango_cairo_create_layout(cr);
@@ -868,17 +765,16 @@ static gboolean rawdenoise_draw(GtkWidget *widget, cairo_t *crf, dt_iop_module_t
   return FALSE;
 }
 
-static void rawdenoise_motion_notify(GtkEventControllerMotion *controller, gdouble x, gdouble y, dt_iop_module_t *self)
+static gboolean rawdenoise_motion_notify(GtkWidget *widget, GdkEventMotion *event, dt_iop_module_t *self)
 {
   dt_iop_rawdenoise_gui_data_t *g = self->gui_data;
   dt_iop_rawdenoise_params_t *p = self->params;
-  GtkWidget *widget = dt_gui_get_widget(controller);
   const int inset = DT_IOP_RAWDENOISE_INSET;
   GtkAllocation allocation;
   gtk_widget_get_allocation(widget, &allocation);
   int height = allocation.height - 2 * inset, width = allocation.width - 2 * inset;
-  if(!g->dragging) g->mouse_x = CLAMP(x - inset, 0, width) / (float)width;
-  g->mouse_y = 1.0 - CLAMP(y - inset, 0, height) / (float)height;
+  if(!g->dragging) g->mouse_x = CLAMP(event->x - inset, 0, width) / (float)width;
+  g->mouse_y = 1.0 - CLAMP(event->y - inset, 0, height) / (float)height;
   if(g->dragging)
   {
     *p = g->drag_params;
@@ -894,18 +790,14 @@ static void rawdenoise_motion_notify(GtkEventControllerMotion *controller, gdoub
     g->x_move = -1;
     gtk_widget_queue_draw(widget);
   }
+  return TRUE;
 }
 
-static void rawdenoise_button_press(GtkGestureSingle *gesture, gint n_press, gdouble x, gdouble y, dt_iop_module_t *self)
+static gboolean rawdenoise_button_press(GtkWidget *widget, GdkEventButton *event, dt_iop_module_t *self)
 {
   dt_iop_rawdenoise_gui_data_t *g = self->gui_data;
   const int ch = g->channel;
-  if(gtk_gesture_single_get_current_button(gesture) != GDK_BUTTON_PRIMARY)
-    return;
-
-  GtkWidget *widget = dt_gui_get_widget(gesture);
-
-  if(n_press >= 2)
+  if(event->button == GDK_BUTTON_PRIMARY && event->type == GDK_2BUTTON_PRESS)
   {
     // reset current curve
     dt_iop_rawdenoise_params_t *p = self->params;
@@ -918,7 +810,7 @@ static void rawdenoise_button_press(GtkGestureSingle *gesture, gint n_press, gdo
     dt_dev_add_history_item_target(darktable.develop, self, TRUE, widget + ch);
     gtk_widget_queue_draw(GTK_WIDGET(g->area));
   }
-  else
+  else if(event->button == GDK_BUTTON_PRIMARY)
   {
     g->drag_params = *(dt_iop_rawdenoise_params_t *)self->params;
     const int inset = DT_IOP_RAWDENOISE_INSET;
@@ -926,44 +818,50 @@ static void rawdenoise_button_press(GtkGestureSingle *gesture, gint n_press, gdo
     gtk_widget_get_allocation(widget, &allocation);
     int height = allocation.height - 2 * inset, width = allocation.width - 2 * inset;
     g->mouse_pick
-        = dt_draw_curve_calc_value(g->transition_curve, CLAMP(x - inset, 0, width) / (float)width);
-    g->mouse_pick -= 1.0 - CLAMP(y - inset, 0, height) / (float)height;
+        = dt_draw_curve_calc_value(g->transition_curve, CLAMP(event->x - inset, 0, width) / (float)width);
+    g->mouse_pick -= 1.0 - CLAMP(event->y - inset, 0, height) / (float)height;
     g->dragging = 1;
+    return TRUE;
   }
+  return FALSE;
 }
 
-static void rawdenoise_button_release(GtkGestureSingle *gesture, gint n_press, gdouble x, gdouble y, dt_iop_module_t *self)
+static gboolean rawdenoise_button_release(GtkWidget *widget, GdkEventButton *event, dt_iop_module_t *self)
 {
-  if(gtk_gesture_single_get_current_button(gesture) != GDK_BUTTON_PRIMARY)
-    return;
-
-  dt_iop_rawdenoise_gui_data_t *g = self->gui_data;
-  g->dragging = 0;
+  if(event->button == GDK_BUTTON_PRIMARY)
+  {
+    dt_iop_rawdenoise_gui_data_t *g = self->gui_data;
+    g->dragging = 0;
+    return TRUE;
+  }
+  return FALSE;
 }
 
-static void rawdenoise_leave_notify(GtkEventControllerMotion *controller, dt_iop_module_t *self)
+static gboolean rawdenoise_leave_notify(GtkWidget *widget, GdkEventCrossing *event, dt_iop_module_t *self)
 {
   dt_iop_rawdenoise_gui_data_t *g = self->gui_data;
   if(!g->dragging) g->mouse_y = -1.0;
-  gtk_widget_queue_draw(dt_gui_get_widget(controller));
+  gtk_widget_queue_draw(widget);
+  return TRUE;
 }
 
-static void rawdenoise_scrolled(GtkEventControllerScroll *controller, gdouble dx, gdouble dy, dt_iop_module_t *self)
+static gboolean rawdenoise_scrolled(GtkWidget *widget, GdkEventScroll *event, dt_iop_module_t *self)
 {
   dt_iop_rawdenoise_gui_data_t *g = self->gui_data;
 
-  if(dt_modifier_eq(controller, GDK_MOD1_MASK))
+  if(dt_gui_ignore_scroll(event)) return FALSE;
+
+  if(dt_modifier_is(event->state, GDK_MOD1_MASK))
+    return gtk_widget_event(GTK_WIDGET(g->channel_tabs), (GdkEvent*)event);
+
+  int delta_y;
+  if(dt_gui_get_scroll_unit_delta(event, &delta_y))
   {
-    // alt+scroll switches the channel tab (as before the controller conversion)
-    dt_gui_forward_scroll(controller, GTK_WIDGET(g->channel_tabs));
-    return;
+    g->mouse_radius = CLAMP(g->mouse_radius * (1.0 + 0.1 * delta_y), 0.2 / DT_IOP_RAWDENOISE_BANDS, 1.0);
+    gtk_widget_queue_draw(widget);
   }
 
-  if(dy != 0.0)
-  {
-    g->mouse_radius = CLAMP(g->mouse_radius * (1.0 - 0.1 * dy), 0.2 / DT_IOP_RAWDENOISE_BANDS, 1.0);
-    gtk_widget_queue_draw(dt_gui_get_widget(controller));
-  }
+  return TRUE;
 }
 
 static void rawdenoise_tab_switch(GtkNotebook *notebook, GtkWidget *page, guint page_num, dt_iop_module_t *self)
@@ -1014,11 +912,11 @@ void gui_init(dt_iop_module_t *self)
   GtkWidget *box_raw = self->widget = dt_gui_vbox(g->channel_tabs, g->area);
 
   g_signal_connect(G_OBJECT(g->area), "draw", G_CALLBACK(rawdenoise_draw), self);
-  dt_gui_connect_click(g->area, rawdenoise_button_press, rawdenoise_button_release, self);
-  dt_gui_connect_motion(g->area, rawdenoise_motion_notify, NULL, rawdenoise_leave_notify, self);
-  dt_gui_connect_scroll(g->area, GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES
-                                   | GTK_EVENT_CONTROLLER_SCROLL_DISCRETE,
-                        rawdenoise_scrolled, self);
+  g_signal_connect(G_OBJECT(g->area), "button-press-event", G_CALLBACK(rawdenoise_button_press), self);
+  g_signal_connect(G_OBJECT(g->area), "button-release-event", G_CALLBACK(rawdenoise_button_release), self);
+  g_signal_connect(G_OBJECT(g->area), "motion-notify-event", G_CALLBACK(rawdenoise_motion_notify), self);
+  g_signal_connect(G_OBJECT(g->area), "leave-notify-event", G_CALLBACK(rawdenoise_leave_notify), self);
+  g_signal_connect(G_OBJECT(g->area), "scroll-event", G_CALLBACK(rawdenoise_scrolled), self);
 
   g->threshold = dt_bauhaus_slider_from_params(self, "threshold");
   dt_bauhaus_slider_set_soft_max(g->threshold, 0.1);

@@ -145,6 +145,7 @@ if(WIN32)
   set(USE_COLORD OFF)
   set(USE_KWALLET OFF)
   set(BUILD_CMSTEST OFF)
+  set(BUILD_PRINT OFF)
   set(TESTBUILD_OPENCL_PROGRAMS OFF)
   if(BUILD_MSYS2_INSTALL)
     add_definitions(-DMSYS2_INSTALL)
@@ -180,28 +181,11 @@ function(generate_version_gen_c)
   )
 endfunction(generate_version_gen_c)
 
-if(EXISTS "${CMAKE_SOURCE_DIR}/DNGIO_VERSION")
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/DNGIO_VERSION")
-  file(STRINGS "${CMAKE_SOURCE_DIR}/DNGIO_VERSION" PROJECT_VERSION LIMIT_COUNT 1)
-  if(NOT USE_DNGIO)
-    string(REGEX REPLACE "-dngio[-.][0-9]+$" "" PROJECT_VERSION "${PROJECT_VERSION}")
-  endif()
-  # Update the input before Ninja decides whether the version object needs rebuilding.
-  execute_process(
-    COMMAND sh "${CMAKE_SOURCE_DIR}/tools/create_version_c.sh"
-      "${DARKTABLE_BINDIR}/version_gen.c" "${PROJECT_VERSION}"
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    RESULT_VARIABLE version_result
-  )
-  if(NOT version_result STREQUAL "0")
-    message(FATAL_ERROR "Could not generate the dngio version source")
-  endif()
-  generate_version_gen_c(${PROJECT_VERSION} "dngio configuration")
-elseif(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
+if(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
   #project version is defined by -D on the cmake command line
   # only use that value, do not update it at make time
   generate_version_gen_c(${PROJECT_VERSION} "version override")
-else()
+else(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
   if(NOT SOURCE_PACKAGE) # i.e., a git checkout
     # this part is setting the corresponding CMake variable which gets used for example when creating a source package
     execute_process(
@@ -237,7 +221,7 @@ else()
       )
     endif(NOT EXISTS ${CMAKE_SOURCE_DIR}/src/version_gen.c)
   endif(NOT SOURCE_PACKAGE)
-endif()
+endif(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
 
 # needed to make sure that version string is actually updated.
 add_custom_command(
@@ -302,9 +286,6 @@ endif(VALIDATE_APPDATA_FILE)
 if(TESTBUILD_OPENCL_PROGRAMS)
   set(TESTBUILD_OPENCL_PROGRAMS OFF)
 
-  # LLVM's Findzstd.cmake defines only some of zstd's targets, which makes a
-  # later find_package(zstd CONFIG) (via OpenEXR) fail; define them all first
-  find_package(zstd CONFIG QUIET)
   find_package(LLVM CONFIG)
 
   if(LLVM_FOUND)
@@ -351,6 +332,16 @@ if(USE_OPENCL AND TESTBUILD_OPENCL_PROGRAMS)
 elseif(USE_OPENCL)
   message(STATUS "Test-compilation of OpenCL programs is disabled.")
 endif()
+
+# we need jsonschema to check noiseprofiles.json
+find_program(jsonschema_BIN jsonschema)
+if(${jsonschema_BIN} STREQUAL "jsonschema_BIN-NOTFOUND")
+  message(STATUS "Missing jsonschema, problems in noiseprofiles.json might go unnoticed")
+  set(VALIDATE_JSON 0)
+else(${jsonschema_BIN} STREQUAL "jsonschema_BIN-NOTFOUND")
+  message(STATUS "Found jsonschema")
+  set(VALIDATE_JSON 1)
+endif(${jsonschema_BIN} STREQUAL "jsonschema_BIN-NOTFOUND")
 
 # we need an XSLT interpreter to generate preferences_gen.h and darktablerc
 find_program(Xsltproc_BIN xsltproc)
@@ -437,15 +428,6 @@ endif()
 
 if(BUILD_TESTING)
   find_package(cmocka 1.1.0 CONFIG REQUIRED)
-  # cmocka 1.x's config exports a bare "cmocka" target; 2.x exports only the
-  # namespaced "cmocka::cmocka". Alias one to the other so test CMakeLists can
-  # name either and build against both versions -- without this, every
-  # add_cmocka_test() saying plain "cmocka" fails to link on cmocka 2.x.
-  if(TARGET cmocka::cmocka AND NOT TARGET cmocka)
-    add_library(cmocka ALIAS cmocka::cmocka)
-  elseif(TARGET cmocka AND NOT TARGET cmocka::cmocka)
-    add_library(cmocka::cmocka ALIAS cmocka)
-  endif()
   include(AddCMockaTest)
   include(AddCMockaMockTest)
   include_directories(${CMOCKA_INCLUDE_DIR} include)

@@ -22,12 +22,10 @@ FILE(GLOB SOURCE_FILES
   "common/atomic.c"
   "common/bilateral.c"
   "common/bilateralcl.c"
-  "common/bilinear.c"
   "common/box_filters.cc"
   "common/cache.c"
   "common/calculator.c"
   "common/collection.c"
-  "common/collection_navigation.c"
   "common/color_harmony.c"
   "common/color_picker.c"
   "common/color_vocabulary.c"
@@ -51,18 +49,15 @@ FILE(GLOB SOURCE_FILES
   "common/exif.cc"
   "common/file_location.c"
   "common/film.c"
-  "common/filter.c"
   "common/gaussian.c"
   "common/gimp.c"
   "common/gpx.c"
   "common/grouping.c"
   "common/guided_filter.c"
-  "common/hdr_alignment.cc"
   "common/heal.c"
   "common/histogram.c"
   "common/history.c"
   "common/history_snapshot.c"
-  "common/dtdata.c"
   "common/image.c"
   "common/image_cache.c"
   "common/imagebuf.c"
@@ -93,9 +88,6 @@ FILE(GLOB SOURCE_FILES
   "common/ratings.c"
   "common/resource_limits.c"
   "common/selection.c"
-  "common/spektra_core.c"
-  "common/spektra_fetch.c"
-  "common/spektra_sim.c"
   "common/splines.cpp"
   "common/styles.c"
   "common/system_signal_handling.c"
@@ -118,9 +110,6 @@ FILE(GLOB SOURCE_FILES
   "control/signal.c"
   "develop/blend.c"
   "develop/blend_gui.c"
-  "develop/masks_gui_presets.c"
-  "develop/masks_gui_panel_host.c"
-  "develop/masks_gui_toolbar.c"
   "develop/blends/blendif_lab.c"
   "develop/blends/blendif_raw.c"
   "develop/blends/blendif_rgb_hsl.c"
@@ -128,38 +117,18 @@ FILE(GLOB SOURCE_FILES
   "develop/borders_helper.c"
   "develop/develop.c"
   "develop/format.c"
-  "develop/frame.c"
   "develop/imageop.c"
   "develop/imageop_gui.c"
   "develop/imageop_math.c"
   "develop/lightroom.c"
-  "develop/masks/blend_blob.c"
   "develop/masks/brush.c"
-  "develop/masks/check.c"
   "develop/masks/circle.c"
-  "develop/masks/detail.c"
   "develop/masks/ellipse.c"
   "develop/masks/gradient.c"
-  "develop/masks/object.c"
-  "develop/masks/pixel_mask.c"
   "develop/masks/group.c"
-  "develop/masks/harvest.c"
   "develop/masks/masks.c"
-  "develop/masks/migrate_legacy.c"
-  "develop/masks/parametric.c"
   "develop/masks/path.c"
-  "develop/masks/probe_image.c"
-  "develop/masks/raster.c"
-  "develop/masks/lockcheck.c"
-  "develop/masks/persist.c"
-  "develop/masks/postedit.c"
-  "develop/masks/roundtrip.c"
-  "develop/masks/scratch_image.c"
-  "develop/masks/styleapply.c"
-  "develop/masks/undo.c"
-  "develop/masks/verify.c"
   "develop/pixelpipe.c"
-  "develop/preview_data.c"
   "develop/tiling.c"
   "dtgtk/button.c"
   "dtgtk/culling.c"
@@ -170,7 +139,6 @@ FILE(GLOB SOURCE_FILES
   "dtgtk/paint.c"
   "dtgtk/paint_cell.c"
   "dtgtk/range.c"
-  "dtgtk/rating_stars.c"
   "dtgtk/resetlabel.c"
   "dtgtk/sidepanel.c"
   "dtgtk/stylemenu.c"
@@ -189,10 +157,6 @@ FILE(GLOB SOURCE_FILES
   "gui/import_metadata.c"
   "gui/metadata_tags.c"
   "gui/preferences.c"
-  "gui/presenter.c"
-  "gui/presenter_cairo.c"
-  "gui/presenter_layers.c"
-  "gui/presenter_target.c"
   "gui/presets.c"
   "gui/splash.c"
   "gui/welcome.c"
@@ -210,14 +174,6 @@ FILE(GLOB SOURCE_FILES
   "libs/lib.c"
   "views/view.c"
   )
-
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  set_property(SOURCE common/box_filters.cc APPEND PROPERTY COMPILE_OPTIONS
-    -fno-fast-math
-    -fno-math-errno
-    -ffp-contract=fast
-  )
-endif()
 
 FILE(GLOB HEADER_FILES "*.h" "common/*.h" "external/OpenCL/CL/*.h" "control/*.h" "iop/*.h" "libs/*.h" "views/*.h")
 
@@ -237,6 +193,8 @@ if(APPLE)
 endif(APPLE)
 
 if(WIN32)
+  list(APPEND SOURCE_FILES "win/strptime.c")
+  list(APPEND HEADER_FILES "win/strptime.h")
   list(APPEND SOURCE_FILES "win/statvfs.c")
   list(APPEND HEADER_FILES "win/statvfs.h")
 
@@ -357,80 +315,10 @@ list(APPEND LIBS ${Glib_LIBRARIES})
 
 # GTK3 pulls in ATK, GDK, GDK-PIXBUF, CAIRO, GLIB, PANGO
 find_package(GTK3 3.24.15 REQUIRED)
-# the Quartz backend tags its surface sRGB from 3.24.37 on (GTK 312e5781);
-# earlier ones leave what darktable's pixels mean on screen to the GTK and
-# cairo versions, and the display profile is sRGB on macOS (colorspaces.c)
-if(APPLE)
-  pkg_check_modules(GDK_QUARTZ QUIET gdk-quartz-3.0)
-  if(GDK_QUARTZ_FOUND AND GTK3_VERSION VERSION_LESS 3.24.37)
-    message(FATAL_ERROR "GTK ${GTK3_VERSION} found: the Quartz backend needs GTK 3.24.37 or later")
-  endif()
-endif()
 add_definitions("-DGDK_VERSION_MIN_REQUIRED=GDK_VERSION_3_24")
 #add_definitions("-DGDK_VERSION_MAX_ALLOWED=GDK_VERSION_MIN_REQUIRED")
 include_directories(SYSTEM ${GTK3_INCLUDE_DIRS})
 list(APPEND LIBS ${GTK3_LIBRARIES})
-
-if(USE_WAYLAND)
-  find_package(PkgConfig)
-  pkg_check_modules(GDK_WAYLAND QUIET gdk-wayland-3.0)
-  # 1.20 adds the 16-bit integer shm format, and the code wayland-scanner
-  # 1.20 and later generate calls wl_proxy_marshal_flags(), also new in 1.20
-  pkg_check_modules(WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client>=1.20)
-  find_program(WAYLAND_SCANNER wayland-scanner)
-  if(GDK_WAYLAND_FOUND AND WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER)
-    # color-management-v1 is in wayland-protocols from 1.41 on, newer than
-    # most distributions ship, so the protocol comes with darktable
-    set(WAYLAND_COLOR_XML
-        "${CMAKE_CURRENT_SOURCE_DIR}/external/wayland-protocols/color-management-v1.xml")
-    set(WAYLAND_COLOR_HEADER "${CMAKE_CURRENT_BINARY_DIR}/color-management-v1-client-protocol.h")
-    set(WAYLAND_COLOR_CODE "${CMAKE_CURRENT_BINARY_DIR}/color-management-v1-protocol.c")
-    add_custom_command(OUTPUT "${WAYLAND_COLOR_HEADER}"
-      COMMAND "${WAYLAND_SCANNER}" client-header "${WAYLAND_COLOR_XML}" "${WAYLAND_COLOR_HEADER}"
-      DEPENDS "${WAYLAND_COLOR_XML}" VERBATIM)
-    add_custom_command(OUTPUT "${WAYLAND_COLOR_CODE}"
-      COMMAND "${WAYLAND_SCANNER}" private-code "${WAYLAND_COLOR_XML}" "${WAYLAND_COLOR_CODE}"
-      DEPENDS "${WAYLAND_COLOR_XML}" VERBATIM)
-    add_custom_target(generate_wayland_color
-      DEPENDS "${WAYLAND_COLOR_HEADER}" "${WAYLAND_COLOR_CODE}")
-    list(APPEND LIB_DEPS generate_wayland_color)
-    list(APPEND SOURCES "${WAYLAND_COLOR_HEADER}" "${WAYLAND_COLOR_CODE}" "gui/presenter_wayland.c")
-    # GDK links libwayland-client too, but we call into it directly
-    list(APPEND LIBS PkgConfig::WAYLAND_CLIENT)
-    # without memfd_create() the presenter's buffers come from shm_open(),
-    # which NetBSD has in librt only
-    check_symbol_exists(shm_open "sys/mman.h" HAVE_SHM_OPEN)
-    if(NOT HAVE_SHM_OPEN)
-      include(CheckLibraryExists)
-      check_library_exists(rt shm_open "" HAVE_SHM_OPEN_IN_RT)
-      if(HAVE_SHM_OPEN_IN_RT)
-        list(APPEND LIBS rt)
-      endif()
-    endif()
-    set_property(SOURCE common/darktable.c gui/presenter_layers.c gui/presenter_wayland.c
-                 APPEND PROPERTY COMPILE_DEFINITIONS HAVE_WAYLAND)
-    set_property(SOURCE gui/presenter_wayland.c
-                 APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
-  else()
-    message(STATUS "Wayland color management disabled: it needs gdk-wayland-3.0, wayland-client >= 1.20 and wayland-scanner")
-    set(USE_WAYLAND OFF)
-  endif()
-endif()
-
-# the macOS transport: EDR Core Animation layers above GTK's view
-if(APPLE AND GDK_QUARTZ_FOUND)
-  include(CheckLanguage)
-  check_language(OBJC)
-  if(CMAKE_OBJC_COMPILER)
-    enable_language(OBJC)
-    list(APPEND SOURCES "gui/presenter_quartz.m")
-    list(APPEND LIBS "-framework Metal" "-framework QuartzCore")
-    set_property(SOURCE gui/presenter_layers.c gui/presenter_quartz.m
-                 APPEND PROPERTY COMPILE_DEFINITIONS HAVE_QUARTZ_PRESENTER)
-  else()
-    message(STATUS "macOS EDR presentation disabled: it needs an Objective-C compiler")
-  endif()
-endif()
 
 # Check for libxml2 / broken cmake module can't be included in the foreach() below
 find_package(LibXml2 2.6 REQUIRED)
@@ -564,12 +452,7 @@ include_directories(SYSTEM ${LensFun_INCLUDE_DIRS})
 list(APPEND LIBS ${LensFun_LIBRARIES})
 
 find_package(SQLite3 3.26 REQUIRED)
-
-if(NOT TARGET SQLite3::SQLite3) # Compatibility with CMake < 4.3
-  add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
-endif()
-
-list(APPEND LIBS SQLite3::SQLite3)
+list(APPEND LIBS SQLite::SQLite3)
 
 foreach(lib ${OUR_LIBS} GIO GThread GModule PangoCairo Rsvg2 PNG JPEG TIFF LCMS2 JsonGlib)
   find_package(${lib} REQUIRED)
@@ -590,6 +473,7 @@ if(USE_AI)
     "common/ai/restore_rgb.c"
     "common/ai/restore_raw_bayer.c"
     "common/ai/restore_raw_linear.c"
+    "develop/masks/object.c"
     "gui/preferences_ai.c"
   )
   set(SOURCES ${SOURCES} ${SOURCE_FILES_AI})
@@ -612,27 +496,29 @@ endif()
 find_package(CURL 7.56 REQUIRED)
 list(APPEND LIBS CURL::libcurl)
 
-# libarchive for the .dtdata sidecar (common/dtdata.c) and AI model ZIP extraction
-# On macOS with Homebrew, libarchive is keg-only
-if(APPLE)
-  execute_process(
-    COMMAND brew --prefix libarchive
-    OUTPUT_VARIABLE HOMEBREW_LIBARCHIVE_PREFIX
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET
-    RESULT_VARIABLE HOMEBREW_LIBARCHIVE_RESULT
-  )
-  if(HOMEBREW_LIBARCHIVE_RESULT EQUAL 0 AND EXISTS "${HOMEBREW_LIBARCHIVE_PREFIX}")
-    list(APPEND CMAKE_PREFIX_PATH "${HOMEBREW_LIBARCHIVE_PREFIX}")
+if(USE_AI)
+  # libarchive for AI model ZIP extraction
+  # On macOS with Homebrew, libarchive is keg-only
+  if(APPLE)
+    execute_process(
+      COMMAND brew --prefix libarchive
+      OUTPUT_VARIABLE HOMEBREW_LIBARCHIVE_PREFIX
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+      RESULT_VARIABLE HOMEBREW_LIBARCHIVE_RESULT
+    )
+    if(HOMEBREW_LIBARCHIVE_RESULT EQUAL 0 AND EXISTS "${HOMEBREW_LIBARCHIVE_PREFIX}")
+      list(APPEND CMAKE_PREFIX_PATH "${HOMEBREW_LIBARCHIVE_PREFIX}")
+    endif()
   endif()
-endif()
-find_package(LibArchive)
-if(NOT LibArchive_FOUND)
-  message(FATAL_ERROR "libarchive not found")
-else()
-  include_directories(SYSTEM ${LibArchive_INCLUDE_DIRS})
-  list(APPEND LIBS ${LibArchive_LIBRARIES})
-endif()
+  find_package(LibArchive)
+  if(NOT LibArchive_FOUND)
+    message(FATAL_ERROR "libarchive not found")
+  else()
+    include_directories(SYSTEM ${LibArchive_INCLUDE_DIRS})
+    list(APPEND LIBS ${LibArchive_LIBRARIES})
+  endif()
+endif(USE_AI)
 
 # Require exiv2 >= 0.27.2 to make sure everything we need is available
 find_package(Exiv2 0.27.2 REQUIRED)
@@ -787,71 +673,6 @@ if(USE_GMIC)
   endif(GMIC_FOUND)
 endif(USE_GMIC)
 
-if(USE_OPENCV)
-  # Only these OpenCV modules are needed (the "bare minimum"):
-  #   core/imgproc        - image ops;
-  #   features2d/features - SIFT + FLANN matcher;
-  #   flann               - KD-tree index params;
-  #   calib3d/geometry    - findHomography / estimateAffine2D.
-  # OpenCV 5 reorganized the modules: features2d was renamed to features and
-  # calib3d was split into calib/geometry/stereo (the homography estimators we
-  # use landed in geometry). Both layouts are supported, hdr_alignment.cc picks
-  # its headers via CV_VERSION_MAJOR.
-  set(DT_OPENCV5_MODULES core imgproc features flann geometry)
-  set(DT_OPENCV4_MODULES core imgproc features2d flann calib3d)
-  # First try the standard config (custom builds, or distros shipping the
-  # unified OpenCVConfig.cmake).  QUIET: absence is fine, the HDR auto-alignment
-  # then compiles to a no-op (hdr_alignment.cc degrades to stubs without
-  # HAVE_OPENCV).
-  # OpenCVConfig-version.cmake only accepts requests whose major version matches
-  # the installed one, so 5 and 4 have to be probed separately.
-  find_package(OpenCV 5 COMPONENTS ${DT_OPENCV5_MODULES} QUIET)
-  if(OpenCV_FOUND)
-    set(DT_OPENCV_MODULES ${DT_OPENCV5_MODULES})
-  else()
-    find_package(OpenCV 4 COMPONENTS ${DT_OPENCV4_MODULES} QUIET)
-    set(DT_OPENCV_MODULES ${DT_OPENCV4_MODULES})
-  endif()
-  if(NOT OpenCV_FOUND)
-    # Fallback for distros (e.g. Debian/Ubuntu) that fragment OpenCV into
-    # per-module libopencv-<mod>-dev packages but keep OpenCVConfig.cmake only in
-    # the heavyweight libopencv-dev metapackage.  Discover the modules directly so
-    # users can install just the handful above instead of the whole library.
-    find_path(OpenCV_INCLUDE_DIRS NAMES opencv2/core.hpp PATH_SUFFIXES opencv4 opencv5)
-    if(OpenCV_INCLUDE_DIRS AND EXISTS "${OpenCV_INCLUDE_DIRS}/opencv2/core/version.hpp")
-      file(STRINGS "${OpenCV_INCLUDE_DIRS}/opencv2/core/version.hpp" _dt_cv_major
-           REGEX "CV_VERSION_MAJOR[ \t]+[0-9]+")
-      string(REGEX MATCH "[0-9]+" _dt_cv_major "${_dt_cv_major}")
-      if(_dt_cv_major GREATER_EQUAL 5)
-        set(DT_OPENCV_MODULES ${DT_OPENCV5_MODULES})
-      endif()
-      set(OpenCV_LIBS "")
-      set(_dt_opencv_ok TRUE)
-      foreach(_mod ${DT_OPENCV_MODULES})
-        find_library(DT_OPENCV_${_mod}_LIBRARY NAMES opencv_${_mod})
-        if(DT_OPENCV_${_mod}_LIBRARY)
-          list(APPEND OpenCV_LIBS ${DT_OPENCV_${_mod}_LIBRARY})
-        else()
-          set(_dt_opencv_ok FALSE)
-        endif()
-      endforeach()
-      if(_dt_opencv_ok AND _dt_cv_major GREATER_EQUAL 4)
-        set(OpenCV_FOUND TRUE)
-        set(OpenCV_VERSION "${_dt_cv_major}.x")
-        message(STATUS "OpenCV ${_dt_cv_major}.x found via per-module libraries")
-      endif()
-    endif()
-  endif()
-  if(OpenCV_FOUND)
-    add_definitions(-DHAVE_OPENCV)
-    include_directories(SYSTEM ${OpenCV_INCLUDE_DIRS})
-    list(APPEND LIBS ${OpenCV_LIBS})
-    message(STATUS "OpenCV ${OpenCV_VERSION}: HDR exposure-bracket auto-alignment enabled")
-  else()
-    message(STATUS "OpenCV not found: HDR exposure-bracket auto-alignment disabled")
-  endif(OpenCV_FOUND)
-endif(USE_OPENCV)
-
 if(USE_ICU)
   find_package(ICU COMPONENTS i18n data uc)
   if(ICU_FOUND)
@@ -898,7 +719,7 @@ if(NOT CUSTOM_CFLAGS)
   #-g MUST be set for ALL builds, or there will be no support for them when bugs happen
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${MARCH} -g")
   set(CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO} -O2 -ftree-vectorize")
-  set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -ffast-math -fno-finite-math-only -D_DARKTABLE_RELEASE")
+  set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -ffast-math -fno-finite-math-only")
   if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -O0 -g3 -ggdb3")
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -fexpensive-optimizations")
@@ -926,7 +747,6 @@ if(WIN32)
   SET(CMAKE_SHARED_LIBRARY_LINK_CXX_FLAGS "-Wl,--no-undefined -static-libgcc -Wl,-O1 -Wl,--as-needed -Wl,--sort-common")
 
   list(APPEND LIBS psapi) # Needed for GetProcessMemoryInfo()
-  list(APPEND LIBS mscms) # Needed for the display profile from WCS
   list(APPEND LIBS exchndl) # Needed for exception handling and backtrace()
 endif(WIN32)
 
@@ -1091,45 +911,24 @@ if(USE_COLORD)
 endif(USE_COLORD)
 
 if(BUILD_PRINT)
-  FILE(GLOB SOURCE_FILES_PRINT
-    "common/printprof.c"
-    "common/printing.h"
-    "common/printing.c"
-    "common/cups_print.h"
-    )
-  if(WIN32)
-    list(APPEND SOURCE_FILES_PRINT
-      "win/win32_print.c"
-      "win/win32_print.h"
+  find_package(Cups)
+  if(CUPS_FOUND)
+    include_directories(SYSTEM ${CUPS_INCLUDE_DIR})
+    FILE(GLOB SOURCE_FILES_PRINT
+      "common/cups_print.h"
+      "common/cups_print.c"
+      "common/printprof.c"
+      "common/printing.h"
+      "common/printing.c"
       )
     set(SOURCES ${SOURCES} ${SOURCE_FILES_PRINT})
-    # Append Windows‑specific libraries to the common LIBS list
-    list(APPEND LIBS 
-      winspool
-      ole32
-      uuid
-      windowscodecs
-      oleaut32
-      prntvpt
-      )
+    list(APPEND LIBS ${CUPS_LIBRARIES})
     add_definitions("-DHAVE_PRINT")
-    message(STATUS "Print mode: enabled (Windows)")
-  else(WIN32)
-    find_package(Cups)
-    if(CUPS_FOUND)
-      include_directories(SYSTEM ${CUPS_INCLUDE_DIR})
-      list(APPEND SOURCE_FILES_PRINT
-        "common/cups_print.c"
-        )
-      set(SOURCES ${SOURCES} ${SOURCE_FILES_PRINT})
-      list(APPEND LIBS ${CUPS_LIBRARIES})
-      add_definitions("-DHAVE_PRINT")
-        message(STATUS "Print mode: enabled (CUPS)")
-    else(CUPS_FOUND)
-      set(BUILD_PRINT OFF)
-      message(STATUS "Print mode: disabled, please install CUPS dev package")
-    endif(CUPS_FOUND)
-  endif(WIN32)
+    message(STATUS "Print mode: enabled")
+  else(CUPS_FOUND)
+    set(BUILD_PRINT OFF)
+    message(STATUS "Print mode: disabled, please install CUPS dev package")
+  endif(CUPS_FOUND)
 else(BUILD_PRINT)
   message(STATUS "Print mode: disabled")
 endif(BUILD_PRINT)
@@ -1201,23 +1000,6 @@ add_custom_target(
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
 )
 
-# the masks panel's built-in group layout presets are read from JSON at
-# runtime; their strings are only extracted here, for translation
-add_custom_command(
-  DEPENDS ${CMAKE_SOURCE_DIR}/data/masks_group_presets.json
-          ${CMAKE_SOURCE_DIR}/tools/generate_masks_presets_strings.sh
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/masks_group_presets_strings.h
-  COMMAND bash ${CMAKE_SOURCE_DIR}/tools/generate_masks_presets_strings.sh
-          ${CMAKE_SOURCE_DIR}/data/masks_group_presets.json
-          ${CMAKE_CURRENT_BINARY_DIR}/masks_group_presets_strings.h
-  COMMENT "Generating masks group preset strings for translation"
-)
-
-add_custom_target(
-  generate_masks_presets_strings ALL
-  DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/masks_group_presets_strings.h
-)
-
 add_custom_target(
   generate_preferences ALL
   DEPENDS ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl ${CMAKE_SOURCE_DIR}/data/darktableconfig.dtd ${DARKTABLE_DATADIR}/darktableconfig.xml ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
@@ -1235,53 +1017,11 @@ endif(USE_XMLLINT)
 #
 # build libdarktable
 #
-# common/spektra_core.h includes data/kernels/grain.h, the single copy
-# of the scalar math spektrafilm's CPU and OpenCL paths must agree on
-# bit-for-bit. The header has to live in data/kernels/ because that is the
-# only directory the OpenCL compiler searches, so the C side reaches across
-# rather than the other way round.
-include_directories("${CMAKE_SOURCE_DIR}/data/kernels")
-
 add_library(lib_darktable SHARED ${DARKTABLE_BINDIR}/preferences_gen.h ${DARKTABLE_BINDIR}/version_gen.c ${SOURCES})
-set_property(SOURCE "common/interpolation.c" APPEND PROPERTY
-  COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)
-# The pipeline's colorspace conversions must round like the OpenCL
-# kernels in colorspaces.cl, which do not contract to fma.
-set_property(SOURCE "common/iop_profile.c" APPEND PROPERTY
-  COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)
-
-set_property(SOURCE "develop/masks/detail.c" APPEND PROPERTY
-  COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)
 
 # cmake implicitly sets GENERATED on the source file in the directory of the custom command
 # since this isn't the same directory we do have to manually set it
 set_source_files_properties(${DARKTABLE_BINDIR}/version_gen.c PROPERTIES GENERATED TRUE)
-
-# spektrafilm's CPU path is required to reproduce its OpenCL twin bit-for-bit
-# (see grain_exp_neg in common/spektra_core.h and the FP_CONTRACT note at the top
-# of data/kernels/spektrafilm.cl). The "#pragma STDC FP_CONTRACT OFF" in that
-# header does not achieve this on GCC, which has never implemented the pragma
-# and happily emits vfmadd with it in force; -march=native then guarantees FMA
-# is available on any recent x86. Set the flag these files actually need.
-# Costs FMA in the per-pixel loops, buys a deterministic render across devices.
-#
-# -fno-fast-math comes first so the Release default -ffast-math is fully
-# undone for these files: -ffp-contract=off alone leaves -fassociative-math
-# and -freciprocal-math active on GCC, which reorder and vectorise float
-# reductions and replace divisions by reciprocal multiplies. Clang also
-# requires it, as it rejects -ffp-contract=off while -ffast-math is in effect
-# (-Woverriding-option, a hard error since Clang 18).
-check_c_compiler_flag("-ffp-contract=off" HAVE_FFP_CONTRACT_OFF)
-if(HAVE_FFP_CONTRACT_OFF)
-  set(SPEKTRA_FP_CONTRACT_FLAGS "-fno-fast-math" "-ffp-contract=off")
-  set_source_files_properties(
-    "common/spektra_core.c"
-    "common/spektra_sim.c"
-    PROPERTIES COMPILE_OPTIONS "${SPEKTRA_FP_CONTRACT_FLAGS}")
-  # iop/spektrafilm.c is built in src/iop from its generated introspection
-  # copy, where a source property set here does not reach; the flags are
-  # applied to that target in src/iop/CMakeLists.txt.
-endif()
 
 add_dependencies(lib_darktable generate_styles_string)
 add_dependencies(lib_darktable generate_conf)
@@ -1354,11 +1094,6 @@ endif(HAVE_OPENCL)
 # have a command line interface
 add_subdirectory(cli)
 
-# have a Model Context Protocol server exposing the raw engine to AI agents
-if(USE_MCP)
-  add_subdirectory(mcp)
-endif()
-
 # have a command line utility to generate all the thumbnails
 add_subdirectory(generate-cache)
 
@@ -1410,18 +1145,9 @@ if(USE_LIBRAW AND NOT (DONT_USE_INTERNAL_LIBRAW AND libraw_FOUND))
   set(ENABLE_LCMS OFF CACHE BOOL "")
   set(ENABLE_JASPER OFF CACHE BOOL "")
 
-  if(DNG_NATIVE_SOURCE_DIR)
-    if(USE_DNGIO)
-      set(DNGIO_EXIF ON)
-    endif()
-    add_subdirectory("${DNG_NATIVE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/dng-native" EXCLUDE_FROM_ALL)
-    target_compile_definitions(lib_darktable PRIVATE HAVE_DNG_NATIVE=1)
-    target_compile_definitions(lib_darktable_imageio_rawspeed PRIVATE HAVE_DNG_NATIVE=1)
-  endif()
-
   # LibRaw sub-module
   add_subdirectory(external/LibRaw-cmake)
-  target_link_libraries(lib_darktable PRIVATE libraw::libraw_r)
+  target_link_libraries(lib_darktable PRIVATE libraw::libraw)
 endif()
 
 #

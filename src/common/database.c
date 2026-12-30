@@ -27,11 +27,9 @@
 #include "common/history.h"
 #include "common/metadata.h"
 #include "common/metadata.h"
-
 #ifdef HAVE_ICU
 #include "common/sqliteicu.h"
 #endif
-
 #include "control/conf.h"
 #include "control/control.h"
 
@@ -3958,18 +3956,14 @@ static gboolean pid_is_alive(int pid)
   if(pid_is_alive)
   {
     gchar *contents;
+    gsize length;
     gchar filename[64];
     snprintf(filename, sizeof(filename), "/proc/%d/cmdline", pid);
 
-    if(g_file_get_contents(filename, &contents, NULL, NULL))
+    if(g_file_get_contents("", &contents, &length, NULL))
     {
       if(strstr(contents, "darktable") == NULL)
       {
-        // If the cmdline of the app with the pid does not contain the string
-        // "darktable," we assume that the pid recorded in the lock file has
-        // been assigned to an unrelated app (this can realistically happen,
-        // for example, after a system reboot). So the recorded pid is not
-        // the pid of the darktable instance that is alive.
         pid_is_alive = FALSE;
       }
       g_free(contents);
@@ -4675,7 +4669,7 @@ start:
     // we inform the user here and let him decide what to do: exit or delete and try again.
 
     gchar* quick_check_text = NULL;
-    if(g_strcmp0(libdb_status, "ok"))
+    if(g_strcmp0(libdb_status, "ok")) // data_status is not ok
     {
       quick_check_text = g_strdup_printf(_("quick_check said:\n"
                                           "%s \n"), libdb_status);
@@ -4728,7 +4722,7 @@ start:
                                                  "it seems that the database is corrupted.\n"
                                                  "%s"
                                                  "%s"),
-                                               dbfilename_library, quick_check_text, label_options);
+                                               dbfilename_data, quick_check_text, label_options);
 
     g_free(quick_check_text);
     g_free(libdb_status);
@@ -4793,7 +4787,6 @@ start:
   }
   else
   {
-    g_free(libdb_status);
     // does it contain the legacy 'settings' table?
     sqlite3_finalize(stmt);
     rc = sqlite3_prepare_v2(db->handle, "SELECT settings FROM main.settings", -1, &stmt, NULL);
@@ -5470,7 +5463,6 @@ char **dt_database_snaps_to_remove(const dt_database_t *db)
     g_object_unref(dat_file);
     g_object_unref(lib_file);
     g_object_unref(lib_parent);
-    return NULL;
   }
 
   gchar *lib_basename = g_file_get_basename(lib_file);

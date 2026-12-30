@@ -28,7 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-// default SAM encoder input size
+// SAM encoder expects 1024x1024 input
 #define SAM_INPUT_SIZE 1024
 
 // ImageNet normalization constants
@@ -48,7 +48,7 @@ static const float IMG_STD[3] = {58.395f, 57.12f, 57.375f};
 // model architecture type, determines preprocessing, decoder I/O, and refinement
 typedef enum dt_seg_model_type_t
 {
-  DT_SEG_MODEL_SAM,     // SAM: multi-mask + IoU + low_res refinement
+  DT_SEG_MODEL_SAM,     // SAM/SAM2: multi-mask + IoU + low_res refinement
   DT_SEG_MODEL_SEGNEXT  // SegNext: single mask, full-res prev_mask refinement
 } dt_seg_model_type_t;
 
@@ -78,7 +78,7 @@ struct dt_seg_context_t
   size_t enc_sizes[MAX_ENCODER_OUTPUTS];
 
   // previous mask for iterative refinement
-  // SAM: low-res [1][1][prev_mask_dim][prev_mask_dim]
+  // SAM: low-res [1][1][prev_mask_dim][prev_mask_dim] (typically 256x256)
   // SegNext: full-res [1][1][prev_mask_dim][prev_mask_dim] (typically 1024x1024)
   float *prev_mask;
   int prev_mask_dim;
@@ -87,8 +87,7 @@ struct dt_seg_context_t
   // image dimensions that were encoded
   int encoded_width;
   int encoded_height;
-  int input_size;
-  float scale; // input_size / max(w, h)
+  float scale; // SAM_INPUT_SIZE / max(w, h)
   gboolean image_encoded;
 
   // RGB at encoded resolution, used as JBU guide when upsampling
@@ -101,19 +100,19 @@ struct dt_seg_context_t
 
 /* --- preprocessing --- */
 
-// resize RGB image so longest side = target, pad with zeros,
+// resize RGB image so longest side = SAM_INPUT_SIZE, pad with zeros,
 // convert HWC -> CHW.  When normalize=TRUE, applies ImageNet mean/std
 // (SAM models).  When FALSE, scales to [0,1] only (SegNext bakes
 // normalization into the ONNX encoder graph).
-// output: float buffer [1, 3, target, target]
+// output: float buffer [1, 3, SAM_INPUT_SIZE, SAM_INPUT_SIZE]
 static float *
 _preprocess_image(const uint8_t *rgb_data,
                   const int width,
                   const int height,
                   const gboolean normalize,
-                  const int target,
                   float *out_scale)
 {
+  const int target = SAM_INPUT_SIZE;
   const float scale = (float)target / (float)(width > height ? width : height);
   const int new_w = MIN((int)(width * scale + 0.5f), target);
   const int new_h = MIN((int)(height * scale + 0.5f), target);
@@ -228,26 +227,17 @@ static void _crop_resize_mask(const float *const restrict src,
     }
   }
 
-  // inverse of the sampling mapping below, hoisted out of the pixel loops
-  const float inv_scale = (scale > 1e-6f) ? 1.0f / scale : 0.0f;
-
   DT_OMP_FOR(shared(range_lut))
   for(int y = 0; y < dst_h; y++)
   {
-    // pixel-centre convention: output pixel y covers [y, y+1[, whose
-    // centre y + 0.5 maps to (y + 0.5) * scale in mask space, i.e.
-    // sample index (y + 0.5) * scale - 0.5. the previous align-corners
-    // mapping was not the inverse of that and stretched the mask
-    // outwards; see the commit message for figures. the clamp is
-    // load-bearing: it keeps fy >= 0 and makes (int)sy a floor
-    const float sy = MAX(((float)y + 0.5f) * scale - 0.5f, 0.0f);
+    const float sy = (dst_h > 1) ? (float)y * (float)(valid_h - 1) / (float)(dst_h - 1) : 0.0f;
     const int y0 = MIN((int)sy, valid_h - 1);
     const int y1 = MIN(y0 + 1, valid_h - 1);
     const float fy = sy - (float)y0;
 
     for(int x = 0; x < dst_w; x++)
     {
-      const float sx = MAX(((float)x + 0.5f) * scale - 0.5f, 0.0f);
+      const float sx = (dst_w > 1) ? (float)x * (float)(valid_w - 1) / (float)(dst_w - 1) : 0.0f;
       const int x0 = MIN((int)sx, valid_w - 1);
       const int x1 = MIN(x0 + 1, valid_w - 1);
       const float fx = sx - (float)x0;
@@ -267,13 +257,11 @@ static void _crop_resize_mask(const float *const restrict src,
         // reference luma at the output pixel (guide is at dst resolution)
         const int luma_ref = _luma709(&guide_rgb[(y * guide_w + x) * 3]);
 
-        // map the 4 source-grid corners back into guide coords -- exact
-        // inverse of the sampling mapping above, so that the range weights
-        // are read at the guide pixels the mask values actually come from
-        const float gx0 = ((float)x0 + 0.5f) * inv_scale - 0.5f;
-        const float gx1 = ((float)x1 + 0.5f) * inv_scale - 0.5f;
-        const float gy0 = ((float)y0 + 0.5f) * inv_scale - 0.5f;
-        const float gy1 = ((float)y1 + 0.5f) * inv_scale - 0.5f;
+        // map the 4 source-grid corners back into guide coords
+        const float gx0 = (valid_w > 1) ? (float)x0 * (float)(dst_w - 1) / (float)(valid_w - 1) : 0.0f;
+        const float gx1 = (valid_w > 1) ? (float)x1 * (float)(dst_w - 1) / (float)(valid_w - 1) : 0.0f;
+        const float gy0 = (valid_h > 1) ? (float)y0 * (float)(dst_h - 1) / (float)(valid_h - 1) : 0.0f;
+        const float gy1 = (valid_h > 1) ? (float)y1 * (float)(dst_h - 1) / (float)(valid_h - 1) : 0.0f;
 
         const int ix00 = MIN(MAX((int)(gx0 + 0.5f), 0), guide_w - 1);
         const int ix01 = MIN(MAX((int)(gx1 + 0.5f), 0), guide_w - 1);
@@ -317,26 +305,6 @@ dt_seg_context_t *dt_seg_load(dt_ai_environment_t *env, const char *model_id)
 {
   if(!env || !model_id)
     return NULL;
-
-  // detect model type from arch field in model registry
-  const dt_ai_model_info_t *minfo
-    = dt_ai_get_model_info_by_id(env, model_id);
-  const char *arch = minfo ? minfo->arch : "";
-  dt_seg_model_type_t model_type;
-
-  if(strcmp(arch, "sam") == 0 || strcmp(arch, "sam2") == 0)
-    model_type = DT_SEG_MODEL_SAM;
-  else if(strcmp(arch, "segnext") == 0)
-    model_type = DT_SEG_MODEL_SEGNEXT;
-  else
-  {
-    dt_print(DT_DEBUG_AI,
-             "[segmentation] unknown arch '%s' for %s",
-             arch, model_id);
-    return NULL;
-  }
-
-  const gboolean is_sam_model = model_type == DT_SEG_MODEL_SAM;
 
   // honour explicit env override (e.g. CPU fallback after a CoreML failure);
   // CONFIGURED would re-read conf and lose the override
@@ -385,7 +353,6 @@ dt_seg_context_t *dt_seg_load(dt_ai_environment_t *env, const char *model_id)
   dt_seg_context_t *ctx = g_new0(dt_seg_context_t, 1);
   ctx->encoder = encoder;
   ctx->decoder = decoder;
-  ctx->model_type = model_type;
   ctx->model_id = g_strdup(model_id);
   ctx->model_version = g_strdup(version);
 
@@ -461,16 +428,32 @@ dt_seg_context_t *dt_seg_load(dt_ai_environment_t *env, const char *model_id)
                     di ? ", " : "", di, ctx->enc_order[di]);
   dt_print(DT_DEBUG_AI, "[segmentation] tensor routing: %s", map);
 
-  ctx->input_size = dt_ai_model_attribute_int(minfo, "input_size", SAM_INPUT_SIZE);
+  // detect model type from arch field in model registry
+  const dt_ai_model_info_t *minfo
+    = dt_ai_get_model_info_by_id(env, model_id);
+  const char *arch = minfo ? minfo->arch : "";
 
-  // SAM models require external ImageNet normalization; SegNext bakes it into the encoder
-  ctx->normalize = is_sam_model;
+  if(strcmp(arch, "sam2") == 0)
+    ctx->model_type = DT_SEG_MODEL_SAM;
+  else if(strcmp(arch, "segnext") == 0)
+    ctx->model_type = DT_SEG_MODEL_SEGNEXT;
+  else
+  {
+    dt_print(DT_DEBUG_AI,
+             "[segmentation] unknown arch '%s' for %s",
+             arch, model_id);
+    dt_seg_free(ctx);
+    return NULL;
+  }
+
+  // SAM requires external ImageNet normalization; SegNext bakes it into the encoder
+  ctx->normalize = (ctx->model_type == DT_SEG_MODEL_SAM);
 
   // query decoder mask output shape: [1, N, H, W] (SAM) or [1, 1, H, W] (SegNext)
   int64_t dec_out_shape[MAX_TENSOR_DIMS];
   const int dec_out_ndim = dt_ai_get_output_shape(decoder, 0, dec_out_shape, MAX_TENSOR_DIMS);
 
-  if(is_sam_model)
+  if(ctx->model_type == DT_SEG_MODEL_SAM)
   {
     // SAM path
     ctx->num_masks = (dec_out_ndim >= 4 && dec_out_shape[1] > 1) ? (int)dec_out_shape[1] : 0;
@@ -537,20 +520,20 @@ dt_seg_context_t *dt_seg_load(dt_ai_environment_t *env, const char *model_id)
                ctx->dec_mask_h, ctx->dec_mask_w, ctx->num_masks);
     }
 
-    // if dims are still dynamic after override, fall back to input_size,
+    // if dims are still dynamic after override, fall back to SAM_INPUT_SIZE,
     // the backend uses ORT-allocated outputs for dynamic shapes and reports
     // actual dims after inference via the shape array
     if(ctx->dec_mask_h <= 0 || ctx->dec_mask_w <= 0)
     {
       dt_print(DT_DEBUG_AI,
                "[segmentation] using fallback mask dims %dx%d (runtime-resolved)",
-               ctx->input_size, ctx->input_size);
-      ctx->dec_mask_h = ctx->input_size;
-      ctx->dec_mask_w = ctx->input_size;
+               SAM_INPUT_SIZE, SAM_INPUT_SIZE);
+      ctx->dec_mask_h = SAM_INPUT_SIZE;
+      ctx->dec_mask_w = SAM_INPUT_SIZE;
     }
 
     // query low_res mask spatial dimensions from decoder output 2
-    ctx->prev_mask_dim = dt_ai_model_attribute_int(minfo, "prev_mask_size", 256);
+    ctx->prev_mask_dim = 256; // default
     {
       int64_t lr_shape[MAX_TENSOR_DIMS];
       const int lr_ndim = dt_ai_get_output_shape(decoder, 2, lr_shape, MAX_TENSOR_DIMS);
@@ -579,12 +562,11 @@ dt_seg_context_t *dt_seg_load(dt_ai_environment_t *env, const char *model_id)
     return NULL;
   }
 
-  const char *type_name = ctx->model_type == DT_SEG_MODEL_SAM
-                          ? "SAM" : "SegNext";
+  const char *type_name = (ctx->model_type == DT_SEG_MODEL_SAM) ? "SAM" : "SegNext";
   dt_print(DT_DEBUG_AI,
-           "[segmentation] model loaded: %s [%s] (input_size=%d, enc_outputs=%d, num_masks=%d, "
+           "[segmentation] model loaded: %s [%s] (enc_outputs=%d, num_masks=%d, "
            "dec_dims=%dx%d, prev_mask_dim=%d)",
-           model_id, type_name, ctx->input_size, ctx->n_enc_outputs, ctx->num_masks,
+           model_id, type_name, ctx->n_enc_outputs, ctx->num_masks,
            ctx->dec_mask_h, ctx->dec_mask_w, ctx->prev_mask_dim);
   return ctx;
 }
@@ -615,8 +597,8 @@ void dt_seg_warmup_decoder(dt_seg_context_t *ctx)
   if(!ctx || !ctx->decoder) return;
 
   dt_print(DT_DEBUG_AI, "[segmentation] warming up decoder...");
-  const double t0 = dt_get_debug_wtime();
-  const gboolean is_sam = ctx->model_type == DT_SEG_MODEL_SAM;
+  const double t0 = dt_get_wtime();
+  const gboolean is_sam = (ctx->model_type == DT_SEG_MODEL_SAM);
   const int pm_dim = ctx->prev_mask_dim;
   const int nm = ctx->num_masks;
   const int dec_h = ctx->dec_mask_h;
@@ -751,13 +733,12 @@ dt_seg_encode_image(dt_seg_context_t *ctx,
     return TRUE;
 
   float scale;
-  float *preprocessed = _preprocess_image(rgb_data, width, height,
-                                          ctx->normalize, ctx->input_size, &scale);
+  float *preprocessed = _preprocess_image(rgb_data, width, height, ctx->normalize, &scale);
   if(!preprocessed)
     return FALSE;
 
   // run encoder
-  int64_t input_shape[4] = {1, 3, ctx->input_size, ctx->input_size};
+  int64_t input_shape[4] = {1, 3, SAM_INPUT_SIZE, SAM_INPUT_SIZE};
   dt_ai_tensor_t input
     = { .data = preprocessed,
        .type  = DT_AI_FLOAT,
@@ -887,7 +868,7 @@ float *dt_seg_compute_mask(dt_seg_context_t *ctx,
   if(!ctx || !ctx->image_encoded || !points || n_points <= 0)
     return NULL;
 
-  const gboolean is_sam = ctx->model_type == DT_SEG_MODEL_SAM;
+  const gboolean is_sam = (ctx->model_type == DT_SEG_MODEL_SAM);
 
   // build point prompts
   // SAM ONNX requires a padding point (0,0) with label -1 appended
@@ -1115,7 +1096,7 @@ float *dt_seg_compute_mask(dt_seg_context_t *ctx,
     return NULL;
   }
 
-  const float mask_scale = ctx->scale * (float)dec_h / (float)ctx->input_size;
+  const float mask_scale = ctx->scale * (float)dec_h / (float)SAM_INPUT_SIZE;
   _crop_resize_mask(masks + (size_t)best * per_mask,
                     dec_w, dec_h,
                     result, final_w, final_h,
@@ -1157,50 +1138,6 @@ void dt_seg_reset_prev_mask(dt_seg_context_t *ctx)
            (size_t)ctx->prev_mask_dim * ctx->prev_mask_dim * sizeof(float));
 }
 
-void dt_seg_set_prev_mask(dt_seg_context_t *ctx,
-                          const float *mask,
-                          const int width,
-                          const int height)
-{
-  if(!ctx || !ctx->image_encoded || !ctx->prev_mask || !mask
-     || width <= 0 || height <= 0 || ctx->scale <= 0.0f)
-    return;
-
-  const gboolean is_sam = ctx->model_type == DT_SEG_MODEL_SAM;
-  const int pm_dim = ctx->prev_mask_dim;
-  // prev_mask spans the padded model input, with the encoded image in its
-  // top-left corner at ctx->scale model pixels per image pixel
-  const float to_image = (float)ctx->input_size / (float)pm_dim / ctx->scale;
-
-  for(int y = 0; y < pm_dim; y++)
-    for(int x = 0; x < pm_dim; x++)
-    {
-      const float ix = (x + 0.5f) * to_image - 0.5f;
-      const float iy = (y + 0.5f) * to_image - 0.5f;
-      float p = 0.0f;
-      if(ix > -0.5f && iy > -0.5f && ix < width - 0.5f && iy < height - 0.5f)
-      {
-        const float cx = CLAMP(ix, 0.0f, width - 1.0f);
-        const float cy = CLAMP(iy, 0.0f, height - 1.0f);
-        const int x0 = (int)cx, y0 = (int)cy;
-        const int x1 = MIN(x0 + 1, width - 1), y1 = MIN(y0 + 1, height - 1);
-        p = _bilinear4(mask[(size_t)y0 * width + x0], mask[(size_t)y0 * width + x1],
-                       mask[(size_t)y1 * width + x0], mask[(size_t)y1 * width + x1],
-                       cx - x0, cy - y0);
-      }
-      // SAM feeds back low-res logits, SegNext its probabilities. the clamp
-      // keeps the logits within what the decoder itself produces
-      float v = p;
-      if(is_sam)
-      {
-        const float q = CLAMP(p, 1e-4f, 1.0f - 1e-4f);
-        v = logf(q / (1.0f - q));
-      }
-      ctx->prev_mask[(size_t)y * pm_dim + x] = v;
-    }
-  ctx->has_prev_mask = TRUE;
-}
-
 void dt_seg_reset_encoding(dt_seg_context_t *ctx)
 {
   if(!ctx)
@@ -1230,10 +1167,9 @@ void dt_seg_reset_encoding(dt_seg_context_t *ctx)
 // file format: magic + version + metadata + encoder outputs + RGB.
 // bump the version when anything upstream of the encoder changes: the key
 // (imgid, distort hash, model) would not notice, and stale embeddings would
-// be reused forever. v2 = _preprocess_image moved to pixel-centre sampling.
-// v3 = the frame and scale the RGB was rendered at, after its size
+// be reused forever. v2 = _preprocess_image moved to pixel-centre sampling
 #define SEG_CACHE_MAGIC 0x44545347  // "DTSG"
-#define SEG_CACHE_VERSION 3
+#define SEG_CACHE_VERSION 2
 #define SEG_CACHE_SUBDIR "objmasks"
 
 // build the per-database cache directory path.
@@ -1276,10 +1212,7 @@ gboolean dt_seg_disk_cache_save(dt_seg_context_t *ctx,
                                 const dt_hash_t distort_hash,
                                 const uint8_t *rgb,
                                 const int rgb_w,
-                                const int rgb_h,
-                                const int frame_w,
-                                const int frame_h,
-                                const float render_scale)
+                                const int rgb_h)
 {
   if(!ctx || !ctx->image_encoded)
     return FALSE;
@@ -1343,12 +1276,8 @@ gboolean dt_seg_disk_cache_save(dt_seg_context_t *ctx,
   // RGB footer
   const int32_t rw = rgb ? rgb_w : 0;
   const int32_t rh = rgb ? rgb_h : 0;
-  const int32_t fw = frame_w, fh = frame_h;
   ok = ok && fwrite(&rw, 4, 1, fp) == 1;
   ok = ok && fwrite(&rh, 4, 1, fp) == 1;
-  ok = ok && fwrite(&fw, 4, 1, fp) == 1;
-  ok = ok && fwrite(&fh, 4, 1, fp) == 1;
-  ok = ok && fwrite(&render_scale, 4, 1, fp) == 1;
   if(rw > 0 && rh > 0 && rgb)
   {
     const size_t rgb_sz = (size_t)rw * rh * 3;
@@ -1375,10 +1304,7 @@ gboolean dt_seg_disk_cache_save(dt_seg_context_t *ctx,
 
 gboolean dt_seg_disk_cache_load(dt_seg_context_t *ctx,
                                 const dt_imgid_t imgid,
-                                const dt_hash_t distort_hash,
-                                int *frame_w,
-                                int *frame_h,
-                                float *render_scale)
+                                const dt_hash_t distort_hash)
 {
   if(!ctx) return FALSE;
 
@@ -1512,16 +1438,12 @@ gboolean dt_seg_disk_cache_load(dt_seg_context_t *ctx,
   }
 
   // read RGB footer
-  int32_t rw = 0, rh = 0, fw = 0, fh = 0;
-  float rscale = 0.0f;
+  int32_t rw = 0, rh = 0;
   uint8_t *rgb = NULL;
   if(ok)
   {
     ok = ok && fread(&rw, 4, 1, fp) == 1;
     ok = ok && fread(&rh, 4, 1, fp) == 1;
-    ok = ok && fread(&fw, 4, 1, fp) == 1;
-    ok = ok && fread(&fh, 4, 1, fp) == 1;
-    ok = ok && fread(&rscale, 4, 1, fp) == 1;
     if(ok && rw > 0 && rh > 0)
     {
       const size_t rgb_sz = (size_t)rw * rh * 3;
@@ -1574,9 +1496,6 @@ gboolean dt_seg_disk_cache_load(dt_seg_context_t *ctx,
   // install the RGB guide so JBU/CRF still work after a cache hit
   g_free(ctx->encoded_rgb);
   ctx->encoded_rgb = rgb;
-  if(frame_w) *frame_w = fw;
-  if(frame_h) *frame_h = fh;
-  if(render_scale) *render_scale = rscale;
 
   dt_print(DT_DEBUG_AI,
            "[segmentation] disk cache: loaded imgid %d (%dx%d, rgb=%dx%d)",

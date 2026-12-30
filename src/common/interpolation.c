@@ -452,21 +452,21 @@ static inline void _compute_downsampling_kernel(const dt_interpolation_t *itor,
                                                 float *kernel,
                                                 float *norm,
                                                 const float outoinratio,
-                                                const float xout)
+                                                const int xout)
 {
   // Keep this at hand
   const float w = (float)itor->width;
 
   /* Compute the phase difference between output pixel and its
    * input corresponding input pixel */
-  const float xin = ceilf((xout - w) / outoinratio);
+  const float xin = ceil_fast(((float)xout - w) / outoinratio);
   if(first)
   {
     *first = (int)xin;
   }
 
   // Compute first interpolator parameter
-  const float t = xin * outoinratio - xout;
+  const float t = xin * outoinratio - (float)xout;
 
   // Compute all filter taps
   const int num_taps = *taps = (int)((w - t) / outoinratio);
@@ -519,8 +519,8 @@ float dt_interpolation_compute_sample(const dt_interpolation_t *itor,
   // Precompute the inverse of the filter norm for later use
   const float oonorm = (1.f / (normh * normv));
 
-  int ix = (int)floorf(x);
-  int iy = (int)floorf(y);
+  int ix = (int)x;
+  int iy = (int)y;
 
   float s = 0.0f;
   /* Now 2 cases, the pixel + filter width goes outside the image
@@ -549,7 +549,7 @@ float dt_interpolation_compute_sample(const dt_interpolation_t *itor,
       in += linestride;
     }
   }
-  else if(ix >= -1 && iy >= -1 && ix < width && iy < height)
+  else if(ix >= 0 && iy >= 0 && ix < width && iy < height)
   {
     // At least a valid coordinate
     // Point to the upper left pixel index wise
@@ -605,8 +605,8 @@ void dt_interpolation_compute_pixel4c(const dt_interpolation_t *itor,
    * in that case we have to use index clipping to keep all reads
    * in the input image (slow path) or we are sure it won't fall
    * outside and can do more simple code */
-  int ix = (int)floorf(x);
-  int iy = (int)floorf(y);
+  int ix = (int)x;
+  int iy = (int)y;
 
   if(ix >= (itor->width - 1)
     && iy >= (itor->width - 1)
@@ -641,7 +641,7 @@ void dt_interpolation_compute_pixel4c(const dt_interpolation_t *itor,
     for_each_channel(c,aligned(out))
       out[c] = pixel[c] * oonorm;
   }
-  else if(ix >= -1 && iy >= -1 && ix < width && iy < height)
+  else if(ix >= 0 && iy >= 0 && ix < width && iy < height)
   {
     // At least a valid coordinate
     // Point to the upper left pixel index wise
@@ -796,7 +796,7 @@ const dt_interpolation_t *dt_interpolation_new(enum dt_interpolation_type type)
 static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
                                          const int in,
                                          const int out,
-                                         const float shift,
+                                         const int shift,
                                          const float scale,
                                          int **plength,
                                          float **pkernel,
@@ -828,7 +828,7 @@ static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
   else
   {
     // Downscale... going for worst case values memory wise
-    maxtapsapixel = ceilf(2.0f * (float)itor->width / scale);
+    maxtapsapixel = ceil_fast((float)2 * (float)itor->width / scale);
   }
 
   int nlengths = out;
@@ -854,6 +854,7 @@ static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
   float *scratchpad = scratchreq ? (float *)blob : NULL;
   blob = (char *)blob + scratchreq;
   int *meta = metareq ? (int *)blob : NULL;
+//   blob = (char *)blob + metareq;
 
   /* setting this as a const should help the compilers trim all unnecessary
    * codepaths */
@@ -878,7 +879,7 @@ static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
       }
 
       // Projected position in input samples
-      const float fx = (shift + (float)x) / scale;
+      const float fx = (float)(shift + x) / scale;
 
       // Compute the filter kernel at that position
       int first;
@@ -931,7 +932,7 @@ static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
       // Compute downsampling kernel centered on output position
       int taps;
       int first;
-      _compute_downsampling_kernel(itor, &taps, &first, scratchpad, NULL, scale, shift + (float)x);
+      _compute_downsampling_kernel(itor, &taps, &first, scratchpad, NULL, scale, shift + x);
 
       /* Check lower and higher bound pixel index and skip as many pixels as
        * necessary to fall into range */
@@ -975,27 +976,14 @@ static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
   return FALSE;
 }
 
-static uint32_t _roundToNextPowerOfTwo(uint32_t x)
-{
-  x--;
-  x |= x >> 1;
-  x |= x >> 2;
-  x |= x >> 4;
-  x |= x >> 8;
-  x |= x >> 16;
-  x++;
-  return x;
-}
-
-// xshift and yshift are the position of the first output pixel in the
-// output image, the input buffer starts at input position 0
-static void _resample(const dt_interpolation_t *itor,
-                      float *out,
-                      const dt_iop_roi_t *const roi_out,
-                      const float *const in,
-                      const dt_iop_roi_t *const roi_in,
-                      const float xshift,
-                      const float yshift)
+/** Applies resampling (re-scaling) on *full* input and output buffers.
+ *  roi_in and roi_out define the part of the buffers that is affected.
+ */
+void dt_interpolation_resample(const dt_interpolation_t *itor,
+                               float *out,
+                               const dt_iop_roi_t *const roi_out,
+                               const float *const in,
+                               const dt_iop_roi_t *const roi_in)
 {
   if(out == NULL)
   {
@@ -1010,7 +998,6 @@ static void _resample(const dt_interpolation_t *itor,
   int *vlength = NULL;
   float *vkernel = NULL;
   int *vmeta = NULL;
-  dt_aligned_pixel_t *scratch = NULL;
 
   const size_t in_stride_floats = roi_in->width * 4;
   const size_t out_stride_floats = roi_out->width * 4;
@@ -1059,31 +1046,20 @@ static void _resample(const dt_interpolation_t *itor,
   // Generic non 1:1 case... much more complicated :D
 
   // Prepare resampling plans once and for all
-  if(_prepare_resampling_plan(itor, roi_in->width, roi_out->width, xshift, roi_out->scale,
+  if(_prepare_resampling_plan(itor, roi_in->width, roi_out->width, dx, roi_out->scale,
                               &hlength, &hkernel, &hindex, NULL))
     goto exit;
 
-  if(_prepare_resampling_plan(itor, roi_in->height, roi_out->height, yshift, roi_out->scale,
+  if(_prepare_resampling_plan(itor, roi_in->height, roi_out->height, dy, roi_out->scale,
                               &vlength, &vkernel, &vindex, &vmeta))
     goto exit;
-
-  int vmaxtaps = 0;
-  for(int oy = 0; oy < roi_out->height; oy++)
-    vmaxtaps = MAX(vmaxtaps, vlength[oy]);
-  const uint32_t vtaps = _roundToNextPowerOfTwo((uint32_t)MAX(1, vmaxtaps));
-  const size_t nthreads = dt_get_num_threads();
-  size_t padded_size = 0;
-  if((size_t)vtaps > (SIZE_MAX / nthreads - (DT_CACHELINE_BYTES - 1)) / sizeof(dt_aligned_pixel_t)
-     || !(scratch = dt_alloc_perthread(vtaps, sizeof(dt_aligned_pixel_t), &padded_size)))
-    dt_print(DT_DEBUG_ALWAYS, "[dt_interpolation_resample] failed to allocate reduction buffer");
 
   dt_get_perf_times(&mid);
 
   // Process each output line
-  DT_OMP_FOR_CAP_THREADS(nthreads, )
+  DT_OMP_FOR()
   for(size_t oy = 0; oy < (size_t)roi_out->height; oy++)
   {
-    dt_aligned_pixel_t *const buffer = scratch ? dt_get_perthread(scratch, padded_size) : NULL;
     // Initialize column resampling indexes
     int vlidx = vmeta[3 * oy + 0]; // V(ertical) L(ength) I(n)d(e)x
     int vkidx = vmeta[3 * oy + 1]; // V(ertical) K(ernel) I(n)d(e)x
@@ -1099,7 +1075,9 @@ static void _resample(const dt_interpolation_t *itor,
     // Process each output column
     for(size_t ox = 0; ox < (size_t)roi_out->width; ox++)
     {
-      dt_aligned_pixel_t vs = { 0.0f };
+      // This will hold the resulting pixel
+      dt_aligned_pixel_t vs = { 0.0f, 0.0f, 0.0f, 0.0f };
+
       // Number of horizontal samples contributing to the output
       const int hl = hlength[hlidx++]; // H(orizontal) L(ength)
 
@@ -1121,35 +1099,18 @@ static void _resample(const dt_interpolation_t *itor,
             vhs[c] += tmp[c] * htap;
         }
 
+        // Accumulate contribution from this line
         const float vtap = vkernel[vkidx++];
-        if(buffer)
-        {
-          for_each_channel(c, aligned(vhs:16))
-            buffer[iy][c] = vhs[c] * vtap;
-        }
-        else
-        {
-          for_each_channel(c, aligned(vhs,vs:16))
-            vs[c] += vhs[c] * vtap;
-        }
+        for_each_channel(c, aligned(vhs,vs:16)) vs[c] += vhs[c] * vtap;
 
         // Reset horizontal resampling context
         hkidx -= hl;
       }
-      // Use the same power-of-two reduction tree as interpolation_resample.
-      for(uint32_t iy = vl; iy < vtaps; iy++)
-        for_each_channel(c)
-          buffer[iy][c] = 0.0f;
-
-      for(uint32_t offset = vtaps / 2; offset > 0; offset >>= 1)
-        for(uint32_t iy = 0; iy < offset; iy++)
-          for_each_channel(c)
-            buffer[iy][c] += buffer[iy + offset][c];
-
 
       // Output pixel is ready
       const size_t baseidx = (size_t)oy * out_stride_floats + (size_t)ox * 4;
-      copy_pixel_nontemporal(out + baseidx, buffer[0]);
+      copy_pixel_nontemporal(out + baseidx, vs);
+
       // Reset vertical resampling context
       viidx -= vl;
       vkidx -= vl;
@@ -1166,21 +1127,9 @@ exit:
    * allocated. */
   dt_free_align(hlength);
   dt_free_align(vlength);
-  dt_free_align(scratch);
   _show_2_times(&start, &mid, "resample_plain");
 }
 
-/** Applies resampling (re-scaling) on *full* input and output buffers.
- *  roi_in and roi_out define the part of the buffers that is affected.
- */
-void dt_interpolation_resample(const dt_interpolation_t *itor,
-                               float *out,
-                               const dt_iop_roi_t *const roi_out,
-                               const float *const in,
-                               const dt_iop_roi_t *const roi_in)
-{
-  _resample(itor, out, roi_out, in, roi_in, MAX(0, roi_out->x), MAX(0, roi_out->y));
-}
 
 /** Applies resampling (re-scaling) on a specific region-of-interest
  *  of an image. The input and output buffers hold exactly those
@@ -1200,23 +1149,6 @@ void dt_interpolation_resample_roi(const dt_interpolation_t *itor,
   iroi.x = iroi.y = 0;
 
   dt_interpolation_resample(itor, out, &oroi, in, &iroi);
-}
-
-void dt_interpolation_resample_tile(const dt_interpolation_t *itor,
-                                    float *out,
-                                    const dt_iop_roi_t *const roi_out,
-                                    const float *const in,
-                                    const dt_iop_roi_t *const roi_in)
-{
-  dt_iop_roi_t oroi = *roi_out;
-  oroi.x = oroi.y = 0;
-
-  dt_iop_roi_t iroi = *roi_in;
-  iroi.x = iroi.y = 0;
-
-  _resample(itor, out, &oroi, in, &iroi,
-            roi_out->x - roi_in->x * roi_out->scale,
-            roi_out->y - roi_in->y * roi_out->scale);
 }
 
 #ifdef HAVE_OPENCL
@@ -1239,15 +1171,27 @@ void dt_interpolation_free_cl_global(dt_interpolation_cl_global_t *g)
   free(g);
 }
 
-// as _resample()
-static int _resample_cl(const dt_interpolation_t *itor,
-                        const int devid,
-                        cl_mem dev_out,
-                        const dt_iop_roi_t *const roi_out,
-                        cl_mem dev_in,
-                        const dt_iop_roi_t *const roi_in,
-                        const float xshift,
-                        const float yshift)
+static uint32_t _roundToNextPowerOfTwo(uint32_t x)
+{
+  x--;
+  x |= x >> 1;
+  x |= x >> 2;
+  x |= x >> 4;
+  x |= x >> 8;
+  x |= x >> 16;
+  x++;
+  return x;
+}
+
+/** Applies resampling (re-scaling) on *full* input and output buffers.
+ *  roi_in and roi_out define the part of the buffers that is affected.
+ */
+int dt_interpolation_resample_cl(const dt_interpolation_t *itor,
+                                 const int devid,
+                                 cl_mem dev_out,
+                                 const dt_iop_roi_t *const roi_out,
+                                 cl_mem dev_in,
+                                 const dt_iop_roi_t *const roi_in)
 {
   int *hindex = NULL;
   int *hlength = NULL;
@@ -1314,11 +1258,11 @@ static int _resample_cl(const dt_interpolation_t *itor,
   // Generic non 1:1 case... much more complicated :D
 
   // Prepare resampling plans once and for all
-  if(_prepare_resampling_plan(itor, roi_in->width, width, xshift, roi_out->scale,
+  if(_prepare_resampling_plan(itor, roi_in->width, width, dx, roi_out->scale,
                               &hlength, &hkernel, &hindex, &hmeta))
     goto error;
 
-  if(_prepare_resampling_plan(itor, roi_in->height, height, yshift, roi_out->scale,
+  if(_prepare_resampling_plan(itor, roi_in->height, height, dy, roi_out->scale,
                               &vlength, &vkernel, &vindex, &vmeta))
     goto error;
 
@@ -1429,20 +1373,6 @@ error:
   return err;
 }
 
-/** Applies resampling (re-scaling) on *full* input and output buffers.
- *  roi_in and roi_out define the part of the buffers that is affected.
- */
-int dt_interpolation_resample_cl(const dt_interpolation_t *itor,
-                                 const int devid,
-                                 cl_mem dev_out,
-                                 const dt_iop_roi_t *const roi_out,
-                                 cl_mem dev_in,
-                                 const dt_iop_roi_t *const roi_in)
-{
-  return _resample_cl(itor, devid, dev_out, roi_out, dev_in, roi_in,
-                      MAX(0, roi_out->x), MAX(0, roi_out->y));
-}
-
 /** Applies resampling (re-scaling) on a specific region-of-interest
  *  of an image. The input and output buffers hold exactly those
  *  roi's. roi_in and roi_out define the relative positions of the
@@ -1462,24 +1392,6 @@ int dt_interpolation_resample_roi_cl(const dt_interpolation_t *itor,
   iroi.x = iroi.y = 0;
 
   return dt_interpolation_resample_cl(itor, devid, dev_out, &oroi, dev_in, &iroi);
-}
-
-int dt_interpolation_resample_tile_cl(const dt_interpolation_t *itor,
-                                      const int devid,
-                                      cl_mem dev_out,
-                                      const dt_iop_roi_t *const roi_out,
-                                      cl_mem dev_in,
-                                      const dt_iop_roi_t *const roi_in)
-{
-  dt_iop_roi_t oroi = *roi_out;
-  oroi.x = oroi.y = 0;
-
-  dt_iop_roi_t iroi = *roi_in;
-  iroi.x = iroi.y = 0;
-
-  return _resample_cl(itor, devid, dev_out, &oroi, dev_in, &iroi,
-                      roi_out->x - roi_in->x * roi_out->scale,
-                      roi_out->y - roi_in->y * roi_out->scale);
 }
 #endif
 

@@ -53,8 +53,6 @@ REQUIRED(uint32_t, container, struct dt_lib_module_t *self);
     if not the module will always be shown without the expander. */
 DEFAULT(gboolean, expandable, struct dt_lib_module_t *self);
 
-OPTIONAL(void, expanded_state, struct dt_lib_module_t *self, const gboolean expanded);
-
 /** constructor */
 OPTIONAL(void, init, struct dt_lib_module_t *self);
 /** callback methods for gui. */
@@ -99,7 +97,7 @@ OPTIONAL(void *,get_params, struct dt_lib_module_t *self, int *size);
 OPTIONAL(int, set_params, struct dt_lib_module_t *self, const void *params, int size);
 OPTIONAL(void, init_presets, struct dt_lib_module_t *self);
 OPTIONAL(void, manage_presets, struct dt_lib_module_t *self);
-OPTIONAL(void, set_preferences, GMenu *menu, GActionGroup *action_group, struct dt_lib_module_t *self);
+OPTIONAL(void, set_preferences, void *menu, struct dt_lib_module_t *self);
 /** check if the module can autoapply presets. Default is FALSE */
 DEFAULT(gboolean, preset_autoapply, struct dt_lib_module_t *self);
 

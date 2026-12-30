@@ -24,17 +24,12 @@
 #include "io/FileIOException.h"
 #include "metadata/CameraMetadataException.h"
 #include "parsers/RawParserException.h"
-#ifdef HAVE_DNG_NATIVE
-#include "tiff/TiffEntry.h"
-#include "tiff/TiffIFD.h"
-#endif
 #include "parsers/FiffParserException.h"
 
 #define TYPE_FLOAT32 RawImageType::F32
 #define TYPE_USHORT16 RawImageType::UINT16
 
 #include <memory>
-#include <mutex>
 
 #define __STDC_LIMIT_MACROS
 
@@ -60,51 +55,27 @@ int rawspeed_get_number_of_processor_cores()
 
 using namespace rawspeed;
 
-namespace
-{
-// rawspeed throws, and an unlock after the call is skipped when it does
-// common/exif.cc does the same for exiv2, with its Lock class
-class SCOPED_CAPABILITY _mutex_guard
-{
-public:
-  explicit _mutex_guard(dt_pthread_mutex_t *mutex) ACQUIRE(mutex)
-    : _mutex(mutex)
-  {
-    dt_pthread_mutex_lock(mutex);
-  }
-  ~_mutex_guard() RELEASE()
-  {
-    dt_pthread_mutex_unlock(_mutex);
-  }
-  _mutex_guard(const _mutex_guard &) = delete;
-  _mutex_guard &operator=(const _mutex_guard &) = delete;
-
-private:
-  dt_pthread_mutex_t *_mutex;
-};
-} // namespace
-
 static dt_imageio_retval_t dt_imageio_open_rawspeed_sraw (dt_image_t *img,
                                                           const RawImage r,
                                                           dt_mipmap_buffer_t *buf);
 static CameraMetaData *meta = NULL;
 
-static std::once_flag meta_once;
-
 static void dt_rawspeed_load_meta()
 {
   /* Load rawspeed cameras.xml meta file once */
-  // not under plugin_threadsafe: import gets here holding the image's cache
-  // write lock, and disk export takes image cache locks while holding
-  // plugin_threadsafe (storage/disk.c)
-  std::call_once(meta_once, []
+  if(meta == NULL)
   {
-    char datadir[PATH_MAX] = { 0 }, camfile[PATH_MAX] = { 0 };
-    dt_loc_get_datadir(datadir, sizeof(datadir));
-    snprintf(camfile, sizeof(camfile), "%s/rawspeed/cameras.xml", datadir);
-    // never cleaned up (only when dt closes)
-    meta = new CameraMetaData(camfile);
-  });
+    dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
+    if(meta == NULL)
+    {
+      char datadir[PATH_MAX] = { 0 }, camfile[PATH_MAX] = { 0 };
+      dt_loc_get_datadir(datadir, sizeof(datadir));
+      snprintf(camfile, sizeof(camfile), "%s/rawspeed/cameras.xml", datadir);
+      // never cleaned up (only when dt closes)
+      meta = new CameraMetaData(camfile);
+    }
+    dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
+  }
 }
 
 gboolean dt_rawspeed_lookup_makermodel(const char *maker,
@@ -215,68 +186,14 @@ dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img,
   {
     dt_rawspeed_load_meta();
 
-    // scoped to the read alone: holding the guard for the whole try block
-    // would serialize decoding too
-    auto [storage, storageBuf] = [&f]()
-    {
-      const _mutex_guard lock(&darktable.readFile_mutex);
-      return f.readFile();
-    }();
+    dt_pthread_mutex_lock(&darktable.readFile_mutex);
+    auto [storage, storageBuf] = f.readFile();
+    dt_pthread_mutex_unlock(&darktable.readFile_mutex);
 
     RawParser t(storageBuf);
     std::unique_ptr<RawDecoder> d = t.getDecoder(meta);
 
     if(!d.get()) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
-
-#ifdef HAVE_DNG_NATIVE
-    // RawSpeed can otherwise take a different IFD or accept ProRAW without
-    // applying its required linear processing.
-    const TiffIFD *root = d->getRootIFD();
-    if(root && root->hasEntryRecursive(TiffTag::DNGVERSION))
-      for(const TiffIFD *ifd : root->getIFDsWithTag(TiffTag::PHOTOMETRICINTERPRETATION))
-      {
-        if(ifd->hasEntry(TiffTag::NEWSUBFILETYPE)
-           && (ifd->getEntry(TiffTag::NEWSUBFILETYPE)->getU32() & 5u))
-          continue;
-
-        const unsigned photometric = ifd->getEntry(TiffTag::PHOTOMETRICINTERPRETATION)->getU32();
-        const unsigned compression = ifd->hasEntry(TiffTag::COMPRESSION)
-          ? ifd->getEntry(TiffTag::COMPRESSION)->getU32() : 0;
-        const gboolean linear = photometric == 34892;
-        // Route integer DNGs that need opcode processing beyond RawSpeed's mosaic support.
-        if(photometric == 32803 && (compression == 1 || compression == 7)
-           && ifd->hasEntry(TiffTag::BITSPERSAMPLE)
-           && ifd->getEntry(TiffTag::BITSPERSAMPLE)->getU32() == 16)
-        {
-          if(ifd->hasEntry(TiffTag::OPCODELIST1)) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
-          // The bundled RawSpeed enum uses 51010 for OpcodeList3.
-          constexpr auto opcode_list3 = static_cast<TiffTag>(51022);
-          if(ifd->hasEntry(opcode_list3))
-          {
-            const auto *list = ifd->getEntry(opcode_list3);
-            // Legacy lens correction and a single GainMap already have pixelpipe support.
-            if(list->count >= 8)
-            {
-              const auto word = [&](const unsigned i) {
-                return uint32_t(list->getByte(i)) << 24 | uint32_t(list->getByte(i + 1)) << 16
-                  | uint32_t(list->getByte(i + 2)) << 8 | list->getByte(i + 3);
-              };
-              const auto count = word(0), opcode = word(4);
-              if(count > 1 || (count == 1 && opcode != 1 && opcode != 2 && opcode != 3 && opcode != 9))
-                return DT_IMAGEIO_UNSUPPORTED_FORMAT;
-            }
-          }
-        }
-        const gboolean proraw = linear && !g_ascii_strcasecmp(img->exif_maker, "Apple")
-          && ifd->hasEntry(TiffTag::SAMPLESPERPIXEL)
-          && ifd->getEntry(TiffTag::SAMPLESPERPIXEL)->getU32() == 3;
-        // The DNG 1.4 lossy linear encoder can require per-channel MapPolynomial.
-        if((compression == 52546 && (photometric == 32803 || linear))
-           || (linear && compression == 34892)
-           || proraw)
-          return DT_IMAGEIO_UNSUPPORTED_FORMAT;
-      }
-#endif
 
     d->failOnUnknown = true;
     d->checkSupport(meta);
@@ -619,7 +536,7 @@ dt_imageio_retval_t dt_imageio_open_rawspeed_sraw(dt_image_t *img,
 
     if(r->getDataType() == TYPE_USHORT16)
     {
-      DT_OMP_PRAGMA(parallel for num_threads(darktable.num_openmp_threads) schedule(static) shared(r, img, buf) firstprivate(cpp))
+      DT_OMP_PRAGMA(parallel for schedule(static) shared(r, img, buf) firstprivate(cpp))
       for(int j = 0; j < img->height; j++)
       {
         const Array2DRef<uint16_t> in = r->getU16DataAsUncroppedArray2DRef();
@@ -634,7 +551,7 @@ dt_imageio_retval_t dt_imageio_open_rawspeed_sraw(dt_image_t *img,
     }
     else // r->getDataType() == TYPE_FLOAT32
     {
-      DT_OMP_PRAGMA(parallel for num_threads(darktable.num_openmp_threads) schedule(static) shared(r, img, buf) firstprivate(cpp))
+      DT_OMP_PRAGMA(parallel for schedule(static) shared(r, img, buf) firstprivate(cpp))
       for(int j = 0; j < img->height; j++)
       {
         const Array2DRef<float> in = r->getF32DataAsUncroppedArray2DRef();
@@ -657,7 +574,7 @@ dt_imageio_retval_t dt_imageio_open_rawspeed_sraw(dt_image_t *img,
 
     if(r->getDataType() == TYPE_USHORT16)
     {
-      DT_OMP_PRAGMA(parallel for num_threads(darktable.num_openmp_threads) schedule(static) shared(r, img, buf) firstprivate(cpp))
+      DT_OMP_PRAGMA(parallel for schedule(static) shared(r, img, buf) firstprivate(cpp))
       for(int j = 0; j < img->height; j++)
       {
         const Array2DRef<uint16_t> in = r->getU16DataAsUncroppedArray2DRef();
@@ -673,7 +590,7 @@ dt_imageio_retval_t dt_imageio_open_rawspeed_sraw(dt_image_t *img,
     }
     else // r->getDataType() == TYPE_FLOAT32
     {
-      DT_OMP_PRAGMA(parallel for num_threads(darktable.num_openmp_threads) schedule(static) shared(r, img, buf) firstprivate(cpp))
+      DT_OMP_PRAGMA(parallel for schedule(static) shared(r, img, buf) firstprivate(cpp))
       for(int j = 0; j < img->height; j++)
       {
         const Array2DRef<float> in = r->getF32DataAsUncroppedArray2DRef();

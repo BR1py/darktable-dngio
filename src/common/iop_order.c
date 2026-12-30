@@ -88,7 +88,6 @@ const dt_iop_order_entry_t legacy_order[] = {
   { { 6.0f }, "hotpixels", 0},
   { { 7.0f }, "rawdenoise", 0},
   { { 8.0f }, "demosaic", 0},
-  { { 8.5f }, "demosaicscale", 0},
   { { 9.0f }, "mask_manager", 0},
   { {10.0f }, "denoiseprofile", 0},
   { {11.0f }, "tonemap", 0},
@@ -114,7 +113,6 @@ const dt_iop_order_entry_t legacy_order[] = {
   { {26.0f }, "hazeremoval", 0},
   { {27.0f }, "colorin", 0},
   { {27.5f }, "channelmixerrgb", 0},
-  { {27.5f }, "contrastntexture", 0}, 
   { {27.5f }, "diffuse", 0},
   { {27.5f }, "censorize", 0},
   { {27.5f }, "negadoctor", 0},
@@ -130,7 +128,6 @@ const dt_iop_order_entry_t legacy_order[] = {
   { {33.0f }, "colorbalance", 0},
   { {33.2f }, "colorequal", 0},
   { {33.5f }, "colorbalancergb", 0},
-  { {33.7f }, "satcurvergb", 0},
   { {34.0f }, "colorize", 0},
   { {35.0f }, "colortransfer", 0},
   { {36.0f }, "colormapping", 0},
@@ -147,7 +144,6 @@ const dt_iop_order_entry_t legacy_order[] = {
   { {45.5f }, "agx", 0},
   { {46.0f }, "filmic", 0},
   { {46.5f }, "filmicrgb", 0},
-  { { 46.7f }, "spektrafilm", 0 },
   { {47.0f }, "colisa", 0},
   { {48.0f }, "zonesystem", 0},
   { {49.0f }, "tonecurve", 0},
@@ -190,7 +186,6 @@ const dt_iop_order_entry_t v30_order[] = {
   { { 6.0f }, "hotpixels", 0},
   { { 7.0f }, "rawdenoise", 0},
   { { 8.0f }, "demosaic", 0},
-  { { 8.5f }, "demosaicscale", 0},
   { { 9.0f }, "denoiseprofile", 0},
   { {10.0f }, "bilateral", 0},
   { {11.0f }, "rotatepixels", 0},
@@ -222,7 +217,6 @@ const dt_iop_order_entry_t v30_order[] = {
   { {27.0f }, "equalizer", 0},
   { {28.0f }, "colorin", 0},
   { {28.5f }, "channelmixerrgb", 0},
-  { {28.5f }, "contrastntexture", 0},
   { {28.5f }, "diffuse", 0},
   { {28.5f }, "censorize", 0},
   { {28.5f }, "negadoctor", 0},      // Cineon film encoding comes
@@ -256,7 +250,6 @@ const dt_iop_order_entry_t v30_order[] = {
   { {41.0f }, "colorbalance", 0},    // scene-referred color manipulation
   { {41.2f }, "colorequal", 0},
   { {41.5f }, "colorbalancergb", 0},    // scene-referred color manipulation
-  { {41.7f }, "satcurvergb", 0},     // scene-referred saturation adjustment
   { {42.0f }, "rgbcurve", 0},        // really versatile way to edit colour in scene-referred and display-referred workflow
   { {43.0f }, "rgblevels", 0},       // same
   { {44.0f }, "basecurve", 0},       // conversion from scene-referred to display referred, reverse-engineered
@@ -265,7 +258,6 @@ const dt_iop_order_entry_t v30_order[] = {
   { {45.3f }, "sigmoid", 0},
   { {45.5f }, "agx", 0},
   { {46.0f }, "filmicrgb", 0},       // same, upgraded
-  { { 46.7f }, "spektrafilm", 0 },
   { {36.0f }, "lut3d", 0},           // apply a creative style or film emulation, possibly non-linear
   { {47.0f }, "colisa", 0},          // edit contrast while damaging colour
   { {48.0f }, "tonecurve", 0},       // same
@@ -313,7 +305,6 @@ const dt_iop_order_entry_t v50_order[] = {
   { { 6.0f }, "hotpixels", 0},
   { { 7.0f }, "rawdenoise", 0},
   { { 8.0f }, "demosaic", 0},
-  { { 8.5f }, "demosaicscale", 0},
   { { 9.0f }, "denoiseprofile", 0},
   { {10.0f }, "bilateral", 0},
   { {11.0f }, "rotatepixels", 0},
@@ -345,7 +336,6 @@ const dt_iop_order_entry_t v50_order[] = {
   { {27.0f }, "equalizer", 0},
   { {28.0f }, "colorin", 0},
   { {28.5f }, "channelmixerrgb", 0},
-  { {28.5f }, "contrastntexture", 0},
   { {28.5f }, "diffuse", 0},
   { {28.5f }, "censorize", 0},
   { {28.5f }, "negadoctor", 0},      // Cineon film encoding comes
@@ -379,7 +369,6 @@ const dt_iop_order_entry_t v50_order[] = {
   { {41.0f }, "colorbalance", 0},    // scene-referred color manipulation
   { {41.2f }, "colorequal", 0},
   { {41.5f }, "colorbalancergb", 0},    // scene-referred color manipulation
-  { {41.7f }, "satcurvergb", 0},     // scene-referred saturation adjustment
   { {42.0f }, "rgbcurve", 0},        // really versatile way to edit colour in scene-referred and display-referred workflow
   { {43.0f }, "rgblevels", 0},       // same
   { {44.0f }, "basecurve", 0},       // conversion from scene-referred to display referred, reverse-engineered
@@ -388,7 +377,6 @@ const dt_iop_order_entry_t v50_order[] = {
   { {45.3f }, "sigmoid", 0},
   { {45.5f }, "agx", 0},
   { {46.0f }, "filmicrgb", 0},       // same, upgraded
-  { { 46.7f }, "spektrafilm", 0 },
   { {36.0f }, "lut3d", 0},           // apply a creative style or film emulation, possibly non-linear
   { {47.0f }, "colisa", 0},          // edit contrast while damaging colour
   { {48.0f }, "tonecurve", 0},       // same
@@ -438,8 +426,7 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 6.0f }, "hotpixels", 0 },
   { { 7.0f }, "rawdenoise", 0 },
   { { 8.0f }, "demosaic", 0 },
-  { { 8.5f }, "demosaicscale", 0 },
-  // all the modules between [8.5; 28] expect linear RGB, so they need to be moved after colorin
+  // all the modules between [8; 28] expect linear RGB, so they need to be moved after colorin
   { { 28.0f }, "colorin", 0 },
   // moved modules : (copy-pasted in the same order)
   { { 28.0f }, "denoiseprofile", 0},
@@ -469,7 +456,6 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 28.0f }, "equalizer", 0},
   // from there, it's the same as the raw order
   { { 28.5f }, "channelmixerrgb", 0 },
-  { { 28.5f }, "contrastntexture", 0 },
   { { 28.5f }, "diffuse", 0 },
   { { 28.5f }, "censorize", 0 },
   { { 28.5f }, "negadoctor", 0 },   // Cineon film encoding comes after scanner input color profile
@@ -502,7 +488,6 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { { 41.0f }, "colorbalance", 0 },    // scene-referred color manipulation
   { { 41.2f }, "colorequal", 0 },
   { { 41.5f }, "colorbalancergb", 0 }, // scene-referred color manipulation
-  { { 41.7f }, "satcurvergb", 0 },   // scene-referred saturation adjustment
   { { 42.0f }, "rgbcurve", 0 },      // really versatile way to edit colour in scene-referred and display-referred
                                      // workflow
   { { 43.0f }, "rgblevels", 0 },     // same
@@ -512,7 +497,6 @@ const dt_iop_order_entry_t v30_jpg_order[] = {
   { {45.5f }, "agx", 0},
   { { 45.3f }, "sigmoid", 0},
   { { 46.0f }, "filmicrgb", 0 },     // same, upgraded
-  { { 46.7f }, "spektrafilm", 0 },
   { { 36.0f }, "lut3d", 0 },         // apply a creative style or film emulation, possibly non-linear
   { { 47.0f }, "colisa", 0 },        // edit contrast while damaging colour
   { { 48.0f }, "tonecurve", 0 },     // same
@@ -564,8 +548,7 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 6.0f }, "hotpixels", 0 },
   { { 7.0f }, "rawdenoise", 0 },
   { { 8.0f }, "demosaic", 0 },
-  { { 8.5f }, "demosaicscale", 0 },
-  // all the modules between [8.5; 28] expect linear RGB, so they need to be moved after colorin
+  // all the modules between [8; 28] expect linear RGB, so they need to be moved after colorin
   { { 28.0f }, "colorin", 0 },
   // moved modules : (copy-pasted in the same order)
   { { 28.0f }, "denoiseprofile", 0},
@@ -595,7 +578,6 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 28.0f }, "equalizer", 0},
   // from there, it's the same as the raw order
   { { 28.5f }, "channelmixerrgb", 0 },
-  { { 28.5f }, "contrastntexture", 0 },
   { { 28.5f }, "diffuse", 0 },
   { { 28.5f }, "censorize", 0 },
   { { 28.5f }, "negadoctor", 0 },   // Cineon film encoding comes after scanner input color profile
@@ -628,7 +610,6 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 41.0f }, "colorbalance", 0 },    // scene-referred color manipulation
   { { 41.2f }, "colorequal", 0 },
   { { 41.5f }, "colorbalancergb", 0 }, // scene-referred color manipulation
-  { { 41.7f }, "satcurvergb", 0 },   // scene-referred saturation adjustment
   { { 42.0f }, "rgbcurve", 0 },      // really versatile way to edit colour in scene-referred and display-referred
                                      // workflow
   { { 43.0f }, "rgblevels", 0 },     // same
@@ -638,7 +619,6 @@ const dt_iop_order_entry_t v50_jpg_order[] = {
   { { 45.3f }, "sigmoid", 0},
   { {45.5f }, "agx", 0},
   { { 46.0f }, "filmicrgb", 0 },     // same, upgraded
-  { { 46.7f }, "spektrafilm", 0 },
   { { 36.0f }, "lut3d", 0 },         // apply a creative style or film emulation, possibly non-linear
   { { 47.0f }, "colisa", 0 },        // edit contrast while damaging colour
   { { 48.0f }, "tonecurve", 0 },     // same
@@ -693,10 +673,9 @@ static void *_dup_iop_order_entry(const void *src, gpointer data);
 static int _count_entries_operation(GList *e_list, const char *operation);
 
 
-static GList *_insert_before_after(GList *iop_order_list,
-                                   const char *module,
-                                   const char *new_module,
-                                   const gboolean before)
+static GList *_insert_before(GList *iop_order_list,
+                             const char *module,
+                             const char *new_module)
 {
   gboolean exists = FALSE;
 
@@ -716,7 +695,6 @@ static GList *_insert_before_after(GList *iop_order_list,
 
   if(!exists)
   {
-    int pos = 1;
     for(GList *l = iop_order_list; l; l = g_list_next(l))
     {
       const dt_iop_order_entry_t *const restrict entry = l->data;
@@ -729,12 +707,9 @@ static GList *_insert_before_after(GList *iop_order_list,
         new_entry->instance = 0;
         new_entry->o.iop_order = 0;
 
-        iop_order_list = before
-                          ? g_list_insert_before(iop_order_list, l, new_entry)
-                          : g_list_insert(iop_order_list, new_entry, pos);
+        iop_order_list = g_list_insert_before(iop_order_list, l, new_entry);
         break;
       }
-      pos++;
     }
   }
 
@@ -747,26 +722,22 @@ void dt_ioppr_migrate_legacy_iop_order_list(GList *iop_order_list)
   //                the new module name in the iop-order list here.
   //                The insertion can be done depending on the current
   //                iop-order list kind.
-  _insert_before_after(iop_order_list, "nlmeans", "negadoctor", TRUE);
-  _insert_before_after(iop_order_list, "negadoctor", "channelmixerrgb", TRUE);
-  _insert_before_after(iop_order_list, "negadoctor", "contrastntexture", TRUE);
-  _insert_before_after(iop_order_list, "negadoctor", "censorize", TRUE);
-  _insert_before_after(iop_order_list, "negadoctor", "primaries", TRUE);
-  _insert_before_after(iop_order_list, "rgbcurve", "colorbalancergb", TRUE);
-  _insert_before_after(iop_order_list, "rgbcurve", "satcurvergb", TRUE);
-  _insert_before_after(iop_order_list, "ashift", "cacorrectrgb", TRUE);
-  _insert_before_after(iop_order_list, "graduatednd", "crop", TRUE);
-  _insert_before_after(iop_order_list, "flip", "enlargecanvas", TRUE);
-  _insert_before_after(iop_order_list, "enlargecanvas", "overlay", TRUE);
-  _insert_before_after(iop_order_list, "colorbalance", "diffuse", TRUE);
-  _insert_before_after(iop_order_list, "nlmeans", "blurs", TRUE);
-  _insert_before_after(iop_order_list, "filmicrgb", "sigmoid", TRUE);
-  _insert_before_after(iop_order_list, "filmicrgb", "agx", TRUE);
-  _insert_before_after(iop_order_list, "colisa", "spektrafilm", TRUE);
-  _insert_before_after(iop_order_list, "colorbalancergb", "colorequal", TRUE);
-  _insert_before_after(iop_order_list, "highlights", "rasterfile", TRUE);
-  _insert_before_after(iop_order_list, "demosaic", "demosaicscale", FALSE);
-  _insert_before_after(iop_order_list, "colorbalance", "colorharmonizer", TRUE);
+  _insert_before(iop_order_list, "nlmeans", "negadoctor");
+  _insert_before(iop_order_list, "negadoctor", "channelmixerrgb");
+  _insert_before(iop_order_list, "negadoctor", "censorize");
+  _insert_before(iop_order_list, "negadoctor", "primaries");
+  _insert_before(iop_order_list, "rgbcurve", "colorbalancergb");
+  _insert_before(iop_order_list, "ashift", "cacorrectrgb");
+  _insert_before(iop_order_list, "graduatednd", "crop");
+  _insert_before(iop_order_list, "flip", "enlargecanvas");
+  _insert_before(iop_order_list, "enlargecanvas", "overlay");
+  _insert_before(iop_order_list, "colorbalance", "diffuse");
+  _insert_before(iop_order_list, "nlmeans", "blurs");
+  _insert_before(iop_order_list, "filmicrgb", "sigmoid");
+  _insert_before(iop_order_list, "filmicrgb", "agx");
+  _insert_before(iop_order_list, "colorbalancergb", "colorequal");
+  _insert_before(iop_order_list, "highlights", "rasterfile");
+  _insert_before(iop_order_list, "colorbalance", "colorharmonizer");
 }
 
 static dt_iop_order_t _ioppr_get_default_iop_order_version(const dt_imgid_t imgid)
@@ -833,8 +804,7 @@ GList *dt_ioppr_get_iop_order_rules(void)
     { .op_prev = "cacorrect",   .op_next = "hotpixels"   },
     { .op_prev = "hotpixels",   .op_next = "rawdenoise"  },
     { .op_prev = "rawdenoise",  .op_next = "demosaic"    },
-    { .op_prev = "demosaic",    .op_next = "demosaicscale" },
-    { .op_prev = "demosaicscale", .op_next = "colorin"     },
+    { .op_prev = "demosaic",    .op_next = "colorin"     },
     { .op_prev = "colorin",     .op_next = "colorout"    },
     { .op_prev = "colorout",    .op_next = "gamma"       },
     { .op_prev = "flip",        .op_next = "crop"        }, // crop GUI broken if flip is done on top

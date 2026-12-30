@@ -45,7 +45,7 @@ eaw_decompose(__read_only image2d_t in,
 
   const int mult = 1<<scale;
 
-  const float4 pixel = readpixel(in, x, y);
+  const float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
   float4 sum = (float4)(0.0f);
   float4 wgt = (float4)(0.0f);
   for(int j=0;j<5;j++) for(int i=0;i<5;i++)
@@ -57,7 +57,7 @@ eaw_decompose(__read_only image2d_t in,
     sum += w*px;
     wgt += w;
   }
-  sum = fp32_div_4(sum, wgt);
+  sum /= wgt;
   sum.w = pixel.w;
 
   write_imagef (detail, (int2)(x, y), pixel - sum);
@@ -79,12 +79,23 @@ eaw_synthesize(__write_only image2d_t out,
 
   if(x >= width || y >= height) return;
 
-  const float4 c = readpixel(coarse, x, y);
-  const float4 d = readpixel(detail, x, y);
+  const float4 c = read_imagef(coarse, sampleri, (int2)(x, y));
+  const float4 d = read_imagef(detail, sampleri, (int2)(x, y));
   const float4 amount = copysign(fmax((float4)(0.0f), fabs(d) - threshold), d);
   float4 sum = c + boost*amount;
   sum.w = c.w;
   write_imagef (out, (int2)(x, y), sum);
+}
+
+__kernel void
+eaw_zero(__write_only image2d_t out,
+         const int width,
+         const int height)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+  if(x >= width || y >= height) return;
+  write_imagef(out, (int2)(x, y), (float4)0.0f);
 }
 
 __kernel void
@@ -98,7 +109,7 @@ eaw_addbuffers(__write_only image2d_t out_out,
   const int y = get_global_id(1);
   if(x >= width || y >= height) return;
 
-  const float4 cs = readpixel(diff, x, y);
-  const float4 o = readpixel(out_in, x, y);
+  const float4 cs = read_imagef(diff, sampleri, (int2)(x, y));
+  const float4 o = read_imagef(out_in, sampleri, (int2)(x, y));
   write_imagef(out_out, (int2)(x, y), (cs + o));  
 }

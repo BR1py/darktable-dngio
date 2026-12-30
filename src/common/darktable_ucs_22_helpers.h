@@ -150,9 +150,7 @@ static inline float lookup_gamut(const float gamut_lut[LUT_ELEM], const float hu
   const float y_prev = gamut_lut[xi];
 
   // return y_prev if we are on the same integer LUT element or do linear interpolation
-  return (xi != xii)
-    ? mixf(y_prev, gamut_lut[xii], x_test - x_prev)
-    : y_prev;
+  return y_prev + ((xi != xii) ? (x_test - x_prev) * (gamut_lut[xii] - y_prev) : 0.0f);
 }
 
 

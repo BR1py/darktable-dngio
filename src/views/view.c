@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    Copyright (C) 2009-2026 darktable developers.
+    Copyright (C) 2009-2025 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -39,7 +39,6 @@
 #include "gui/accelerators.h"
 #include "gui/draw.h"
 #include "gui/gtk.h"
-#include "gui/presenter.h"
 #include "libs/lib.h"
 #ifdef GDK_WINDOWING_QUARTZ
 #include "osx/osx.h"
@@ -74,6 +73,17 @@ void dt_view_manager_init(dt_view_manager_t *vm)
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
                               "SELECT num FROM main.history WHERE imgid = ?1", -1,
                               &vm->statements.have_history, NULL);
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT color FROM main.color_labels WHERE imgid=?1",
+                              -1, &vm->statements.get_color, NULL);
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT id"
+                              " FROM main.images"
+                              " WHERE group_id = (SELECT group_id"
+                              "                   FROM main.images"
+                              "                   WHERE id=?1)"
+                              "   AND id != ?2",
+                              -1, &vm->statements.get_grouped, NULL);
 
   vm->module_toolbox = dt_gui_hbox();
   vm->view_toolbox = dt_gui_hbox();
@@ -467,18 +477,6 @@ const char *dt_view_manager_name(const dt_view_manager_t *vm)
     return vm->current_view->module_name;
 }
 
-
-// a shown snapshot is drawn and clicked by the snapshots module even when the
-// user has hidden its panel
-static gboolean _lib_draws_and_clicks(dt_lib_module_t *plugin,
-                                      const dt_view_t *view)
-{
-  if(dt_lib_is_visible_in_view(plugin, view)) return TRUE;
-  const dt_lib_t *lib = darktable.lib;
-  return plugin == lib->proxy.snapshots.module
-         && lib->proxy.snapshots.enabled
-         && (plugin->views(plugin) & view->view(view));
-}
 void dt_view_manager_expose(dt_view_manager_t *vm,
                             cairo_t *cr,
                             const int32_t width,
@@ -522,7 +520,7 @@ void dt_view_manager_expose(dt_view_manager_t *vm,
 
       /* does this module belong to current view ?*/
       if(plugin->gui_post_expose
-         && _lib_draws_and_clicks(plugin, vm->current_view))
+         && dt_lib_is_visible_in_view(plugin, vm->current_view))
         plugin->gui_post_expose(plugin, cr,
                                 vm->current_view->width,
                                 vm->current_view->height, px, py);
@@ -552,7 +550,7 @@ void dt_view_manager_mouse_leave(dt_view_manager_t *vm)
     dt_lib_module_t *plugin = plugins->data;
 
     /* does this module belong to current view ?*/
-    if(plugin->mouse_leave && _lib_draws_and_clicks(plugin, v))
+    if(plugin->mouse_leave && dt_lib_is_visible_in_view(plugin, v))
       if(plugin->mouse_leave(plugin))
         handled = TRUE;
   }
@@ -588,7 +586,7 @@ void dt_view_manager_mouse_moved(dt_view_manager_t *vm,
     dt_lib_module_t *plugin = plugins->data;
 
     /* does this module belong to current view ?*/
-    if(plugin->mouse_moved && _lib_draws_and_clicks(plugin, v))
+    if(plugin->mouse_moved && dt_lib_is_visible_in_view(plugin, v))
       if(plugin->mouse_moved(plugin, x, y, pressure, which))
         handled = TRUE;
   }
@@ -617,7 +615,7 @@ int dt_view_manager_button_released(dt_view_manager_t *vm,
     dt_lib_module_t *plugin = plugins->data;
 
     /* does this module belong to current view ?*/
-    if(plugin->button_released && _lib_draws_and_clicks(plugin, v))
+    if(plugin->button_released && dt_lib_is_visible_in_view(plugin, v))
       if(plugin->button_released(plugin, x, y, which, state))
         handled = TRUE;
   }
@@ -652,7 +650,7 @@ int dt_view_manager_button_pressed(dt_view_manager_t *vm,
     dt_lib_module_t *plugin = plugins->data;
 
     /* does this module belong to current view ?*/
-    if(plugin->button_pressed && _lib_draws_and_clicks(plugin, v))
+    if(plugin->button_pressed && dt_lib_is_visible_in_view(plugin, v))
       if(plugin->button_pressed(plugin, x, y, pressure, which, type, state))
         handled = TRUE;
   }
@@ -926,20 +924,18 @@ dt_view_surface_value_t dt_view_image_get_surface_cached(const dt_imgid_t imgid,
       }
     }
 
-    if(transform)
+    DT_OMP_FOR()
+    for(int i = 0; i < buf.height; i++)
     {
-      dt_colorspaces_transform_to_display(transform, buf.buf, rgbbuf,
-                                          buf.width, buf.height,
-                                          (size_t)buf.width * 4, (size_t)buf.width * 4);
-    }
-    else
-    {
-      DT_OMP_FOR()
-      for(int i = 0; i < buf.height; i++)
-      {
-        const uint8_t *in = buf.buf + i * buf.width * 4;
-        uint8_t *out = rgbbuf + i * buf.width * 4;
+      const uint8_t *in = buf.buf + i * buf.width * 4;
+      uint8_t *out = rgbbuf + i * buf.width * 4;
 
+      if(transform)
+      {
+        cmsDoTransform(transform, in, out, buf.width);
+      }
+      else
+      {
         for(int j = 0; j < buf.width; j++, in += 4, out += 4)
         {
           out[0] = in[2];
@@ -1658,12 +1654,12 @@ void dt_view_accels_show(dt_view_manager_t *vm)
   gtk_box_pack_start(GTK_BOX(hb), vm->accels_window.flow_box, TRUE, TRUE, 0);
 
   GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  vm->accels_window.sticky_btn = dtgtk_button_new_full(dtgtk_cairo_paint_multiinstance, 0, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("switch to a classic window which will stay open after key release"),
-        .clicked_cb = G_CALLBACK(_accels_window_sticky),
-        .clicked_data = vm,
-      });
+  vm->accels_window.sticky_btn = dtgtk_button_new(dtgtk_cairo_paint_multiinstance, 0, NULL);
+  gtk_widget_set_tooltip_text(vm->accels_window.sticky_btn,
+                              _("switch to a classic window which will stay open after key release"));
+  g_signal_connect(G_OBJECT(vm->accels_window.sticky_btn), "clicked",
+                   G_CALLBACK(_accels_window_sticky),
+                   vm);
   dt_gui_add_class(vm->accels_window.sticky_btn, "dt_accels_stick");
   gtk_box_pack_start(GTK_BOX(vb), vm->accels_window.sticky_btn, FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(hb), vb, FALSE, FALSE, 0);
@@ -1878,19 +1874,16 @@ static void _match_rotation(cairo_t *cr,
   cairo_translate(cr, dx - 0.5 * cx, dy - 0.5 * cy);
 }
 
-// own_frame: the frame is the port's pipe's. Otherwise it comes from another
-// render, as a snapshot's or a duplicate's preview does, painted with this
-// port's view. Its scale and coverage say nothing of the port's pipe: it is
-// painted as it is, neither replaced by the preview nor taken as a reason to
-// run the pipe again, or each paint would make the pipe dirty and its next
-// run the next paint, endlessly
-static void _paint_surface(cairo_t *cr,
+void dt_view_paint_surface(cairo_t *cr,
                            const size_t width,
                            const size_t height,
                            dt_dev_viewport_t *port,
                            const dt_window_t window,
-                           dt_frame_t *frame,
-                           const gboolean own_frame)
+                           uint8_t *buf,
+                           float buf_scale,
+                           int buf_width,
+                           int buf_height,
+                           dt_dev_zoom_pos_t buf_zoom_pos)
 {
   // Use the viewport's develop if available, otherwise fall back to global
   dt_develop_t *dev = port->dev ? port->dev : darktable.develop;
@@ -1902,20 +1895,11 @@ static void _paint_surface(cairo_t *cr,
   if(!processed_width || !processed_height)
     return;
 
-  const dt_frame_geometry_t *g = dt_frame_geometry(frame);
-  const float buf_scale = g->scale;
-  const int buf_width = g->width;
-  const int buf_height = g->height;
-  // the preview's frame, if there is one, and the geometry it was made with
-  dt_frame_t *preview = dt_dev_pixelpipe_frame(pp);
-  const dt_frame_geometry_t no_preview = { 0 };
-  const dt_frame_geometry_t *pg = preview ? dt_frame_geometry(preview) : &no_preview;
-
   float pts[14];
-  memcpy(pts, g->zoom_pos, sizeof(dt_dev_zoom_pos_t));
-  memcpy(pts + 6, pg->zoom_pos, sizeof(dt_dev_zoom_pos_t));
+  memcpy(pts, buf_zoom_pos, sizeof(dt_dev_zoom_pos_t));
+  memcpy(pts + 6, pp->backbuf_zoom_pos, sizeof(dt_dev_zoom_pos_t));
   pts[12] = port->zoom_x; pts[13] = port->zoom_y;
-  dt_dev_distort_transform_plus(dev, port->pipe, 0, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 7);
+  dt_dev_distort_transform_plus(dev, port->pipe, 0.0f, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 7);
 
   const float offset_x  = pts[0] / processed_width  - 0.5f;
   const float offset_y  = pts[1] / processed_height - 0.5f;
@@ -1957,150 +1941,44 @@ static void _paint_surface(cairo_t *cr,
   cairo_paint(cr);
 
   cairo_translate(cr, 0.5 * width, 0.5 * height);
+  dt_pthread_mutex_lock(&pp->backbuf_mutex);
 
   const int maxw = MIN(port->width, backbuf_scale * processed_width * (1<<closeup) / ppd);
   const int maxh = MIN(port->height, backbuf_scale * processed_height * (1<<closeup) / ppd);
 
-  // img_w/img_h are the full image in screen pixels; on screen the image spans
-  // [(-0.5 - zoom) * img .. (0.5 - zoom) * img] about the viewport centre.
-  const double img_w = processed_width * backbuf_scale * (1 << closeup) / ppd;
-  const double img_h = processed_height * backbuf_scale * (1 << closeup) / ppd;
-
-  // Visible image rectangle: the image, panned by zoom_x/zoom_y, intersected
-  // with the viewport. Used for the color-assessment frame (always) and, when
-  // panned off-image, for the clip.
-  const double vis_x0 = fmax(-0.5 * port->width, (-0.5 - zoom_x) * img_w);
-  const double vis_x1 = fmin(0.5 * port->width, (0.5 - zoom_x) * img_w);
-  const double vis_y0 = fmax(-0.5 * port->height, (-0.5 - zoom_y) * img_h);
-  const double vis_y1 = fmin(0.5 * port->height, (0.5 - zoom_y) * img_h);
-
-  // Whether the viewport is panned beyond the image, i.e. off-image content is
-  // deliberately in view. In normal use the pan clamp keeps the viewport inside
-  // the picture, so this is FALSE; it only becomes TRUE while editing a mask,
-  // where the clamp is relaxed to reach handles outside the image (see
-  // _clamp_zoom_to_mask). We keep darktable's original clip and coverage
-  // behaviour in the normal case so a stale backbuf lagging a drag can't leave a
-  // grey seam at the border (#21606) or a growing frame over the grey
-  // background (#21594); the viewport-centre-driven geometry is used only for
-  // the off-image mask-editing case it was introduced for.
-  const float halfw_img = img_w > 0 ? 0.5f * port->width / (float)img_w : 0.5f;
-  const float halfh_img = img_h > 0 ? 0.5f * port->height / (float)img_h : 0.5f;
-  const gboolean off_image =
-       fabsf(zoom_x) > fmaxf(0.0f, 0.5f - halfw_img) + 1e-4f
-    || fabsf(zoom_y) > fmaxf(0.0f, 0.5f - halfh_img) + 1e-4f;
-
   if(port->color_assessment
      && window != DT_WINDOW_SLIDESHOW)
   {
-    // draw the white frame hugging the visible image edge. Sized from the
-    // visible rectangle (image intersected with viewport) so it can't grow out
-    // across the grey background as you zoom in (#21594).
+    // draw the white frame around picture
     const double ratio = dt_conf_get_float("darkroom/ui/color_assessment_border_white_ratio");
-    const double borw = fmax(0.0, vis_x1 - vis_x0) + 2.0 * tb * ratio;
-    const double borh = fmax(0.0, vis_y1 - vis_y0) + 2.0 * tb * ratio;
-    cairo_rectangle(cr, vis_x0 - tb * ratio, vis_y0 - tb * ratio, borw, borh);
+    const double borw = maxw + 2.0 * tb * ratio;
+    const double borh = maxh + 2.0 * tb * ratio;
+    cairo_rectangle(cr, -0.5 * borw, -0.5 * borh, borw, borh);
     dt_gui_gtk_set_source_rgb(cr, DT_GUI_COLOR_COLOR_ASSESSMENT_FG);
     cairo_fill(cr);
-
-    // The frame keeps a full white surround on all four sides even when the
-    // viewport shows only part of the image (zoomed past fit, or the canvas
-    // scrolled off the picture while editing a mask). A solid white border on
-    // every side then wrongly implies the whole image is present. So on any
-    // side whose *real* image edge is scrolled out of view, mark that side's
-    // white margin with a dashed line (in the assessment background grey) to
-    // signal "the image continues beyond here". A side whose real edge is in
-    // view keeps its crisp, solid white border.
-    const double rx0 = (-0.5 - zoom_x) * img_w, rx1 = (0.5 - zoom_x) * img_w;
-    const double ry0 = (-0.5 - zoom_y) * img_h, ry1 = (0.5 - zoom_y) * img_h;
-    const double eps = 1.0;
-    const gboolean cut_l = rx0 < -0.5 * port->width - eps;
-    const gboolean cut_r = rx1 > 0.5 * port->width + eps;
-    const gboolean cut_t = ry0 < -0.5 * port->height - eps;
-    const gboolean cut_b = ry1 > 0.5 * port->height + eps;
-    if(cut_l || cut_r || cut_t || cut_b)
-    {
-      cairo_save(cr);
-      dt_gui_gtk_set_source_rgb(cr, DT_GUI_COLOR_COLOR_ASSESSMENT_BG);
-      const double d = DT_PIXEL_APPLY_DPI(6.0);
-      const double dashes[2] = { d, d };
-      cairo_set_dash(cr, dashes, 2, 0.0);
-      cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(2.0));
-      const double m = 0.5 * tb * ratio; // centre the dash in the white margin
-      if(cut_l)
-      {
-        cairo_move_to(cr, vis_x0 - m, vis_y0);
-        cairo_line_to(cr, vis_x0 - m, vis_y1);
-      }
-      if(cut_r)
-      {
-        cairo_move_to(cr, vis_x1 + m, vis_y0);
-        cairo_line_to(cr, vis_x1 + m, vis_y1);
-      }
-      if(cut_t)
-      {
-        cairo_move_to(cr, vis_x0, vis_y0 - m);
-        cairo_line_to(cr, vis_x1, vis_y0 - m);
-      }
-      if(cut_b)
-      {
-        cairo_move_to(cr, vis_x0, vis_y1 + m);
-        cairo_line_to(cr, vis_x1, vis_y1 + m);
-      }
-      cairo_stroke(cr);
-      cairo_restore(cr);
-    }
   }
 
-  if(off_image)
-    // Editing a mask with the viewport panned past the picture: clip to the
-    // image's true border (intersected with the viewport) so the off-image
-    // background shows where the handles are being placed.
-    cairo_rectangle(cr, vis_x0, vis_y0, fmax(0.0, vis_x1 - vis_x0), fmax(0.0, vis_y1 - vis_y0));
-  else
-    // Original darktable clip: MIN(viewport, image) centred on the viewport. It
-    // never sits exactly on the image border while zoomed in, so a backbuf that
-    // lags a drag can't leave a grey seam at the border (#21606).
-    cairo_rectangle(cr, -0.5 * maxw, -0.5 * maxh, maxw, maxh);
+  cairo_rectangle(cr, -0.5 * maxw, -0.5 * maxh, maxw, maxh);
   cairo_clip(cr);
   const double back_scale = (buf_scale == 0 ? 1.0 : backbuf_scale / buf_scale) * (1<<closeup) / ppd;
   const double trans_x = (offset_x - zoom_x) * processed_width * buf_scale - 0.5 * buf_width;
   const double trans_y = (offset_y - zoom_y) * processed_height * buf_scale - 0.5 * buf_height;
 
-  // The coverage test below must measure the pan the renderer can still fix, not
-  // the raw one. The render ROI is clamped to the image (see dt_dev_process_image),
-  // so when the viewport is panned outside the picture to reach off-image mask
-  // handles, the backbuf centre (offset) can get no closer to the viewport centre
-  // (zoom) than the image edge. Measuring against the raw zoom centre would keep
-  // reporting the off-image (background) margin as "not covered" and re-trigger
-  // the pipe every frame. So in that case measure against the closest centre the
-  // renderer can actually reach. In normal use we measure against the real zoom
-  // centre, so a drag that brings the border into view still re-renders to fill
-  // it instead of leaving it grey.
-  float cov_zoom_x = zoom_x, cov_zoom_y = zoom_y;
-  if(off_image)
-  {
-    const float rhx = 0.5f * buf_width / fmaxf(1.0f, (float)processed_width * buf_scale);
-    const float rhy = 0.5f * buf_height / fmaxf(1.0f, (float)processed_height * buf_scale);
-    cov_zoom_x = rhx >= 0.5f ? 0.0f : CLAMP(zoom_x, -(0.5f - rhx), 0.5f - rhx);
-    cov_zoom_y = rhy >= 0.5f ? 0.0f : CLAMP(zoom_y, -(0.5f - rhy), 0.5f - rhy);
-  }
-  const double cov_trans_x = (offset_x - cov_zoom_x) * processed_width * buf_scale - 0.5 * buf_width;
-  const double cov_trans_y = (offset_y - cov_zoom_y) * processed_height * buf_scale - 0.5 * buf_height;
-
   // Check if we should use the preview pipe for fallback rendering
   // This is only valid for the main develop (not for pinned images which have dev != darktable.develop)
   const gboolean use_preview_fallback =
-    own_frame && (dev == darktable.develop) && preview && pp->output_imgid == dev->image_storage.id &&
-    (port->pipe->output_imgid != dev->image_storage.id ||
-     fabsf(backbuf_scale / buf_scale - 1.0f) > .09f ||
-     floor(maxw / 2 / back_scale) - 1 > MIN(-cov_trans_x, cov_trans_x + buf_width) ||
-     floor(maxh / 2 / back_scale) - 1 > MIN(-cov_trans_y, cov_trans_y + buf_height)) &&
-    (port == &dev->full || port == &dev->preview2);
+     (dev == darktable.develop)
+     && pp->output_imgid == dev->image_storage.id
+     && (port->pipe->output_imgid != dev->image_storage.id
+         || fabsf(backbuf_scale / buf_scale - 1.0f) > .09f
+         || floor(maxw / 2 / back_scale) - 1 > MIN(- trans_x, trans_x + buf_width)
+         || floor(maxh / 2 / back_scale) - 1 > MIN(- trans_y, trans_y + buf_height))
+     && (port == &dev->full || port == &dev->preview2);
 
   if(use_preview_fallback)
   {
     dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_EXPOSE | DT_DEBUG_VERBOSE,
-      "dt_view_paint_surface", port->pipe, NULL, DT_DEVICE_NONE, NULL, NULL, "preview fallback set DT_DEV_PIPE_ZOOMED");
+      "dt_view_paint_surface sets DT_DEV_PIPE_ZOOMED", port->pipe, NULL, DT_DEVICE_NONE, NULL, NULL);
     port->pipe->changed |= DT_DEV_PIPE_ZOOMED;
     if(port->pipe->status == DT_DEV_PIXELPIPE_VALID)
       port->pipe->status = DT_DEV_PIXELPIPE_DIRTY;
@@ -2113,7 +1991,11 @@ static void _paint_surface(cairo_t *cr,
     cairo_save(cr);
     cairo_scale(cr, zoom_scale, zoom_scale);
     _match_rotation(cr, pts + 6, (preview_x - zoom_x) * wd, (preview_y - zoom_y) * ht, 0, 0);
-    dt_presenter_image(cr, -0.5 * pg->width, -0.5 * pg->height, preview, CAIRO_FILTER_FAST);
+    cairo_surface_t *preview = dt_view_create_surface(pp->backbuf, pp->backbuf_width, pp->backbuf_height);
+    cairo_set_source_surface(cr, preview, -0.5 * pp->backbuf_width, -0.5 * pp->backbuf_height);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_FAST);
+    cairo_paint(cr);
+    cairo_surface_destroy(preview);
     cairo_restore(cr);
 
     dt_print_pipe(DT_DEBUG_EXPOSE,
@@ -2123,14 +2005,14 @@ static void _paint_surface(cairo_t *cr,
          "buf %4dx%-4d scale=%.3f "
          "zoom (x=%6.2f y=%6.2f) -> offset (x=%+.3f y=%+.3f)",
          width, height, wd, ht,
-         pg->width, pg->height, zoom_scale,
-         pg->zoom_pos[0], pg->zoom_pos[1],
+         pp->backbuf_width, pp->backbuf_height, zoom_scale,
+         pp->backbuf_zoom_pos[0], pp->backbuf_zoom_pos[1],
          preview_x, preview_y);
   }
-  dt_frame_unref(preview);
 
-  if(!own_frame
-     || port->pipe->output_imgid == dev->image_storage.id
+  dt_pthread_mutex_unlock(&pp->backbuf_mutex);
+
+  if(port->pipe->output_imgid == dev->image_storage.id
      || pp->output_imgid != dev->image_storage.id)
   {
     dt_print_pipe(DT_DEBUG_EXPOSE,
@@ -2141,39 +2023,36 @@ static void _paint_surface(cairo_t *cr,
          "zoom (x=%6.2f y=%6.2f) -> offset (x=%+.3f y=%+.3f)",
          width, height, processed_width, processed_height,
          buf_width, buf_height, buf_scale,
-         g->zoom_pos[0], g->zoom_pos[1],
+         buf_zoom_pos[0], buf_zoom_pos[1],
          offset_x, offset_y);
 
     cairo_scale(cr, back_scale, back_scale);
     _match_rotation(cr, pts, trans_x, trans_y, buf_width, buf_height);
-    dt_presenter_image(cr, 0, 0, frame, CAIRO_FILTER_FAST);
+    cairo_surface_t *surface = dt_view_create_surface(buf, buf_width, buf_height);
+    cairo_set_source_surface(cr, surface, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_FAST);
+    cairo_paint(cr);
+
     if(darktable.gui->show_focus_peaking
-       && window != DT_WINDOW_SLIDESHOW)
+      && window != DT_WINDOW_SLIDESHOW)
     {
-      // the colors GTK's surface shows in the window the pipe renders for
-      cairo_surface_t *surface = dt_frame_device_surface(frame, port->pipe->window);
-      if(surface)
-        dt_focuspeaking(cr, buf_width, buf_height, cairo_image_surface_get_data(surface));
+      dt_focuspeaking(cr, buf_width, buf_height,
+                      cairo_image_surface_get_data(surface));
     }
+    cairo_surface_destroy(surface);
   }
 
   cairo_restore(cr);
 }
 
-void dt_view_paint_surface(cairo_t *cr,
-                           const size_t width,
-                           const size_t height,
-                           dt_dev_viewport_t *port,
-                           const dt_window_t window,
-                           dt_frame_t *frame)
+cairo_surface_t *dt_view_create_surface(uint8_t *buffer,
+                                        const size_t processed_width,
+                                        const size_t processed_height)
 {
-  // NULL is the port's pipe's own frame, taken once, here: compared with a
-  // second take, it could look foreign when the pipe publishes a newer one
-  // in between
-  dt_frame_t *own = frame ? NULL : dt_dev_pixelpipe_frame(port->pipe);
-  if(frame || own)
-    _paint_surface(cr, width, height, port, window, frame ? frame : own, !frame);
-  dt_frame_unref(own);
+  const int32_t stride =
+    cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, processed_width);
+  return cairo_image_surface_create_for_data
+    (buffer, CAIRO_FORMAT_RGB24, processed_width, processed_height, stride);
 }
 
 dt_view_context_t dt_view_get_context_hash(void)
@@ -2188,28 +2067,15 @@ dt_view_context_t dt_view_get_context_hash(void)
   // calculate a hash on view parameters. Use flt_prec here to avoid different hashes
   // for irrelevant variations for the zooms.
   const float flt_prec = 1.e6;
-  const dt_colorspaces_t *const cp = darktable.color_profiles;
-  // the proof's settings matter only while it is shown
-  const gboolean proof = cp->mode != DT_PROFILE_NORMAL;
   const uint32_t test[] = { (uint32_t)dev->full.color_assessment,
                             (uint32_t)darktable.gui->show_focus_peaking,
                             (uint32_t)closeup,
                             (uint32_t)(zoom_scale * flt_prec),
                             (uint32_t)(zoom_x * flt_prec),
                             (uint32_t)(zoom_y * flt_prec),
-                            (uint32_t)(dev->late_scaling.enabled),
-                            // the output snapshots and the duplicate preview render for
-                            dt_colorspaces_get_display_serial(DT_COLORSPACE_DISPLAY),
-                            // and the soft proof they render with
-                            (uint32_t)cp->mode,
-                            proof ? (uint32_t)cp->softproof_type : 0,
-                            proof ? (uint32_t)cp->softproof_intent : 0,
-                            proof ? (uint32_t)cp->softproof_bpc : 0 };
+                            (uint32_t)(dev->late_scaling.enabled) };
 
-  const dt_hash_t hash = dt_hash(DT_INITHASH, &test, sizeof(test));
-  return proof && cp->softproof_type == DT_COLORSPACE_FILE
-    ? (dt_view_context_t)dt_hash(hash, cp->softproof_filename, strlen(cp->softproof_filename))
-    : (dt_view_context_t)hash;
+  return (dt_view_context_t)dt_hash(DT_INITHASH, &test, sizeof(test));
 }
 
 gboolean dt_view_check_context_hash(dt_view_context_t *ctx)

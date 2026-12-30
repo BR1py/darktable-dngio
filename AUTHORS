@@ -4,98 +4,70 @@ Hanno Schwalm
 Victor Forsiuk
 Mario Zimmermann
 Ralf Brown
-Arecsu
-Daniele Pighin
-piratenpanda
-Yi Cao
-Nick Nezis
-Philipp Lutz
 Andrii Ryzhkov
-Kofa
+Dan Torop
+Daniele Pighin
 Robert Mongold
-David Berlioz
-Yannic Meyer
-Jamie Quigley
-Rafat Hossain
-Chris Kennelly
-Benjamin Grimm-Lebsanft
+Philipp Lutz
 Bill Ferguson
-Mayk Thewessen
-hennikul
-Martin Straeten
-Jakob Andren
+Kofa
+Miloš Komarčević
+Diederik ter Rahe
+deekayhd
+Benjamin Grimm-Lebsanft
+Yannic Meyer
 radialmonster
-Christian Bouhon
-Jan Šmucr
-Acts1631
-Andrei Buneyeu
-Florian Rivoal
-Maximilian Wenzkowski
-Nikolaos Karaolidis
-Brad Smith
-EdgarLux
+David Smith
 
 * Translators:
 Victor Forsiuk
-Jeronimo Pellegrini
 Pascal Obry
-EdgarLux
+Jeronimo Pellegrini
 Martin Straeten
-Matjaž Jeran
+EdgarLux
+Stéphane Gourichon
 Ryo Shinozaki
+Matjaž Jeran
+esq4
 Hpbirkeland
-shinoryo
 Johan Schiff
 Marko Vertainen
-manu-p
-manu
+RIM
+Besmir Godolja
 Báthory Péter
-bm10440
-esq4
-Adrian Tam
-BM10440
-Hans Petter Birkeland
-Jamal
+Andrii Ryzhkov
+Kang-Wei Hsu
+Tianhao Chai
 94tiger
 BoneNI
-Christian Bouhon
-Daniel Nylander
 Florian Tham
-HansBull
-Jipivy
-Miroslav Fikar
-Reinder Mulder
-Traduction de Darktable en Français
+GameMaster0x
+Jan Šmucr
 Yannic Meyer
-thisnamewasnottaken
+zxs-un
 
 * Sub-module rawspeed contributors (at least 1 commit):
 Miloš Komarčević
 Roman Lebedev
-Pascal Obry
-Ramya Eliger
-Andrii Ryzhkov
-Kalt2212
-mohammed arib
+Sidhartha
+Steven Le Rouzic
 
 * Sub-module integration contributors (at least 1 commit):
 Pascal Obry
-Daniele Pighin
-Philipp Lutz
-Andrii Ryzhkov
-David Berlioz
-Mayk Thewessen
-Nick Nezis
+yuri
 
 * Sub-module lua-scripts contributors (at least 1 commit):
 Bill Ferguson
-Robogenesis
+Tino Mettler
+deekayhd
 Andrii Ryzhkov
-Daniel Zwell
-Jonas Schäfer
-Paul Glover
-Samuel88
-Yannic Meyer
-daniel-nicolai-hansten
+Ilya Palopezhentsev
+Martin Straeten
+Björn Lindström
+Dan Zwell
+fblampe
+Aaron Patterson
+dterrahe
+masterpiga
 
 And all those of you that made previous releases possible

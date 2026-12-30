@@ -17,11 +17,9 @@
 */
 
 #include "bauhaus/bauhaus.h"
-#include "common/collection.h"
 #include "common/darktable.h"
 #include "common/datetime.h"
 #include "common/exif.h"
-#include "common/film.h"
 #include "common/image.h"
 #include "common/image_cache.h"
 #include "common/metadata.h"
@@ -38,11 +36,9 @@
 #include "imageio/imageio_module.h"
 #include "imageio/storage/imageio_storage_api.h"
 #include <glib-2.0/gio/gio.h>
-
 #ifdef GDK_WINDOWING_QUARTZ
 #include "osx/osx.h"
 #endif
-
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <stdio.h>
@@ -51,18 +47,6 @@
 DT_MODULE(4)
 
 extern darktable_t darktable;
-
-static gboolean _refresh_export_import(gpointer user_data)
-{
-  if(darktable.gui && darktable.collection)
-  {
-    // Export adds images to the existing collection without starting a new query.
-    dt_collection_update_query(darktable.collection, DT_COLLECTION_CHANGE_RELOAD,
-                               DT_COLLECTION_PROP_UNDEF, NULL);
-    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_FILMROLLS_CHANGED);
-  }
-  return G_SOURCE_REMOVE;
-}
 
 // options for conflict handling
 typedef enum dt_disk_onconflict_actions_t
@@ -296,13 +280,10 @@ void gui_init(dt_imageio_module_storage_t *self)
   dt_gtkentry_setup_variables_completion(d->entry);
   gtk_editable_set_position(GTK_EDITABLE(d->entry), -1);
 
-  GtkWidget *widget = dtgtk_button_new_full(dtgtk_cairo_paint_directory, CPF_NONE, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("select directory"),
-        .clicked_cb = G_CALLBACK(button_clicked),
-        .clicked_data = self,
-      });
+  GtkWidget *widget = dtgtk_button_new(dtgtk_cairo_paint_directory, CPF_NONE, NULL);
   gtk_widget_set_name(widget, "non-flat");
+  gtk_widget_set_tooltip_text(widget, _("select directory"));
+  g_signal_connect(G_OBJECT(widget), "clicked", G_CALLBACK(button_clicked), self);
 
   DT_BAUHAUS_COMBOBOX_NEW_FULL(d->onsave_action, self, NULL, N_("on conflict"), NULL,
                                dt_conf_get_int("plugins/imageio/storage/disk/overwrite"),
@@ -354,6 +335,7 @@ int store(dt_imageio_module_storage_t *self,
 {
   dt_imageio_disk_t *d = (dt_imageio_disk_t *)sdata;
 
+  char filename[PATH_MAX] = { 0 };
   char input_dir[PATH_MAX] = { 0 };
   char pattern[DT_MAX_PATH_FOR_PARAMS];
   g_strlcpy(pattern, d->filename, sizeof(pattern));
@@ -376,262 +358,191 @@ int store(dt_imageio_module_storage_t *self,
   dt_variables_set_upscale(d->vp, upscale);
 
   gboolean fail = FALSE;
-  // filenames decided under the lock, exported after it is released
-  GList *to_export = NULL;
   // we're potentially called in parallel. have sequence number synchronized:
   dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
   {
+try_again:
+    // avoid braindead export which is bound to overwrite at random:
+    if(variable_expand && total > 1 && !g_strrstr(pattern, "$"))
+    {
+      snprintf(pattern + strlen(pattern),
+               sizeof(pattern) - strlen(pattern), "_$(SEQUENCE)");
+    }
+
+    if(variable_expand)
+    {
+      gchar *fixed_path = dt_util_fix_path(pattern);
+      g_strlcpy(pattern, fixed_path, sizeof(pattern));
+      g_free(fixed_path);
+    }
+
     d->vp->filename = input_dir;
     d->vp->jobcode = "export";
     d->vp->imgid = imgid;
     d->vp->sequence = num;
-    d->vp->export_extension = format->extension(fdata);
 
-    GList *filenames = NULL;
     if(variable_expand)
     {
-      // a pattern that expands to a directory gets $(FILE_NAME) appended. the
-      // retry is limited to one round, or a pattern whose FILE_NAME is empty
-      // would loop forever
-      gboolean appended = FALSE;
-      for(;;)
+      gchar *result_filename = dt_variables_expand(d->vp, pattern, TRUE);
+      g_strlcpy(filename, result_filename, sizeof(filename));
+      g_free(result_filename);
+
+      // if filenamepattern is a directory just add ${FILE_NAME} as
+      // default..  this can happen if the filename component of the
+      // pattern is an empty variable
+      const char last_char = *(filename + strlen(filename) - 1);
+      if(last_char == '/' || last_char == '\\')
       {
-        // avoid braindead export which is bound to overwrite at random:
-        if(total > 1 && !g_strrstr(pattern, "$"))
-        {
-          snprintf(pattern + strlen(pattern),
-                   sizeof(pattern) - strlen(pattern), "_$(SEQUENCE)");
-        }
-
-        gchar *fixed_path = dt_util_fix_path(pattern);
-        g_strlcpy(pattern, fixed_path, sizeof(pattern));
-        g_free(fixed_path);
-
-        filenames = dt_variables_expand_path_multi(d->vp, pattern, TRUE);
-
-        // if the filenamepattern is a directory just add $(FILE_NAME) as
-        // default. this can happen if the filename component of the pattern
-        // is an empty variable
-        gboolean is_dir = FALSE;
-        for(GList *l = filenames; l; l = g_list_next(l))
-        {
-          const char *f = (const char *)l->data;
-          const char last_char = f[0] ? f[strlen(f) - 1] : '\0';
-          if(last_char == '/' || last_char == '\\')
-          {
-            is_dir = TRUE;
-            break;
-          }
-        }
-        if(!is_dir || appended) break;
-
-        g_list_free_full(filenames, g_free);
-        filenames = NULL;
         // add to the end of the original pattern without caring about a
         // potentially added "_$(SEQUENCE)"
-        appended = TRUE;
         if(snprintf(pattern, sizeof(pattern), "%s"
-                G_DIR_SEPARATOR_S "$(FILE_NAME)", d->filename) >= sizeof(pattern))
-          break;
+                G_DIR_SEPARATOR_S "$(FILE_NAME)", d->filename) < sizeof(pattern))
+          goto try_again;
       }
     }
     else
     {
       // we don't expand via variables but take what we got as pattern
-      filenames = g_list_prepend(NULL, g_strdup(pattern));
+      g_strlcpy(filename, pattern, sizeof(filename));
     }
 
-    if(!filenames)
+
+    // get the directory path of the output file
+    char *output_dir = g_path_get_dirname(filename);
+
+    // try to create the output directory (including parent
+    // directories, if necessary)
+    if(g_mkdir_with_parents(output_dir, 0755))
     {
-      // a list variable multiplied out to more files than we will produce
+      // output directory could not be created
       dt_print(DT_DEBUG_ALWAYS,
-               "[imageio_storage_disk] pattern `%s' expands to too many files",
-               d->filename);
-      dt_control_log(_("filename pattern `%s' expands to too many files"),
-                     d->filename);
+               "[imageio_storage_disk] could not create directory: `%s'!",
+               output_dir);
+      dt_control_log(_("could not create directory `%s'!"), output_dir);
       fail = TRUE;
+      goto failed;
     }
-
-    for(GList *l = filenames; l && !fail; l = g_list_next(l))
+    // make sure the outpur directory is writeable
+    if(g_access(output_dir, W_OK | X_OK) != 0)
     {
-      char filename[PATH_MAX] = { 0 };
-      g_strlcpy(filename, (const char *)l->data, sizeof(filename));
-
-      // get the directory path of the output file
-      char *output_dir = g_path_get_dirname(filename);
-
-      // try to create the output directory (including parent
-      // directories, if necessary)
-      if(g_mkdir_with_parents(output_dir, 0755))
-      {
-        // output directory could not be created
-        dt_print(DT_DEBUG_ALWAYS,
-                 "[imageio_storage_disk] could not create directory: `%s'!",
-                 output_dir);
-        dt_control_log(_("could not create directory `%s'!"), output_dir);
-        g_free(output_dir);
-        fail = TRUE;
-        break;
-      }
-      // make sure the output directory is writeable
-      if(g_access(output_dir, W_OK | X_OK) != 0)
-      {
-        // output directory is not writeable
-        dt_print(DT_DEBUG_ALWAYS,
-                 "[imageio_storage_disk] could not write to directory: `%s'!",
-                 output_dir);
-        dt_control_log(_("could not write to directory `%s'!"), output_dir);
-        g_free(output_dir);
-        fail = TRUE;
-        break;
-      }
-      g_free(output_dir);
-
-      // don't append ".ext" again if the pattern already ends with it
-      // (any case); c marks where unique-filename suffixes insert
-      const char *ext = d->vp->export_extension;
-      char *c = filename + dt_util_strcase_extension_offset(filename, ext);
-      size_t filename_free_space = sizeof(filename) - (c - filename);
-      if(!dt_util_strcase_ends_with_extension(filename, ext))
-        snprintf(c, filename_free_space, ".%s", ext);
-
-      // conflict handling option: unique filename is generated if the
-      // file already exists
-      if(d->onsave_action == DT_EXPORT_ONCONFLICT_UNIQUEFILENAME)
-      {
-        int seq = 1;
-
-        // increase filename suffix until a filename is generated that is unique
-        while(g_file_test(filename, G_FILE_TEST_EXISTS))
-        {
-          snprintf(c, filename_free_space, "_%.2d.%s", seq, ext);
-          seq++;
-        }
-      }
-      // conflict handling option: skip
-      else if(d->onsave_action == DT_EXPORT_ONCONFLICT_SKIP)
-      {
-        // check if the file exists
-        if(g_file_test(filename, G_FILE_TEST_EXISTS))
-        {
-          // file exists, skip this output
-          dt_print(DT_DEBUG_ALWAYS, "[export_job] skipping `%s'", filename);
-          dt_control_log(ngettext("%d/%d skipping `%s'", "%d/%d skipping `%s'", num),
-                         num, total, filename);
-          continue;
-        }
-      }
-      // conflict handling option: overwrite if newer
-      else if(d->onsave_action == DT_EXPORT_ONCONFLICT_OVERWRITE_IF_CHANGED)
-      {
-        // check if the file exists. If not, it will be exported again, regardless
-        // of the changes.
-        if(g_file_test(filename, G_FILE_TEST_EXISTS))
-        {
-          GFile *gfile = g_file_new_for_path(filename);
-
-          GFileInfo *info = g_file_query_info
-            (gfile,
-             G_FILE_ATTRIBUTE_TIME_MODIFIED,
-             G_FILE_QUERY_INFO_NONE,
-             NULL,
-             NULL);
-
-          GTimeSpan export_file_timestamp = 0;
-
-          if(info)
-          {
-            if(g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_TIME_MODIFIED))
-            {
-              time_t mtime = g_file_info_get_attribute_uint64(
-                info, G_FILE_ATTRIBUTE_TIME_MODIFIED);
-              GDateTime *gdt = g_date_time_new_from_unix_local(mtime);
-              export_file_timestamp = dt_datetime_gdatetime_to_gtimespan(gdt);
-              g_date_time_unref(gdt);
-            }
-            g_object_unref(info);
-          }
-          g_object_unref(gfile);
-
-          // get the image data
-          const dt_image_t *img = dt_image_cache_get(imgid, 'r');
-          const GTimeSpan change_timestamp = img ? img->change_timestamp : 0;
-          dt_image_cache_read_release(img);
-
-          // check if the exported file is more recent than the change date.
-          // if yes skip this output
-          if(export_file_timestamp > change_timestamp)
-          {
-            dt_print(DT_DEBUG_ALWAYS,
-                     "[export_job] skipping (not modified since export) `%s'",
-                     filename);
-            dt_control_log(
-              ngettext("%d/%d skipping (not modified since export) `%s'",
-                       "%d/%d skipping (not modified since export) `%s'", num),
-              num, total, filename);
-            continue;
-          }
-        }
-      }
-
-      /* export image to file */
-      to_export = g_list_append(to_export, g_strdup(filename));
+      // output directory is not writeable
+      dt_print(DT_DEBUG_ALWAYS,
+               "[imageio_storage_disk] could not write to directory: `%s'!",
+               output_dir);
+      dt_control_log(_("could not write to directory `%s'!"), output_dir);
+      fail = TRUE;
+      goto failed;
     }
 
-    g_list_free_full(filenames, g_free);
+    const char *ext = format->extension(fdata);
+    char *c = filename + strlen(filename);
+    size_t filename_free_space = sizeof(filename) - (c - filename);
+    snprintf(c, filename_free_space, ".%s", ext);
+
+  /* prevent overwrite of files */
+  failed:
+    g_free(output_dir);
+
+    // conflict handling option: unique filename is generated if the
+    // file already exists
+    if(!fail && d->onsave_action == DT_EXPORT_ONCONFLICT_UNIQUEFILENAME)
+    {
+      int seq = 1;
+
+      // increase filename suffix until a filename is generated that is unique
+      while(g_file_test(filename, G_FILE_TEST_EXISTS))
+      {
+        snprintf(c, filename_free_space, "_%.2d.%s", seq, ext);
+        seq++;
+      }
+    }
+
+    // conflict handling option: skip
+    if(!fail && d->onsave_action == DT_EXPORT_ONCONFLICT_SKIP)
+    {
+      // check if the file exists
+      if(g_file_test(filename, G_FILE_TEST_EXISTS))
+      {
+        // file exists, skip
+        dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
+        dt_print(DT_DEBUG_ALWAYS, "[export_job] skipping `%s'", filename);
+        dt_control_log(ngettext("%d/%d skipping `%s'", "%d/%d skipping `%s'", num),
+                       num, total, filename);
+        return 0;
+      }
+    }
+
+    // conflict handling option: overwrite if newer
+    if(!fail && d->onsave_action == DT_EXPORT_ONCONFLICT_OVERWRITE_IF_CHANGED)
+    {
+      // check if the file exists. If not, it will be exported again, regardless
+      // of the changes.
+      if(g_file_test(filename, G_FILE_TEST_EXISTS))
+      {
+        GFile *gfile = g_file_new_for_path(filename);
+
+        GFileInfo *info = g_file_query_info
+          (gfile,
+           G_FILE_ATTRIBUTE_TIME_MODIFIED,
+           G_FILE_QUERY_INFO_NONE,
+           NULL,
+           NULL);
+
+        GTimeSpan export_file_timestamp = 0;
+
+        if(info)
+        {
+          if (g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_TIME_MODIFIED))
+          {
+            time_t mtime = g_file_info_get_attribute_uint64(info, G_FILE_ATTRIBUTE_TIME_MODIFIED);
+            GDateTime *gdt = g_date_time_new_from_unix_local(mtime);
+            export_file_timestamp = dt_datetime_gdatetime_to_gtimespan(gdt);
+            g_date_time_unref(gdt);
+          }
+          g_object_unref(info);
+        }
+        g_object_unref(gfile);
+
+        // get the image data
+        const dt_image_t *img = dt_image_cache_get(imgid, 'r');
+        const GTimeSpan change_timestamp = img ? img->change_timestamp : 0;
+        dt_image_cache_read_release(img);
+
+        // check if the exported file is more recent than the change date.
+        // if yes skip the image
+        if(export_file_timestamp > change_timestamp)
+        {
+          dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
+          dt_print(DT_DEBUG_ALWAYS, "[export_job] skipping (not modified since export) `%s'", filename);
+          dt_control_log(ngettext("%d/%d skipping (not modified since export) `%s'",
+                                  "%d/%d skipping (not modified since export) `%s'", num),
+                         num, total, filename);
+          return 0;
+        }
+      }
+    }
   } // end of critical block
   dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
+  if(fail) return 1;
 
-  // dt_imageio_export() must run outside the critical block: it takes the
-  // plugin lock itself and would otherwise deadlock
-  for(GList *l = to_export; l && !fail; l = g_list_next(l))
+  /* export image to file */
+  if(dt_imageio_export(imgid, filename, format, fdata, high_quality,
+                       upscale, is_scaling, scale_factor,
+                       TRUE, export_masks, icc_type,
+                       icc_filename, icc_intent, self, sdata,
+                       num, total, metadata) != 0)
   {
-    const char *filename = (const char *)l->data;
-    if(dt_imageio_export(imgid, filename, format, fdata, high_quality,
-                         upscale, is_scaling, scale_factor,
-                         TRUE, export_masks, icc_type,
-                         icc_filename, icc_intent, self, sdata,
-                         num, total, metadata) != 0)
-    {
-      dt_print(DT_DEBUG_ALWAYS,
-               "[imageio_storage_disk] could not export to file: `%s'!",
-               filename);
-      dt_control_log(_("could not export to file `%s'!"), filename);
-      fail = TRUE;
-      break;
-    }
-
-    if(format->flags(fdata) & FORMAT_FLAGS_IMPORT_TO_CATALOG)
-    {
-      char *directory = g_path_get_dirname(filename);
-      dt_film_t film;
-      dt_film_init(&film);
-      // Parallel exports may create the same destination film roll.
-      dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-      const dt_filmid_t filmid = dt_film_new(&film, directory);
-      dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-      // Import sidecars without clearing the user's current image selection.
-      const dt_imgid_t imported = dt_is_valid_filmid(filmid)
-        ? dt_image_import(filmid, filename, TRUE, FALSE) : NO_IMGID;
-      dt_film_cleanup(&film);
-      g_free(directory);
-      if(!dt_is_valid_imgid(imported))
-      {
-        dt_control_log(_("exported file `%s', but could not import it to the catalog"), filename);
-        fail = TRUE;
-        break;
-      }
-      if(darktable.gui)
-        g_idle_add(_refresh_export_import, NULL);
-    }
-
-    dt_print(DT_DEBUG_IMAGEIO, "[export_job] exported to '%s'", filename);
-    dt_control_log(ngettext("%d/%d exported to `%s'", "%d/%d exported to `%s'", num),
-                   num, total, filename);
+    dt_print(DT_DEBUG_ALWAYS,
+             "[imageio_storage_disk] could not export to file: `%s'!",
+             filename);
+    dt_control_log(_("could not export to file `%s'!"), filename);
+    return 1;
   }
-  g_list_free_full(to_export, g_free);
 
-  return fail ? 1 : 0;
+  dt_print(DT_DEBUG_ALWAYS, "[export_job] exported to `%s'", filename);
+  dt_control_log(ngettext("%d/%d exported to `%s'", "%d/%d exported to `%s'", num),
+                 num, total, filename);
+  return 0;
 }
 
 size_t params_size(dt_imageio_module_storage_t *self)

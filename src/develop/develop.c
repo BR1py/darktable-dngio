@@ -38,7 +38,6 @@
 #include "control/jobs.h"
 #include "develop/blend.h"
 #include "develop/develop.h"
-#include "develop/frame.h"
 #include "develop/imageop.h"
 #include "develop/lightroom.h"
 #include "develop/masks.h"
@@ -51,20 +50,7 @@
 #include "lua/call.h"
 #endif
 
-/** The averaged time for a pipe run is calculated over DT_DEV_AVERAGE_DELAY_COUNT
-    runs and is kept in pipe->average_delay (microseconds)
-    With improved pipe caching this got bumped from 5 to 8 reducing effect of very
-    fast runs while editing.
-*/
-#define DT_DEV_AVERAGE_DELAY_COUNT 8
-
-// Margins (as a fraction of the image size) by which the editable "canvas" may
-// extend beyond the image while working on a mask, so off-image content can be
-// panned into view. MASK_HANDLE_MARGIN keeps an off-image node clear of the
-// viewport border; MASK_CREATION_MARGIN gives room to drop new nodes outside
-// the picture while drawing.
-#define MASK_HANDLE_MARGIN 0.03f
-#define MASK_CREATION_MARGIN 0.15f
+#define DT_DEV_AVERAGE_DELAY_COUNT 5
 
 // Forward declaration
 static inline void _dt_dev_load_raw(dt_develop_t *dev, const dt_imgid_t imgid);
@@ -79,7 +65,10 @@ void dt_dev_init(dt_develop_t *dev,
   dev->gui_leaving = FALSE;
   dev->gui_synch = FALSE;
 
-  dt_pthread_recursive_mutex_init(&dev->history_mutex);
+  pthread_mutexattr_t recursive_locking;
+  pthread_mutexattr_init(&recursive_locking);
+  pthread_mutexattr_settype(&recursive_locking, PTHREAD_MUTEX_RECURSIVE);
+  dt_pthread_mutex_init(&dev->history_mutex, &recursive_locking);
 
   dev->snapshot_id = -1;
   dev->history_end = 0;
@@ -112,9 +101,6 @@ void dt_dev_init(dt_develop_t *dev,
     dt_dev_pixelpipe_init(dev->full.pipe);
     dt_dev_pixelpipe_init_preview(dev->preview_pipe);
     dt_dev_pixelpipe_init_preview2(dev->preview2.pipe);
-    dev->full.pipe->window = DT_COLORSPACE_DISPLAY;
-    dev->preview_pipe->window = DT_COLORSPACE_DISPLAY;
-    dev->preview2.pipe->window = DT_COLORSPACE_DISPLAY2;
     dev->histogram_pre_tonecurve = (uint32_t *)calloc(4 * 256, sizeof(uint32_t));
     dev->histogram_pre_levels = (uint32_t *)calloc(4 * 256, sizeof(uint32_t));
 
@@ -260,6 +246,7 @@ void dt_dev_cleanup(dt_develop_t *dev)
   dev->histogram_pre_tonecurve = dev->histogram_pre_levels = NULL;
 
   // Clean up pinned develop
+  // Clean up pinned develop
   if(dev->preview2_pinned_dev)
   {
     _cleanup_pinned_dev(dev->preview2_pinned_dev);
@@ -285,30 +272,9 @@ void dt_dev_cleanup(dt_develop_t *dev)
   g_list_free(dev->module_filter_out);
 }
 
-/** How do we handle UI responsiveness for pipes getting a changed parameter?
-    1. We know from pixelpipe started_time when last piperun started
-    2. For fast UI visualizing of processed pipe data we don't shutdown a running
-       pipe if the timespan from last start is less than half of averaged pipe runtime.
-       This possibly avoids superfluous piperuns thus less cache pressure.
-    3. Otherwise it's worth to do a shutdown to avoid further processing.
-*/
-static inline gboolean _inside_pipe_ui_frame(const dt_dev_pixelpipe_t *pipe)
-{
-  const gint64 elapsed = g_get_monotonic_time() - pipe->started_time;
-  return elapsed < pipe->average_delay/2;
-}
-
 void dt_dev_process_image(dt_develop_t *dev)
 {
-  if(!dev->gui_attached) return;
-  if(dt_pipe_processing(dev->full.pipe))
-  {
-    if(_inside_pipe_ui_frame(dev->full.pipe))
-      return;
-    else
-      dt_dev_pixelpipe_set_shutdown(dev->full.pipe, DT_DEV_PIXELPIPE_STOP_DATA);
-  }
-
+  if(!dev->gui_attached || dev->full.pipe->processing) return;
   const gboolean err = dt_control_add_job_res(dt_dev_process_image_job_create(dev), DT_CTL_WORKER_ZOOM_1);
   if(err) dt_print(DT_DEBUG_ALWAYS, "[dev_process_image] job queue exceeded!");
 }
@@ -323,13 +289,6 @@ void dt_dev_process_preview(dt_develop_t *dev)
 void dt_dev_process_preview2(dt_develop_t *dev)
 {
   if(!dev->gui_attached && !dev->preview2.widget) return;
-  if(dt_pipe_processing(dev->preview2.pipe))
-  {
-    if(_inside_pipe_ui_frame(dev->preview2.pipe))
-      return;
-    else
-      dt_dev_pixelpipe_set_shutdown(dev->preview2.pipe, DT_DEV_PIXELPIPE_STOP_DATA);
-  }
   const gboolean err = dt_control_add_job_res(dt_dev_process_preview2_job_create(dev), DT_CTL_WORKER_ZOOM_2);
   if(err) dt_print(DT_DEBUG_ALWAYS, "[dev_process_preview2] job queue exceeded!");
 }
@@ -363,9 +322,8 @@ static dt_iop_module_t *_find_cloned_module(dt_develop_t *dev, dt_iop_module_t *
   {
     dt_iop_module_t *mod = (dt_iop_module_t *)iter->data;
     // During cloning we preserve the instance ID and other unique fields
-    if(mod->instance == src_mod->instance
-       && g_strcmp0(mod->op, src_mod->op) == 0
-       && mod->multi_priority == src_mod->multi_priority)
+    if(mod->instance == src_mod->instance && g_strcmp0(mod->op, src_mod->op) == 0 &&
+       mod->multi_priority == src_mod->multi_priority)
       return mod;
   }
   return NULL;
@@ -456,10 +414,6 @@ static dt_develop_t *_alloc_pinned_dev(dt_develop_t *main_dev)
   dt_dev_pixelpipe_init(pinned_dev->full.pipe);
   dt_dev_pixelpipe_init_preview(pinned_dev->preview_pipe);
   dt_dev_pixelpipe_init_preview2(pinned_dev->preview2.pipe);
-  // the pinned image is shown in the second window
-  pinned_dev->full.pipe->window = DT_COLORSPACE_DISPLAY2;
-  pinned_dev->preview_pipe->window = DT_COLORSPACE_DISPLAY2;
-  pinned_dev->preview2.pipe->window = DT_COLORSPACE_DISPLAY2;
 
   return pinned_dev;
 }
@@ -630,65 +584,15 @@ void dt_dev_invalidate_preview(dt_develop_t *dev)
     dev->preview2.pipe->input_timestamp = dev->timestamp;
 }
 
-static void _dev_average_delay_update(gint64 elapsed,
-                                      gint64 *average_delay)
+static void _dev_average_delay_update(const dt_times_t *start,
+                                      uint32_t *average_delay)
 {
-  *average_delay += elapsed / DT_DEV_AVERAGE_DELAY_COUNT
-                     - *average_delay / DT_DEV_AVERAGE_DELAY_COUNT;
+  dt_times_t end;
+  dt_get_times(&end);
+
+  *average_delay += ((end.clock - start->clock) * 1000 / DT_DEV_AVERAGE_DELAY_COUNT
+                     - *average_delay / DT_DEV_AVERAGE_DELAY_COUNT);
 }
-
-void dt_dev_pixelpipe_stop_and_lock_all(dt_develop_t *dev)
-  ACQUIRE(&dev->preview_pipe->mutex, &dev->preview2.pipe->mutex, &dev->full.pipe->mutex)
-{
-  assert(dev && dev->preview_pipe && dev->preview2.pipe && dev->full.pipe);
-
-  dt_dev_pixelpipe_set_shutdown(dev->preview_pipe, DT_DEV_PIXELPIPE_STOP_NODES);
-  dt_dev_pixelpipe_set_shutdown(dev->preview2.pipe, DT_DEV_PIXELPIPE_STOP_NODES);
-  dt_dev_pixelpipe_set_shutdown(dev->full.pipe, DT_DEV_PIXELPIPE_STOP_NODES);
-
-  // Canonical all-screen-pipe lock order. Workers hold at most one pipe mutex,
-  // then may take history_mutex while synchronizing nodes.
-  dt_pthread_mutex_lock(&dev->preview_pipe->mutex);
-  dt_pthread_mutex_lock(&dev->preview2.pipe->mutex);
-  dt_pthread_mutex_lock(&dev->full.pipe->mutex);
-}
-
-void dt_dev_pixelpipe_unlock_all(dt_develop_t *dev)
-  RELEASE(&dev->preview_pipe->mutex, &dev->preview2.pipe->mutex, &dev->full.pipe->mutex)
-{
-  assert(dev && dev->preview_pipe && dev->preview2.pipe && dev->full.pipe);
-
-  dt_pthread_mutex_unlock(&dev->full.pipe->mutex);
-  dt_pthread_mutex_unlock(&dev->preview2.pipe->mutex);
-  dt_pthread_mutex_unlock(&dev->preview_pipe->mutex);
-}
-
-static gboolean _dev_distort_transform_locked(dt_develop_t *dev,
-                                              dt_dev_pixelpipe_t *pipe,
-                                              const gboolean back,
-                                              const double iop_order,
-                                              const dt_dev_transform_direction_t transf_direction,
-                                              float *points,
-                                              const size_t points_count);
-
-static void _dev_clamp_zoom_occlusion(const dt_develop_t *dev,
-                                      dt_dev_viewport_t *port,
-                                      const int procw,
-                                      const int proch,
-                                      const float scale,
-                                      float *zoom_x,
-                                      float *zoom_y,
-                                      const gboolean use_mask_overlay);
-
-static void _dev_zoom_move(dt_dev_viewport_t *port,
-                           dt_dev_zoom_t zoom,
-                           float scale,
-                           int closeup,
-                           const float x,
-                           const float y,
-                           const gboolean constrain,
-                           const gboolean from_worker,
-                           const gboolean center_fit);
 
 void dt_dev_process_image_job(dt_develop_t *dev,
                               dt_dev_viewport_t *port,
@@ -709,7 +613,7 @@ void dt_dev_process_image_job(dt_develop_t *dev,
 
   dt_pthread_mutex_lock(&pipe->mutex);
 
-  if(dev->gui_leaving || dt_pipe_started(pipe))
+  if(dev->gui_leaving || (dt_atomic_get_int(&pipe->shutdown) != DT_DEV_PIXELPIPE_STOP_NO))
   {
     dt_pthread_mutex_unlock(&pipe->mutex);
     return;
@@ -813,18 +717,6 @@ restart:
   if(port == &dev->full)
     pipe->input_timestamp = dev->timestamp;
 
-  // dt_dev_image() fixes the output of its pipe itself
-  if(!dt_pipe_is_image(pipe))
-  {
-    dt_display_output_t output;
-    dt_colorspaces_get_display_output(pipe->window, &output);
-    if(output.serial != pipe->output.serial)
-    {
-      pipe->output = output;
-      pipe->changed |= DT_DEV_PIPE_SYNCH;
-    }
-  }
-
   const gboolean changing = (pipe->changed != DT_DEV_PIPE_UNCHANGED) || initial_change;
   const gboolean port_loading = port && pipe->loading;
   const gboolean require_zoom_test = (pipe->changed & ~DT_DEV_PIPE_ZOOMED) || initial_change;
@@ -850,55 +742,18 @@ restart:
 
   if(port)
   {
-    // A displayed mask overlay enlarges the pannable canvas so handles lying
-    // outside the picture can be reached (see _clamp_zoom_to_mask), but the
-    // worker must not walk form_gui's mutable point arrays to learn by how
-    // much. Re-validating without them takes that allowance away: every mask
-    // edit dirties the pipe, so releasing a node dragged past the image edge
-    // sprang the view back to the picture. The GUI clamps with the overlay
-    // bounds on the next pan or zoom, and dt_masks_set_edit_mode() re-validates
-    // when the overlay goes away, so nothing stays stranded off-canvas.
-    // An image switch (port_loading) still validates: the overlay belongs to
-    // the image being left, and the pan must land inside the new one.
-    const gboolean mask_overlay_shown =
-      port == &dev->full && dev->form_visible && dev->form_gui;
-
-    // if just changed to an image with a different aspect ratio or
-    // altered image orientation, the prior zoom xy could now be beyond
-    // the image boundary. Worker-side _dev_zoom_move() updates port in place
-    // right before the viewport parameters are read below, without marking
-    // DT_DEV_PIPE_ZOOMED or queuing a widget redraw
-    if(port->restore_zoom && port_loading && pipe->processed_width && pipe->processed_height)
-    {
-      /* An image switch just happened. port->zoom_x/zoom_y are in input pixel
-         coordinates of the *previous* image, so reprojecting them through this
-         image's geometry modules would drop the viewport at an arbitrary spot
-         (typically an edge or corner once clamped). Re-apply the normalised
-         centre snapshotted before the switch instead.
-      */
-      const float rx = port->restore_zoom_x;
-      const float ry = port->restore_zoom_y;
-      port->restore_zoom = FALSE;
-      dt_print_pipe(DT_DEBUG_PIPE,
-                    "dt_dev_zoom_move",
-                    pipe,
-                    NULL,
-                    DT_DEVICE_NONE,
-                    NULL,
-                    NULL,
-                    "restore centre %.4f/%.4f",
-                    rx,
-                    ry);
-      // Worker validation must not traverse GUI-owned mask overlay arrays.
-      _dev_zoom_move(port, DT_ZOOM_POSITION, 0.0f, 0, rx, ry, TRUE, TRUE, TRUE);
-    }
-    else if(port_loading || (require_zoom_test && !mask_overlay_shown))
+    /* if just changed to an image with a different aspect ratio or
+        altered image orientation, the prior zoom xy could now be beyond
+        the image boundary.
+        dt_dev_zoom_move() possibly leaves port->pipe->changed DT_DEV_PIPE_ZOOMED;
+        and might redraw the widgets as a side effect
+    */
+    if(port_loading || require_zoom_test)
     {
       dt_print_pipe(DT_DEBUG_PIPE, "dt_dev_zoom_move", pipe, NULL, DT_DEVICE_NONE, NULL, NULL, "%s%s",
         port_loading ? "port_loading " : "",
         require_zoom_test ? "required_test" : "");
-      // Clamp to image geometry only; mask overlays are mutable GUI state.
-      _dev_zoom_move(port, DT_ZOOM_MOVE, 0.0f, 0, 0.0f, 0.0f, TRUE, TRUE, port_loading);
+      dt_dev_zoom_move(port, DT_ZOOM_MOVE, 0.0f, 0, 0.0f, 0.0f, TRUE);
     }
 
     // determine scale according to current dimensions
@@ -919,11 +774,11 @@ restart:
   const int x = port ? CLAMP(pipe_width  * (.5 + zoom_x) - wd / 2, 0, pipe_width  - wd) : 0;
   const int y = port ? CLAMP(pipe_height * (.5 + zoom_y) - ht / 2, 0, pipe_height - ht) : 0;
 
-  dt_get_perf_times(&start);
-  pipe->started_time = g_get_monotonic_time();
+  dt_get_times(&start);
+
   const gboolean early = dt_dev_pixelpipe_process(pipe, dev, x, y, wd, ht, scale, devid);
   const dt_dev_pixelpipe_stopper_t shutdown = dt_atomic_exch_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  const gboolean stopped = early || shutdown > DT_DEV_PIXELPIPE_PROCESSING;
+  const gboolean stopped = early || shutdown != DT_DEV_PIXELPIPE_STOP_NO;
 
   const dt_iop_roi_t proi = (dt_iop_roi_t) {.x = x, .y = y, .width = wd, .height = ht, .scale = scale };
   dt_print_pipe(DT_DEBUG_PIPE, stopped ? "pixelpipe_process stopped" : "pixelpipe_process good",
@@ -935,8 +790,7 @@ restart:
                 pipe->input_changed ? "pipe_input_changed " : "",
                 pipe->changed & DT_DEV_PIPE_ZOOMED ? "zoomed " : "",
                 pipe->changed & DT_DEV_PIPE_SYNCH ? "synch" : "");
-  if(shutdown <= DT_DEV_PIXELPIPE_PROCESSING)
-    restarts++;
+  restarts++;
 
   if(stopped)
   {
@@ -956,8 +810,10 @@ restart:
       return;
     }
 
-    // pixelpipe stopped due to a shutdown request, all modes require a pipe restart as pipe status is not valid.
-    if(shutdown > DT_DEV_PIXELPIPE_PROCESSING)
+    /* pixelpipe stopped due to changed pipe nodes, HQ mode changes or module aborts
+        while processing the pipe. All require restarts as pipe status is not valid yet.
+    */
+    if(shutdown != DT_DEV_PIXELPIPE_STOP_NO)
     {
       dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, DT_DEVICE_NONE, &proi, NULL);
       goto restart;
@@ -993,16 +849,11 @@ restart:
     }
   }
 
+  dt_print_pipe(DT_DEBUG_PIPE, "process_image_job done", pipe, NULL, DT_DEVICE_NONE, &proi, NULL, "\n");
   dt_show_times_f(&start,
                   "[dev_process_image] pixel pipeline", "processing `%s'",
                   dev->image_storage.filename);
-
-  const gint64 elapsed = MAX(0, g_get_monotonic_time() - pipe->started_time);
-  _dev_average_delay_update(elapsed, &pipe->average_delay);
-
-  dt_print_pipe(DT_DEBUG_PIPE, "process_image_job done",
-    pipe, NULL, DT_DEVICE_NONE, &proi, NULL, "took %dms, average=%dms\n",
-    (int)elapsed / 1000, (int)pipe->average_delay / 1000);
+  _dev_average_delay_update(&start, &pipe->average_delay);
 
   pipe->status = DT_DEV_PIXELPIPE_VALID;
   pipe->loading = FALSE;
@@ -1010,8 +861,6 @@ restart:
   dt_mipmap_cache_release(&buf);
   // if a widget needs to be redrawn there's the DT_SIGNAL_*_PIPE_FINISHED signals
   dt_control_busy_leave();
-  if(dt_pipe_is_full(pipe))
-    dev->history_last_module = NULL;
   dt_pthread_mutex_unlock(&pipe->mutex);
 
   const gboolean signalling = dev->gui_attached && !dev->gui_leaving && signal != -1;
@@ -1092,10 +941,8 @@ float dt_dev_get_zoom_scale(dt_dev_viewport_t *port,
 {
   float zoom_scale = .0f;
 
-  int procw = 0, proch = 0;
+  int procw, proch;
   dt_dev_get_processed_size(port, &procw, &proch);
-
-  if(procw <= 0 || proch <= 0) return 1.0f;
 
   const float w = (float)port->width / procw;
   const float h = (float)port->height / proch;
@@ -1187,9 +1034,7 @@ void dt_dev_configure(dt_dev_viewport_t *port)
   }
 
   port->border_size = tb;
-  // fixed border on every side. Not reduced by occlusion_left/right, so that
-  // showing or hiding an overlay never moves the image: the pan clamp
-  // (_clamp_zoom_to_mask) keeps the covered strip reachable instead
+  // fixed border on every side
   const int32_t wd = port->orig_width - 2*tb;
   const int32_t ht = port->orig_height - 2*tb;
   if(port->width != wd || port->height != ht)
@@ -1197,55 +1042,8 @@ void dt_dev_configure(dt_dev_viewport_t *port)
     port->width = wd;
     port->height = ht;
     port->pipe->changed |= DT_DEV_PIPE_ZOOMED;
-    dt_dev_zoom_move(port, DT_ZOOM_MOVE, 0.0f, 1, 0.0f, 0.0f, TRUE);
+    dt_dev_zoom_move(port, DT_ZOOM_MOVE, 0.0f, TRUE, 0.0f, 0.0f, TRUE);
   }
-}
-
-void dt_dev_set_occlusion(dt_dev_viewport_t *port,
-                          const int32_t left,
-                          const int32_t right)
-{
-  if(!port) return;
-
-  dt_develop_t *dev = port->dev ? port->dev : darktable.develop;
-
-  dt_pthread_mutex_lock(&darktable.control->global_mutex);
-
-  const gboolean unchanged = port->occlusion_left == left && port->occlusion_right == right;
-  port->occlusion_left = left;
-  port->occlusion_right = right;
-  // the allowance grows at once, as the covered strip must be reachable now;
-  // the clamp shrinks it (see occlusion_hold_left). The layout stays as it is
-  port->occlusion_hold_left = MAX(port->occlusion_hold_left, left);
-  port->occlusion_hold_right = MAX(port->occlusion_hold_right, right);
-
-  // if the overlay shrank or hid, drop any excess allowance the current
-  // viewport position is not actually using
-  if(!unchanged && (port->occlusion_hold_left > left || port->occlusion_hold_right > right))
-  {
-    if(dev && port->pipe && port->pipe->processed_width && port->pipe->processed_height)
-    {
-      dt_pthread_mutex_lock(&dev->history_mutex);
-      const int procw = port->pipe->processed_width;
-      const int proch = port->pipe->processed_height;
-      float pts[2] = { port->zoom_x, port->zoom_y };
-      _dev_distort_transform_locked(dev, port->pipe, FALSE, 0.0f,
-                                    DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 1);
-      float zoom_x = pts[0] / (float)procw - 0.5f;
-      float zoom_y = pts[1] / (float)proch - 0.5f;
-      const float scale = dt_dev_get_zoom_scale(port, port->zoom, 1 << port->closeup, FALSE);
-      _dev_clamp_zoom_occlusion(dev, port, procw, proch, scale,
-                                &zoom_x, &zoom_y, TRUE);
-      dt_pthread_mutex_unlock(&dev->history_mutex);
-    }
-    else
-    {
-      port->occlusion_hold_left = left;
-      port->occlusion_hold_right = right;
-    }
-  }
-
-  dt_pthread_mutex_unlock(&darktable.control->global_mutex);
 }
 
 // helper used to synch a single history item with db
@@ -1340,8 +1138,8 @@ static void _dev_auto_save(dt_develop_t *dev)
   }
 }
 
-static gboolean _dev_auto_module_label_locked(dt_develop_t *dev,
-                                            dt_iop_module_t *module)
+static void _dev_auto_module_label(dt_develop_t *dev,
+                                   dt_iop_module_t *module)
 {
   // adjust the label to match presets if possible or otherwise the default
   // multi_name for this module.
@@ -1370,17 +1168,9 @@ static gboolean _dev_auto_module_label_locked(dt_develop_t *dev,
 
     g_free(preset_name);
 
-    return dev->gui_attached;
+    if(dev->gui_attached)
+      dt_iop_gui_update_header(module);
   }
-
-  return FALSE;
-}
-
-static void _dev_auto_module_label(dt_develop_t *dev,
-                                   dt_iop_module_t *module)
-{
-  if(_dev_auto_module_label_locked(dev, module))
-    dt_iop_gui_update_header(module);
 }
 
 static void _dev_add_history_item_ext(dt_develop_t *dev,
@@ -1441,16 +1231,6 @@ static void _dev_add_history_item_ext(dt_develop_t *dev,
   history = g_list_nth(dev->history, dev->history_end - 1);
   dt_dev_history_item_t *hist = history ? (dt_dev_history_item_t *)(history->data) : 0;
 
-  // after dt_dev_history_seal() any real change to the top item's module starts
-  // a new item: its parameters, blending, enabled state or masks differ
-  const gboolean sealed_change = dev->history_sealed && hist && module == hist->module
-    && (include_masks
-        || module->enabled != hist->enabled
-        || (module->params_size && memcmp(hist->params, module->params, module->params_size))
-        || ((module->flags() & IOP_FLAGS_SUPPORTS_BLENDING)
-            && memcmp(hist->blend_params, module->blend_params,
-                      sizeof(dt_develop_blend_params_t))));
-
   // if module should be enabled, do it now
   if(enable)
   {
@@ -1468,7 +1248,6 @@ static void _dev_add_history_item_ext(dt_develop_t *dev,
 
   if(!history                                              // no history yet, push new item
      || new_item                                           // a new item is requested
-     || sealed_change                                      // or the top item was committed
      || module != hist->module
      || module->instance != hist->module->instance         // add new item for different op
      || module->multi_priority != hist->module->multi_priority // or instance
@@ -1481,7 +1260,6 @@ static void _dev_add_history_item_ext(dt_develop_t *dev,
   {
     // new operation, push new item
     dev->history_end++;
-    dev->history_sealed = FALSE;
 
     hist = calloc(1, sizeof(dt_dev_history_item_t));
 
@@ -1598,11 +1376,7 @@ static void _dev_add_history_item(dt_develop_t *dev,
                                   const gboolean new_item,
                                   const gpointer target)
 {
-  // FIXME? not sure if DT_IN_GUI_UPDATE could possibly drop a valid history entry
   if(!darktable.gui || DT_IN_GUI_UPDATE()) return;
-
-  // check if newly enabled for later visiblity updates
-  const gboolean new_enabled = enable && !module->enabled;
 
   // record current name, needed to ensure we do an undo record
   // if the module name is changed.
@@ -1650,9 +1424,6 @@ static void _dev_add_history_item(dt_develop_t *dev,
 
   if(dev->gui_attached)
   {
-    if(new_enabled && dt_dev_modulegroups_get_activated(module->dev) == DT_MODULEGROUP_ACTIVE_PIPE)
-      dt_dev_modulegroups_update_visibility(dev);
-
     /* signal that history has changed */
     if(tag_change)
       DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_TAG_CHANGED);
@@ -1677,15 +1448,6 @@ void dt_dev_add_history_item_target(dt_develop_t *dev,
   _dev_add_history_item(dev, module, enable, FALSE, target);
 }
 
-void dt_dev_history_seal(dt_develop_t *dev, const gboolean sealed)
-{
-  // a flag rather than a flip of focus_hash: that one only sees parameter
-  // changes, and flipping twice would undo the first
-  dt_pthread_mutex_lock(&dev->history_mutex);
-  dev->history_sealed = sealed;
-  dt_pthread_mutex_unlock(&dev->history_mutex);
-}
-
 void dt_dev_add_new_history_item(dt_develop_t *dev,
                                  dt_iop_module_t *module,
                                  const gboolean enable)
@@ -1693,11 +1455,10 @@ void dt_dev_add_new_history_item(dt_develop_t *dev,
   _dev_add_history_item(dev, module, enable, TRUE, NULL);
 }
 
-static void _dev_add_masks_history_item_ext(dt_develop_t *dev,
-                                            dt_iop_module_t *_module,
-                                            const gboolean _enable,
-                                            const gboolean no_image,
-                                            const gboolean auto_name_module)
+void dt_dev_add_masks_history_item_ext(dt_develop_t *dev,
+                                       dt_iop_module_t *_module,
+                                       const gboolean _enable,
+                                       const gboolean no_image)
 {
   dt_iop_module_t *module = _module;
   gboolean enable = _enable;
@@ -1705,24 +1466,24 @@ static void _dev_add_masks_history_item_ext(dt_develop_t *dev,
   // no module means that is called from the mask manager, so find the iop
   if(module == NULL)
   {
-    module = dt_iop_get_module("mask_manager");
+    for(GList *modules = dev->iop; modules; modules = g_list_next(modules))
+    {
+      dt_iop_module_t *mod = modules->data;
+      if(dt_iop_module_is(mod, "mask_manager"))
+      {
+        module = mod;
+        break;
+      }
+    }
     enable = FALSE;
   }
   if(module)
   {
-    _dev_add_history_item_ext(dev, module, enable, FALSE, no_image, TRUE, auto_name_module);
+    _dev_add_history_item_ext(dev, module, enable, FALSE, no_image, TRUE, TRUE);
   }
   else
     dt_print(DT_DEBUG_ALWAYS,
              "[dt_dev_add_masks_history_item_ext] can't find mask manager module");
-}
-
-void dt_dev_add_masks_history_item_ext(dt_develop_t *dev,
-                                       dt_iop_module_t *_module,
-                                       const gboolean _enable,
-                                       const gboolean no_image)
-{
-  _dev_add_masks_history_item_ext(dev, _module, _enable, no_image, TRUE);
 }
 
 void dt_dev_pipe_synch_all(dt_develop_t *dev)
@@ -1749,43 +1510,24 @@ void dt_dev_add_masks_history_item(dt_develop_t *dev,
     if(fpt) target = GINT_TO_POINTER(fpt->formid);
   }
 
-  // editing a mask, in the panel or on the canvas, switches the mask on, as
-  // `enable` switches the module on: the panel's controls stay live with the
-  // mask off. Replay, undo, style apply and history copy call
-  // dt_dev_add_masks_history_item_ext() directly. Before the lock: enabling
-  // commits a history item of its own, which takes history_mutex
-  if(enable && dev->gui_attached)
-    dt_iop_gui_blend_mask_enable(module ? module : dev->gui_module);
-
   dt_pthread_mutex_lock(&dev->history_mutex);
 
   const gboolean need_end_record =
     _dev_undo_start_record_target(dev, target);
 
-  gboolean need_header_update = FALSE;
   if(dev->gui_attached)
   {
-    // auto-label under history_mutex so pixelpipe replay cannot overwrite
-    // module->blend_params concurrently, and refresh the GTK header after
-    // unlocking so GUI work does not run under the lock
-    if(module)
-      need_header_update = _dev_auto_module_label_locked(dev, module);
-
-    _dev_add_masks_history_item_ext(dev, module, enable, FALSE, FALSE);
+    dt_dev_add_masks_history_item_ext(dev, module, enable, FALSE);
   }
 
   // invalidate buffers and force redraw of darkroom
   dt_dev_pipe_synch_all(dev);
   dt_dev_invalidate_all(dev);
 
-  dt_pthread_mutex_unlock(&dev->history_mutex);
-
-  if(need_header_update)
-    dt_iop_gui_update_header(module);
-
-  // signal after releasing history_mutex, matching _dev_add_history_item
   if(need_end_record)
     dt_dev_undo_end_record(dev);
+
+  dt_pthread_mutex_unlock(&dev->history_mutex);
 
   if(dev->gui_attached)
   {
@@ -1809,7 +1551,6 @@ void dt_dev_free_history_item(gpointer data)
 void dt_dev_reload_history_items(dt_develop_t *dev)
 {
   dev->focus_hash = FALSE;
-  dev->history_sealed = FALSE;
 
   dt_lock_image(dev->image_storage.id);
 
@@ -1842,7 +1583,7 @@ void dt_dev_reload_history_items(dt_develop_t *dev)
 
         /* add module to right panel */
         dt_iop_gui_set_expander(module);
-        dt_iop_gui_update_expanded(module);
+        dt_iop_gui_set_expanded(module, TRUE, FALSE);
 
         dt_iop_reload_defaults(module);
         dt_iop_gui_update_blending(module);
@@ -1867,12 +1608,6 @@ void dt_dev_reload_history_items(dt_develop_t *dev)
   // set the module list order
   dt_dev_reorder_gui_module_list(dev);
 
-  // the forms were just replaced: the masks panel's empty-group placeholders,
-  // which exist in the GUI only, have no counterpart in them any more (see
-  // dt_iop_gui_blend_forms_reloaded)
-  for(GList *modules = dev->iop; modules; modules = g_list_next(modules))
-    dt_iop_gui_blend_forms_reloaded((dt_iop_module_t *)modules->data);
-
   dt_unlock_image(dev->image_storage.id);
 }
 
@@ -1888,13 +1623,8 @@ void dt_dev_pop_history_items_ext(dt_develop_t *dev, const int32_t cnt)
   {
     dt_iop_module_t *module = modules->data;
     memcpy(module->params, module->default_params, module->params_size);
-    dt_iop_commit_blend_params(module, module->default_blendop_params, NULL);
+    dt_iop_commit_blend_params(module, module->default_blendop_params);
     module->enabled = module->default_enabled;
-
-    // reset the instance name too: per-position state restored from
-    // history below, else a later rename would leak into earlier positions
-    module->multi_name_hand_edited = FALSE;
-    g_strlcpy(module->multi_name, "", sizeof(module->multi_name));
 
     if(module->multi_priority == 0)
       module->iop_order =
@@ -1915,7 +1645,7 @@ void dt_dev_pop_history_items_ext(dt_develop_t *dev, const int32_t cnt)
       memcpy(hist->module->params, hist->module->default_params, hist->module->params_size);
     else
       memcpy(hist->module->params, hist->params, hist->module->params_size);
-    dt_iop_commit_blend_params(hist->module, hist->blend_params, NULL);
+    dt_iop_commit_blend_params(hist->module, hist->blend_params);
 
     hist->module->iop_order = hist->iop_order;
     hist->module->enabled = hist->enabled;
@@ -1954,57 +1684,6 @@ void dt_dev_pop_history_items_ext(dt_develop_t *dev, const int32_t cnt)
   }
   if(masks_changed)
     dt_masks_replace_current_forms(dev, forms);
-}
-
-// compress (or, with compress FALSE, truncate at history_end) the history
-// of the image being developed in darkroom
-void dt_dev_history_truncate(dt_develop_t *dev, const gboolean compress)
-{
-  const dt_imgid_t imgid = dev->image_storage.id;
-  if(!dt_is_valid_imgid(imgid)) return;
-
-  dt_dev_undo_start_record(dev);
-
-  // As dt_history_compress_on_image does *not* use the history stack data at all
-  // make sure the current stack is in the database
-  dt_dev_write_history(dev);
-
-  if(compress)
-    dt_history_compress_on_image(imgid);
-  else
-    dt_history_truncate_on_image(imgid, dev->history_end);
-
-  sqlite3_stmt *stmt;
-
-  // load new history and write it back to ensure that all history are
-  // properly numbered without a gap
-  dt_dev_reload_history_items(dev);
-  dt_dev_write_history(dev);
-  dt_image_synch_xmp(imgid);
-
-  // then we can get the item to select in the new clean-up history
-  // retrieve the position of the module corresponding to the history
-  // end.  clang-format off
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                              "SELECT IFNULL(MAX(num)+1, 0)"
-                              " FROM main.history"
-                              " WHERE imgid=?1", -1, &stmt, NULL);
-  // clang-format on
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-
-  if(sqlite3_step(stmt) == SQLITE_ROW)
-    dev->history_end = sqlite3_column_int(stmt, 0);
-  sqlite3_finalize(stmt);
-
-  // select the new history end corresponding to the one before the history compression
-  dt_image_set_history_end(imgid, dev->history_end);
-
-  dt_dev_reload_history_items(dev);
-  dt_dev_undo_end_record(dev);
-
-  dt_dev_modulegroups_set(dev, dt_dev_modulegroups_get(dev));
-
-  DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_HISTORY_INVALIDATED);
 }
 
 void dt_dev_pop_history_items(dt_develop_t *dev, const int32_t cnt)
@@ -2290,12 +1969,81 @@ static gboolean _dev_auto_apply_presets(dt_develop_t *dev)
   // supporting multiple instances (e.g. demosaic) may be added. Those
   // instances are properly merged in dt_dev_read_history_ext.
 
+  char query[2048];
+  // clang-format off
+
   const gboolean auto_module = dt_conf_get_bool("darkroom/ui/auto_module_name_update");
 
-  // already denoised: the output keeps the source ISO, so an ISO-ranged
-  // denoise preset still matches it (issue #21391)
-  dt_presets_stage_auto_apply(imgid, image, iformat, excluded, auto_module,
-                              !is_display_referred, dt_image_is_ai_denoised(image));
+  snprintf(query, sizeof(query),
+           "INSERT OR REPLACE INTO memory.history"
+           " SELECT ?1, 0, op_version, operation AS op, op_params,"
+           "       enabled, blendop_params, blendop_version,"
+           "       ROW_NUMBER() OVER (PARTITION BY operation ORDER BY operation) - 1,"
+           "       %s, multi_name_hand_edited"
+           " FROM data.presets"
+           // only auto-applied presets matching the camera/lens/focal/format/exposure
+           " WHERE ( (autoapply=1"
+           "          AND ((?2 LIKE model AND ?3 LIKE maker)"
+           "               OR (?4 LIKE model AND ?5 LIKE maker))"
+           "          AND ?6 LIKE lens AND ?7 BETWEEN iso_min AND iso_max"
+           "          AND ?8 BETWEEN exposure_min AND exposure_max"
+           "          AND ?9 BETWEEN aperture_min AND aperture_max"
+           "          AND ?10 BETWEEN focal_length_min AND focal_length_max"
+           "          AND (format = 0 OR (format&?11 != 0 AND ~format&?12 != 0))))"
+           // skip non iop modules:
+           "   AND operation NOT IN"
+           "       ('ioporder', 'metadata', 'modulegroups', 'export',"
+           "        'tagging', 'collect', '%s')"
+           // select all user's auto presets or the hard-coded presets (for the workflow)
+           // if non auto-presets for the same operation and matching
+           // camera/lens/focal/format/exposure found.
+           "   AND (writeprotect = 0"
+           "        OR (SELECT NOT EXISTS"
+           "             (SELECT op"
+           "              FROM presets"
+           "              WHERE autoapply = 1 AND operation = op AND writeprotect = 0"
+           "                    AND ((?2 LIKE model AND ?3 LIKE maker)"
+           "                         OR (?4 LIKE model AND ?5 LIKE maker))"
+           "                    AND ?6 LIKE lens AND ?7 BETWEEN iso_min AND iso_max"
+           "                    AND ?8 BETWEEN exposure_min AND exposure_max"
+           "                    AND ?9 BETWEEN aperture_min AND aperture_max"
+           "                    AND ?10 BETWEEN focal_length_min AND focal_length_max"
+           "                    AND (format = 0 OR (format&?11 != 0 AND ~format&?12 != 0)))))"
+           " ORDER BY writeprotect DESC, LENGTH(model), LENGTH(maker), LENGTH(lens)",
+           // auto module:
+           //  ON  : we take as the preset label either the multi-name
+           //        if defined or the preset name.
+           //  OFF : we take the multi-name only if hand-edited otherwise a
+           //        simple incremental instance number (equivalent to the multi_priority
+           //        field is used).
+           auto_module
+             ? "COALESCE(NULLIF(multi_name,''), NULLIF(name,''))"
+             : "CASE WHEN multi_name_hand_edited"
+               "  THEN multi_name"
+               "  ELSE (ROW_NUMBER() OVER (PARTITION BY operation ORDER BY operation) - 1)"
+               " END",
+           is_display_referred ? "" : "basecurve");
+  // clang-format on
+
+  // query for all modules at once:
+  sqlite3_stmt *stmt;
+
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, image->exif_model, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 3, image->exif_maker, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 4, image->camera_alias, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 5, image->camera_maker, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 6, image->exif_lens, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 7, fmaxf(0.0f, fminf(FLT_MAX, image->exif_iso)));
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 8, fmaxf(0.0f, fminf(1000000, image->exif_exposure)));
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 9, fmaxf(0.0f, fminf(1000000, image->exif_aperture)));
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 10, fmaxf(0.0f, fminf(1000000, image->exif_focal_length)));
+  // 0: dontcare, 1: ldr, 2: raw plus monochrome & color
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 11, iformat);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 12, excluded);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
 
   // now we want to auto-apply the iop-order list if one corresponds and none are
   // still applied. Note that we can already have an iop-order list set when
@@ -2303,16 +2051,51 @@ static gboolean _dev_auto_apply_presets(dt_develop_t *dev)
 
   if(!dt_ioppr_has_iop_order_list(imgid))
   {
-    GList *iop_list = NULL;
-    void *params = NULL;
-    int params_len = 0;
+    // clang-format off
+    DT_DEBUG_SQLITE3_PREPARE_V2
+      (dt_database_get(darktable.db),
+       "SELECT op_params"
+       " FROM data.presets"
+       " WHERE autoapply=1"
+       "       AND ((?2 LIKE model AND ?3 LIKE maker) OR (?4 LIKE model AND ?5 LIKE maker))"
+       "       AND ?6 LIKE lens AND ?7 BETWEEN iso_min AND iso_max"
+       "       AND ?8 BETWEEN exposure_min AND exposure_max"
+       "       AND ?9 BETWEEN aperture_min AND aperture_max"
+       "       AND ?10 BETWEEN focal_length_min AND focal_length_max"
+       "       AND (format = 0 OR (format&?11 != 0 AND ~format&?12 != 0))"
+       "       AND operation = 'ioporder'"
+       " ORDER BY writeprotect ASC, LENGTH(model), LENGTH(maker), LENGTH(lens)",
+       -1, &stmt, NULL);
+    // NOTE: the order "writeprotect ASC" is very important as it ensure that
+    //       user's defined presets are listed first and will be used instead of
+    //       the darktable internal ones.
+    // clang-format on
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, image->exif_model, -1, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 3, image->exif_maker, -1, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 4, image->camera_alias, -1, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 5, image->camera_maker, -1, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 6, image->exif_lens, -1, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 7, fmaxf(0.0f, fminf(FLT_MAX, image->exif_iso)));
+    DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 8, fmaxf(0.0f,
+                                                fminf(1000000, image->exif_exposure)));
+    DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 9, fmaxf(0.0f,
+                                                fminf(1000000, image->exif_aperture)));
+    DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 10, fmaxf(0.0f,
+                                                 fminf(1000000, image->exif_focal_length)));
+    // 0: dontcare, 1: ldr, 2: raw plus monochrome & color
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 11, iformat);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 12, excluded);
 
-    if(dt_presets_find_auto_ioporder(imgid, image, iformat, excluded, &params, &params_len))
+    GList *iop_list = NULL;
+
+    if(sqlite3_step(stmt) == SQLITE_ROW)
     {
       dt_print(DT_DEBUG_PARAMS,
                "[dev_auto_apply_presets] found iop-order preset, apply it on %d", imgid);
+      const char *params = (char *)sqlite3_column_blob(stmt, 0);
+      const int32_t params_len = sqlite3_column_bytes(stmt, 0);
       iop_list = dt_ioppr_deserialize_iop_order_list(params, params_len);
-      g_free(params);
     }
     else
     {
@@ -2343,6 +2126,8 @@ static gboolean _dev_auto_apply_presets(dt_develop_t *dev)
     g_list_free_full(mi_list, free);
     g_list_free_full(final_list, free);
     dt_ioppr_set_default_iop_order(dev, imgid);
+
+    sqlite3_finalize(stmt);
   }
 
   image->flags |= DT_IMAGE_AUTO_PRESETS_APPLIED | DT_IMAGE_NO_LEGACY_PRESETS;
@@ -2458,20 +2243,20 @@ static void _dev_merge_history(dt_develop_t *dev,
       if(sqlite3_step(stmt) == SQLITE_DONE)
       {
         sqlite3_finalize(stmt);
-
-        // the masks history rows go with the items they belong to: each row
-        // set is the forms snapshot of one history num
+        // clang-format off
         DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                    "UPDATE main.masks_history SET num=num+?1 WHERE imgid=?2",
+                                    "UPDATE main.images"
+                                    " SET history_end=history_end+?1"
+                                    " WHERE id=?2",
                                     -1, &stmt, NULL);
+        // clang-format on
         DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, cnt);
         DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, imgid);
-        sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
 
-        if(dt_image_shift_history_end(imgid, cnt))
+        if(sqlite3_step(stmt) == SQLITE_DONE)
         {
           // and finally prepend the rest with increasing numbers (starting at 0)
+          sqlite3_finalize(stmt);
           // clang-format off
           DT_DEBUG_SQLITE3_PREPARE_V2(
             dt_database_get(darktable.db),
@@ -2569,18 +2354,9 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
     dt_print(DT_DEBUG_PARAMS,
              "[dt_dev_read_history_ext] temporary history merged with image history");
 
-    //  if no foreign XMP has been applied and we are loading the image for the
-    //  first time, try to import lightroom .xmp if any.
-    if (dev->full.pipe && dev->full.pipe->loading)
-    {
-      dt_image_t *image = dt_image_cache_get(imgid, 'w');
-      if (!(image->flags & DT_IMAGE_FOREIGN_XMP_APPLIED))
-      {
-        dt_lightroom_import(dev->image_storage.id, dev, TRUE);
-        image->flags |= DT_IMAGE_FOREIGN_XMP_APPLIED;
-      }
-      dt_image_cache_write_release(image, DT_IMAGE_CACHE_RELAXED);
-    }
+    //  first time we are loading the image, try to import lightroom .xmp if any
+    if(dev->full.pipe && dev->full.pipe->loading && first_run)
+      dt_lightroom_import(dev->image_storage.id, dev, TRUE);
 
     // if a snapshot move all auto-presets into the history_snapshot table
 
@@ -2608,7 +2384,15 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
   // Get the end of the history - What's that ???
 
   int history_end_current = 0;
-  dt_image_get_history_end(imgid, &history_end_current);
+
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT history_end FROM main.images WHERE id = ?1",
+                              -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  if(sqlite3_step(stmt) == SQLITE_ROW) // seriously, this should never fail
+    if(sqlite3_column_type(stmt, 0) != SQLITE_NULL)
+      history_end_current = sqlite3_column_int(stmt, 0);
+  sqlite3_finalize(stmt);
 
   // Load current image history from DB
   // clang-format off
@@ -2643,12 +2427,6 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
   // clang-format on
 
   dev->history_end = 0;
-  // both migration queues are drained by the previous call; a stale entry
-  // would act on the previously loaded image
-  g_list_free_full(dev->pending_flexi_migrations, free);
-  dev->pending_flexi_migrations = NULL;
-  g_list_free(dev->pending_flexi_group_splits);
-  dev->pending_flexi_group_splits = NULL;
 
   // Specific handling for None workflow (interdependency)
 
@@ -2821,16 +2599,25 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
     if(history_end_current > dev->history_end)
       hist->module->iop_order = hist->iop_order;
 
-    // the blend params, converted or migrated if need be, with any mask forms
-    // they carry (an auto-applied preset's) added under this row's num.
-    // Defaults if they cannot be read
-    gboolean blend_converted = FALSE;
-    if(dt_develop_blend_params_read(hist->module, blendop_params, bl_length, blendop_version,
-                                    hist->blend_params, num, FALSE, &blend_converted))
+    // Copy blending params if valid, else try to convert legacy params
+    if(blendop_params
+       && is_valid_blendop_version
+       && is_valid_blendop_size)
+    {
+      memcpy(hist->blend_params, blendop_params, sizeof(dt_develop_blend_params_t));
+    }
+    else if(blendop_params
+            && dt_develop_blend_legacy_params
+            (hist->module, blendop_params, blendop_version,
+             hist->blend_params, dt_develop_blend_version(), bl_length) == FALSE)
+    {
+      legacy_params = TRUE;
+    }
+    else
+    {
       memcpy(hist->blend_params, hist->module->default_blendop_params,
              sizeof(dt_develop_blend_params_t));
-    else if(blend_converted)
-      legacy_params = TRUE;
+    }
 
     // Copy module params if valid, else try to convert legacy params
     if(param_length == 0)
@@ -2933,20 +2720,19 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
   if(dev->snapshot_id == -1)
   {
     // find the new history end
-    dt_image_get_history_end(imgid, &dev->history_end);
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "SELECT history_end FROM main.images WHERE id = ?1",
+                                -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+    if(sqlite3_step(stmt) == SQLITE_ROW) // seriously, this should never fail
+      if(sqlite3_column_type(stmt, 0) != SQLITE_NULL)
+        dev->history_end = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
   }
 
   dt_ioppr_check_iop_order(dev, imgid, "dt_dev_read_history_no_image end");
 
-  // history_end is final: create the forms of the queued mask migrations, for
-  // the read below to pick up
-  dt_masks_finish_flexi_migrations(dev);
-
   dt_masks_read_masks_history(dev, imgid);
-
-  // after the read, which replaces dev->forms: this converts groups already in
-  // the database
-  dt_masks_normalize_flexi_groups(dev);
 
   // FIXME : this probably needs to capture dev thread lock
   if(dev->gui_attached && !no_image)
@@ -3026,13 +2812,13 @@ void dt_dev_reprocess_all(dt_develop_t *dev)
   }
 }
 
-void dt_dev_reprocess_center(dt_develop_t *dev, const int32_t iop_order)
+void dt_dev_reprocess_center(dt_develop_t *dev)
 {
   DT_GUARD_GUI_UPDATE();
   if(dev && dev->gui_attached)
   {
     dev->full.pipe->changed |= DT_DEV_PIPE_SYNCH;
-    dev->full.pipe->cache_obsolete_order = iop_order;
+    dev->full.pipe->cache_obsolete = TRUE;
 
     // invalidate buffers and force redraw of darkroom
     dt_dev_invalidate_all(dev);
@@ -3042,13 +2828,13 @@ void dt_dev_reprocess_center(dt_develop_t *dev, const int32_t iop_order)
   }
 }
 
-void dt_dev_reprocess_preview(dt_develop_t *dev, const int32_t iop_order)
+void dt_dev_reprocess_preview(dt_develop_t *dev)
 {
   if(DT_IN_GUI_UPDATE() || !dev || !dev->gui_attached)
     return;
 
   dev->preview_pipe->changed |= DT_DEV_PIPE_SYNCH;
-  dev->preview_pipe->cache_obsolete_order = iop_order;
+  dev->preview_pipe->cache_obsolete = TRUE;
 
   dt_dev_invalidate_preview(dev);
   dt_control_queue_redraw_center();
@@ -3104,15 +2890,14 @@ gboolean dt_dev_get_processed_size(dt_dev_viewport_t *port,
     return TRUE;
   }
 
-  const dt_develop_t *dev = (port && port->dev) ? port->dev : darktable.develop;
+  const dt_develop_t *dev = darktable.develop;
 
   // fallback on preview pipe
-  if(dev && dev->preview_pipe && dev->preview_pipe->processed_width)
+  if(dev->preview_pipe && dev->preview_pipe->processed_width)
   {
     const float scale = dev->preview_pipe->iscale;
     *procw = scale * dev->preview_pipe->processed_width;
     *proch = scale * dev->preview_pipe->processed_height;
-    return TRUE;
   }
   return FALSE;
 }
@@ -3299,201 +3084,13 @@ static gboolean _dev_distort_transform_locked(dt_develop_t *dev,
   return TRUE;
 }
 
-// Compute the bounding box of the mask overlay currently being edited
-// (all displayed points, borders and clone sources), expressed in
-// normalised image coordinates where the image spans [-0.5, 0.5]. The
-// overlay points live in preview-pipe output space, so we normalise by
-// the preview-pipe processed size. Returns FALSE when no overlay is
-// available, leaving the outputs untouched. Used to let the user pan
-// beyond the canvas to reach mask handles that lie outside it.
-static gboolean
-_dev_mask_overlay_bounds(const dt_develop_t *dev, float *x0, float *y0, float *x1, float *y1)
-{
-  if(!dev->form_visible || !dev->form_gui || !dev->form_gui->points)
-    return FALSE;
-
-  float wd, ht;
-  if(!dt_dev_get_preview_size(dev, &wd, &ht))
-    return FALSE;
-
-  float minx = FLT_MAX, miny = FLT_MAX, maxx = -FLT_MAX, maxy = -FLT_MAX;
-
-  for(GList *l = dev->form_gui->points; l; l = g_list_next(l))
-  {
-    const dt_masks_form_gui_points_t *gpt = l->data;
-    if(!gpt)
-      continue;
-
-    // points[] (shape outline) and source[] (clone source) are interleaved
-    // (x, y) pairs. The feather border[] is deliberately excluded: it is not a
-    // drag target, so it shouldn't enlarge the pannable region, and its
-    // degenerate segments are flagged with DT_INVALID_COORDINATE (== -FLT_MAX)
-    // sentinels. Folding those (or any other stray non-finite / extreme value)
-    // into the box would blow it up to ~1e35 and let the viewport pan away from
-    // the image without bound. Reject anything outside a generous window around
-    // the image (32x its size — far more than any reachable handle) so a single
-    // bad coordinate can't defeat the clamp.
-    const float *const arrays[2] = { gpt->points, gpt->source };
-    const int counts[2] = { gpt->points_count, gpt->source_count };
-    const float limx = 32.0f * wd, limy = 32.0f * ht;
-    for(int a = 0; a < 2; a++)
-    {
-      const float *p = arrays[a];
-      if(!p)
-        continue;
-      for(int i = 0; i < counts[a]; i++)
-      {
-        const float px = p[i * 2];
-        const float py = p[i * 2 + 1];
-        if(!isfinite(px) || !isfinite(py) || px <= -limx || px >= limx || py <= -limy || py >= limy)
-          continue;
-        minx = fminf(minx, px);
-        maxx = fmaxf(maxx, px);
-        miny = fminf(miny, py);
-        maxy = fmaxf(maxy, py);
-      }
-    }
-  }
-
-  if(minx > maxx) // no points contributed to the bounding box
-    return FALSE;
-
-  *x0 = minx / wd - 0.5f;
-  *x1 = maxx / wd - 0.5f;
-  *y0 = miny / ht - 0.5f;
-  *y1 = maxy / ht - 0.5f;
-  return TRUE;
-}
-
-// Clamp the viewport centre (zoom_x, zoom_y, in [-0.5, 0.5] image space) to the
-// editable "canvas". Normally the canvas is just the image, so the viewport
-// can't pan past the picture. While working on a mask the canvas is enlarged so
-// off-image content can be panned into view (it is otherwise never on screen
-// once the image fills the viewport, e.g. at fit):
-//   - while drawing, by MASK_CREATION_MARGIN all round, giving room to drop new
-//     nodes outside the picture;
-//   - by any overlay point already outside the image (e.g. a node dragged past
-//     the edge), plus MASK_HANDLE_MARGIN so it isn't flush to the border.
-// boxw/boxh are the viewport extents in image units along each axis.
-// `occl0`/`occl1` are how much of the canvas an overlay hides on the left and
-// right, in the units of boxw (see dt_dev_viewport_t::occlusion_left), and
-// `used0`/`used1` receive how much of that the clamped position still uses
-static void _clamp_zoom_to_mask(const dt_develop_t *dev,
-                                const float boxw,
-                                const float boxh,
-                                const float occl0,
-                                const float occl1,
-                                float *used0,
-                                float *used1,
-                                float *zoom_x,
-                                float *zoom_y,
-                                const gboolean use_mask_overlay)
-{
-  // Pixelpipe workers use the image-only branch. form_gui and its point arrays
-  // are mutable presentation data owned by the GUI thread.
-  const gboolean creating = use_mask_overlay
-                            && dev->form_gui
-                            && dev->form_gui->creation;
-
-  float lox = -0.5f, hix = 0.5f, loy = -0.5f, hiy = 0.5f;
-  if(creating)
-  {
-    lox -= MASK_CREATION_MARGIN;
-    hix += MASK_CREATION_MARGIN;
-    loy -= MASK_CREATION_MARGIN;
-    hiy += MASK_CREATION_MARGIN;
-  }
-  float mx0, my0, mx1, my1;
-  if(use_mask_overlay
-     && _dev_mask_overlay_bounds(dev, &mx0, &my0, &mx1, &my1))
-  {
-    if(mx0 < -0.5f)
-      lox = fminf(lox, mx0 - MASK_HANDLE_MARGIN);
-    if(mx1 > 0.5f)
-      hix = fmaxf(hix, mx1 + MASK_HANDLE_MARGIN);
-    if(my0 < -0.5f)
-      loy = fminf(loy, my0 - MASK_HANDLE_MARGIN);
-    if(my1 > 0.5f)
-      hiy = fmaxf(hiy, my1 + MASK_HANDLE_MARGIN);
-  }
-
-  // Clamp the viewport CENTRE to the editable region. On each side the centre
-  // may travel between two positions:
-  //
-  //  - its "home": image centred when the image fits the viewport (homew == 0),
-  //    or the image edge held at the viewport edge when the image is larger than
-  //    the viewport (homew == 0.5 - halfw, the plain darktable clamp);
-  //  - the node position (lox/hix, MASK_HANDLE_MARGIN already included), if that
-  //    side was extended for off-image mask content, so the node can be reached.
-  //
-  // The home position is NOT forced -- the incoming (cursor-anchored or panned)
-  // centre is merely clamped into [home..node] -- so a plain zoom that leaves
-  // the centre near home keeps the image centred, while a deliberate pan can
-  // still travel out to a node. Crucially the node bound does not depend on
-  // zoom, so the framing neither drifts nor swims as you zoom in/out while
-  // reaching an off-image node (an earlier "... - halfw" bound, or centring the
-  // whole canvas, dragged the picture across the screen on every zoom step).
-  const float halfw = 0.5f * boxw, halfh = 0.5f * boxh;
-  const float homew = boxw >= 1.0f ? 0.0f : 0.5f - halfw;
-  const float homeh = boxh >= 1.0f ? 0.0f : 0.5f - halfh;
-  // the image is laid out for the whole canvas, overlay or not, so the center
-  // may travel one covered strip further on that side: what lies under the
-  // overlay can be pulled out into view
-  const float basex0 = (lox < -0.5f) ? lox : -homew;
-  const float basex1 = (hix > 0.5f) ? hix : homew;
-  const float cminx = basex0 - occl0;
-  const float cmaxx = basex1 + occl1;
-  const float cminy = (loy < -0.5f) ? loy : -homeh;
-  const float cmaxy = (hiy > 0.5f) ? hiy : homeh;
-  *zoom_x = CLAMP(*zoom_x, cminx, cmaxx);
-  *zoom_y = CLAMP(*zoom_y, cminy, cmaxy);
-
-  // how much of the allowance the clamped position still uses
-  *used0 = fmaxf(0.0f, basex0 - *zoom_x);
-  *used1 = fmaxf(0.0f, *zoom_x - basex1);
-}
-
-// clamp (zoom_x, zoom_y) to the editable canvas (mask overlay and held
-// occlusion allowance) and shrink occlusion_hold_left/right to what the
-// settled position still leans on. Caller holds global_mutex and history_mutex
-static void _dev_clamp_zoom_occlusion(const dt_develop_t *dev,
-                                      dt_dev_viewport_t *port,
-                                      const int procw,
-                                      const int proch,
-                                      const float scale,
-                                      float *zoom_x,
-                                      float *zoom_y,
-                                      const gboolean use_mask_overlay)
-{
-  const float pw = (float)procw * scale;
-  const float ph = (float)proch * scale;
-  if(pw <= 0.0f || ph <= 0.0f) return;
-
-  const float boxw = port->width / pw;
-  const float boxh = port->height / ph;
-  const float occl0 = port->occlusion_hold_left / pw;
-  const float occl1 = port->occlusion_hold_right / pw;
-  float used0 = 0.0f, used1 = 0.0f;
-  _clamp_zoom_to_mask(dev, boxw, boxh, occl0, occl1, &used0, &used1,
-                      zoom_x, zoom_y, use_mask_overlay);
-
-  // give back whatever the settled position no longer leans on, but never
-  // below what is covered right now
-  port->occlusion_hold_left =
-    MAX(port->occlusion_left, MIN(port->occlusion_hold_left, (int32_t)ceilf(used0 * pw)));
-  port->occlusion_hold_right =
-    MAX(port->occlusion_right, MIN(port->occlusion_hold_right, (int32_t)ceilf(used1 * pw)));
-}
-
-static void _dev_zoom_move(dt_dev_viewport_t *port,
-                           dt_dev_zoom_t zoom,
-                           float scale,
-                           int closeup,
-                           const float x,
-                           const float y,
-                           const gboolean constrain,
-                           const gboolean from_worker,
-                           const gboolean center_fit)
+void dt_dev_zoom_move(dt_dev_viewport_t *port,
+                      dt_dev_zoom_t zoom,
+                      float scale,
+                      int closeup,
+                      const float x,
+                      const float y,
+                      const gboolean constrain)
 {
   // Use the viewport's own develop, or fall back to global
   dt_develop_t *dev = port->dev ? port->dev : darktable.develop;
@@ -3510,11 +3107,11 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
   const dt_dev_zoom_t old_zoom = port->zoom;
   int old_closeup = port->closeup;
 
-  int procw = 0, proch = 0;
+  int procw, proch;
   dt_dev_get_processed_size(port, &procw, &proch);
 
-  float zoom_x = (procw > 0) ? (pts[0] / procw - 0.5f) : 0.0f;
-  float zoom_y = (proch > 0) ? (pts[1] / proch - 0.5f) : 0.0f;
+  float zoom_x = pts[0] / procw - 0.5f;
+  float zoom_y = pts[1] / proch - 0.5f;
 
   const float cur_scale = dt_dev_get_zoom_scale(port, port->zoom, 1<<port->closeup, FALSE);
 
@@ -3525,8 +3122,8 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
   }
   else if(zoom == DT_ZOOM_MOVE)
   {
-    if(procw > 0 && cur_scale > 0.0f) zoom_x += scale * x / (procw * cur_scale);
-    if(proch > 0 && cur_scale > 0.0f) zoom_y += scale * y / (proch * cur_scale);
+    zoom_x += scale * x / (procw * cur_scale);
+    zoom_y += scale * y / (proch * cur_scale);
     if(closeup) ++old_closeup; // force refresh
   }
   else
@@ -3634,17 +3231,14 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
     port->zoom = zoom;
   }
 
-  const gboolean use_mask_overlay = !from_worker;
-  const gboolean fit_center = zoom == DT_ZOOM_FIT || (center_fit && port->zoom == DT_ZOOM_FIT);
-  if(fit_center || !procw || !proch)
-  {
+  if(zoom == DT_ZOOM_FIT || !procw || !proch)
     zoom_x = zoom_y = 0.0f;
-    port->occlusion_hold_left = port->occlusion_left;
-    port->occlusion_hold_right = port->occlusion_right;
-  }
   else
   {
     const float new_scale = dt_dev_get_zoom_scale(port, port->zoom, 1<<port->closeup, FALSE);
+
+    const float boxw = port->width / (procw * new_scale);
+    const float boxh = port->height / (proch * new_scale);
 
     if(x >= 0.0f && y >= 0.0f)
     {
@@ -3655,8 +3249,8 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
       zoom_y += mouse_off_y / cur_scale - mouse_off_y / new_scale;
     }
 
-    _dev_clamp_zoom_occlusion(dev, port, procw, proch, new_scale,
-                              &zoom_x, &zoom_y, use_mask_overlay);
+    zoom_x = boxw > 1.0f ? 0.0f : CLAMP(zoom_x, boxw / 2 - .5, .5 - boxw / 2);
+    zoom_y = boxh > 1.0f ? 0.0f : CLAMP(zoom_y, boxh / 2 - .5, .5 - boxh / 2);
   }
 
   pts[0] = (zoom_x + 0.5f) * procw;
@@ -3666,7 +3260,7 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
   // pipeline changes (e.g., crop module toggled). At high zoom levels, even a 0.5-pixel
   // clamp in pipeline-output space backward-transforms to a 1-pixel shift in input space,
   // which appears as a visible mask/image shift after the crop is removed.
-  const float moved_threshold = (zoom == DT_ZOOM_MOVE && !x && !y && !fit_center) ? 3.0f : 0.5f;
+  const float moved_threshold = (zoom == DT_ZOOM_MOVE && !x && !y) ? 3.0f : 0.5f;
   const gboolean has_moved = fabsf(pts[0] - old_pts0) + fabsf(pts[1] - old_pts1) > moved_threshold
     || (zoom == DT_ZOOM_MOVE && (x || y));
   if(has_moved)
@@ -3685,49 +3279,17 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
      && old_closeup == port->closeup)
     return;
 
-  if(from_worker)
-  {
-    // the worker is about to read the updated viewport and run
-    // dt_dev_pixelpipe_process() immediately: setting DT_DEV_PIPE_ZOOMED
-    // here would make _dev_pixelpipe_early_exit() abort this run (and
-    // loop forever while pipe->loading is set if distort round-trip
-    // error exceeds moved_threshold)
-    if(port == &dev->full)
-      dt_control_navigation_redraw();
-    return;
-  }
-
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_CONTROL | DT_DEBUG_VERBOSE,
-    "dt_dev_zoom_move", port->pipe, NULL, DT_DEVICE_NONE, NULL, NULL,
-      "set DT_DEV_PIPE_ZOOMED%s%s",
-      port->widget ? ", redraw_widget" : "",
-      port == &dev->full ? ", navigation_redraw" : "");
+    "dt_dev_zoom_move sets DT_DEV_PIPE_ZOOMED", port->pipe, NULL, DT_DEVICE_NONE, NULL, NULL, "%s%s",
+      port->widget ? "redraw_widget " : "",
+      port == &dev->full ? "navigation_redraw" : "");
   // Mark pipe as needing zoom update
   port->pipe->changed |= DT_DEV_PIPE_ZOOMED;
 
   if(port->widget)
-  {
-    if(dt_pipe_processing(port->pipe) && port == &dev->full)
-      dt_dev_pixelpipe_set_shutdown(port->pipe, DT_DEV_PIXELPIPE_STOP_ZOOM);
     dt_control_queue_redraw_widget(port->widget);
-  }
   if(port == &dev->full)
     dt_control_navigation_redraw();
-}
-
-void dt_dev_zoom_move(dt_dev_viewport_t *port,
-                      dt_dev_zoom_t zoom,
-                      float scale,
-                      int closeup,
-                      const float x,
-                      const float y,
-                      const gboolean constrain)
-{
-  // Public callers are GUI/input paths and retain off-image mask-handle
-  // panning. Worker-side viewport validation calls _dev_zoom_move() directly
-  // with from_worker=TRUE so it updates port in place without setting
-  // DT_DEV_PIPE_ZOOMED.
-  _dev_zoom_move(port, zoom, scale, closeup, x, y, constrain, FALSE, FALSE);
 }
 
 void dt_dev_get_pointer_zoom_pos(dt_dev_viewport_t *port,
@@ -3747,8 +3309,8 @@ void dt_dev_get_pointer_zoom_pos(dt_dev_viewport_t *port,
   // offset from center now (current zoom_{x,y} points there)
   const float mouse_off_x = px - tb - .5f * port->width;
   const float mouse_off_y = py - tb - .5f * port->height;
-  if(procw > 0 && scale > 0.0f) zoom2_x += mouse_off_x / ((float)procw * scale);
-  if(proch > 0 && scale > 0.0f) zoom2_y += mouse_off_y / ((float)proch * scale);
+  zoom2_x += mouse_off_x / ((float)procw * scale);
+  zoom2_y += mouse_off_y / ((float)proch * scale);
   *zoom_x = zoom2_x + 0.5f;
   *zoom_y = zoom2_y + 0.5f;
   *zoom_scale = dt_dev_get_zoom_scale(port, zoom, 1<<closeup, TRUE);
@@ -3773,8 +3335,8 @@ void dt_dev_get_pointer_zoom_pos_from_bounds(dt_dev_viewport_t *port,
   // offset from center now (current zoom_{x,y} points there)
   const float mouse_off_x = px - tb - .5f * port->width;
   const float mouse_off_y = py - tb - .5f * port->height;
-  if(procw > 0 && scale > 0.0f) zoom2_x += mouse_off_x / ((float)procw * scale);
-  if(proch > 0 && scale > 0.0f) zoom2_y += mouse_off_y / ((float)proch * scale);
+  zoom2_x += mouse_off_x / ((float)procw * scale);
+  zoom2_y += mouse_off_y / ((float)proch * scale);
   *zoom_x = zoom2_x + 0.5f;
   *zoom_y = zoom2_y + 0.5f;
   *zoom_scale = dt_dev_get_zoom_scale(port, zoom, 1<<closeup, TRUE);
@@ -3793,51 +3355,33 @@ void dt_dev_get_viewport_params(dt_dev_viewport_t *port,
 
   if(x && y && port->pipe)
   {
-    // A pipe that hasn't produced dimensions yet (never processed, or in the
-    // middle of an image switch) would turn the normalisation below into a
-    // division by zero and send the viewport off to infinity.
-    if(port->pipe->processed_width && port->pipe->processed_height)
-    {
-      float pts[2] = { port->zoom_x, port->zoom_y };
-      dt_dev_distort_transform_plus(port->dev ? port->dev : darktable.develop,
-                                    port->pipe,
-                                    0,
-                                    DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY,
-                                    pts,
-                                    1);
-      *x = pts[0] / (float)port->pipe->processed_width - 0.5f;
-      *y = pts[1] / (float)port->pipe->processed_height - 0.5f;
-    }
-    else
-      *x = *y = 0.0f;
+    float pts[2] = { port->zoom_x, port->zoom_y };
+    dt_dev_distort_transform_plus(port->dev ? port->dev : darktable.develop, port->pipe,
+                                  0.0f, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 1);
+    *x = pts[0] / (float)port->pipe->processed_width - 0.5f;
+    *y = pts[1] / (float)port->pipe->processed_height - 0.5f;
   }
   dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
-}
-
-void dt_dev_snapshot_zoom_pos(dt_dev_viewport_t *port)
-{
-  if(!port || !port->pipe)
-    return;
-
-  // Nothing worth carrying over when the image is shown at fit: the centre is
-  // forced home anyway, and a stale snapshot would fight the next fit.
-  if(port->zoom == DT_ZOOM_FIT || !port->pipe->processed_width || !port->pipe->processed_height)
-  {
-    port->restore_zoom = FALSE;
-    return;
-  }
-
-  float zx = 0.0f, zy = 0.0f;
-  dt_dev_get_viewport_params(port, NULL, NULL, &zx, &zy);
-  port->restore_zoom_x = CLAMP(zx, -0.5f, 0.5f);
-  port->restore_zoom_y = CLAMP(zy, -0.5f, 0.5f);
-  port->restore_zoom = TRUE;
 }
 
 gboolean dt_dev_is_current_image(const dt_develop_t *dev,
                                  const dt_imgid_t imgid)
 {
   return dev && (dev->image_storage.id == imgid);
+}
+
+static dt_dev_proxy_exposure_t *_dev_exposure_proxy_available(dt_develop_t *dev)
+{
+  if(!dev->proxy.exposure.module || dt_view_get_current() != DT_VIEW_DARKROOM) return NULL;
+
+  dt_dev_proxy_exposure_t *instance = &dev->proxy.exposure;
+  return instance && instance->module ? instance : NULL;
+}
+
+float dt_dev_exposure_get_exposure(dt_develop_t *dev)
+{
+  const dt_dev_proxy_exposure_t *instance = _dev_exposure_proxy_available(dev);
+  return instance && instance->get_exposure && instance->module->enabled ? instance->get_exposure(instance->module) : 0.0f;
 }
 
 float dt_dev_exposure_get_effective_exposure(dt_develop_t *dev)
@@ -3877,82 +3421,18 @@ float dt_dev_exposure_get_effective_exposure(dt_develop_t *dev)
   return 0.0f;
 }
 
+float dt_dev_exposure_get_black(dt_develop_t *dev)
+{
+  const dt_dev_proxy_exposure_t *instance = _dev_exposure_proxy_available(dev);
+  return instance && instance->get_black  && instance->module->enabled ? instance->get_black(instance->module) : 0.0f;
+}
+
 void dt_dev_exposure_handle_event(int n_press, gdouble delta,
                                   GdkModifierType state,
                                   const gboolean is_blackpoint)
 {
-  if(dt_view_get_current() == DT_VIEW_DARKROOM
-      && darktable.develop->proxy.exposure.handle_event)
+  if(darktable.develop->proxy.exposure.handle_event)
     darktable.develop->proxy.exposure.handle_event(n_press, delta, state, is_blackpoint);
-}
-
-static dt_dev_cat_source_t _cat_source(dt_develop_t *dev)
-{
-  // only color calibration's gui_init() sets this, only on darktable.develop,
-  // and nothing clears it. The throw-away instance from _init_module_so() sets
-  // it at startup, so a set pointer does not mean a live instance: ask only the
-  // instances in dev->iop. Other devs, and darktable-cli, keep it NULL
-  if(!dev || !dev->proxy.cat_source)
-    return DT_DEV_CAT_NONE;
-
-  dt_dev_cat_source_t source = DT_DEV_CAT_NONE;
-
-  for(const GList *modules = dev->iop; modules; modules = g_list_next(modules))
-  {
-    dt_iop_module_t *mod = modules->data;
-
-    if(dt_iop_module_is(mod, "channelmixerrgb") && mod->iop_order != INT_MAX)
-      source = MAX(source, dev->proxy.cat_source(mod));
-  }
-
-  return source;
-}
-
-gboolean dt_dev_cat_is_active(dt_develop_t *dev)
-{
-  return _cat_source(dev) != DT_DEV_CAT_NONE;
-}
-
-gboolean dt_dev_cat_overrides_wb(dt_develop_t *dev)
-{
-  return _cat_source(dev) == DT_DEV_CAT_OWN_ILLUMINANT;
-}
-
-static const dt_iop_module_t *_find_temperature(dt_develop_t *dev)
-{
-  for(const GList *modules = dev->iop; modules; modules = g_list_next(modules))
-  {
-    const dt_iop_module_t *mod = modules->data;
-
-    if(dt_iop_module_is(mod, "temperature"))
-      return mod;
-  }
-
-  return NULL;
-}
-
-void dt_dev_get_gui_wb(dt_develop_t *dev, dt_dev_wb_t *wb)
-{
-  if(!dev)
-  {
-    dt_dev_wb_set_neutral(wb);
-    return;
-  }
-
-  // only temperature's gui_init() sets the proxy, only on darktable.develop,
-  // and nothing clears it: other devs, and darktable-cli, keep it NULL. The
-  // throw-away instance from _init_module_so() sets it at startup, so a set
-  // proxy does not mean a live instance: look one up in dev->iop
-  const dt_iop_module_t *temperature = dev->proxy.gui_wb ? _find_temperature(dev) : NULL;
-
-  if(temperature)
-  {
-    dev->proxy.gui_wb(temperature, wb);
-  }
-  else
-  {
-    memcpy(wb, &dev->chroma.wb, sizeof(dt_dev_wb_t));
-  }
 }
 
 void dt_dev_modulegroups_set(dt_develop_t *dev,
@@ -4031,9 +3511,28 @@ int dt_dev_modulegroups_basics_module_toggle(dt_develop_t *dev,
 
 void dt_dev_masks_list_change(dt_develop_t *dev)
 {
-  // the canvas edits the focused module's mask, which the blend panel shows
-  if(dev->gui_attached && dev->gui_module)
-    dt_iop_gui_blend_masks_changed(dev->gui_module);
+  if(dev->proxy.masks.module && dev->proxy.masks.list_change)
+    dev->proxy.masks.list_change(dev->proxy.masks.module);
+}
+void dt_dev_masks_list_update(dt_develop_t *dev)
+{
+  if(dev->proxy.masks.module && dev->proxy.masks.list_update)
+    dev->proxy.masks.list_update(dev->proxy.masks.module);
+}
+
+void dt_dev_masks_list_remove(dt_develop_t *dev,
+                              const dt_mask_id_t formid,
+                              const dt_mask_id_t parentid)
+{
+  if(dev->proxy.masks.module && dev->proxy.masks.list_remove)
+    dev->proxy.masks.list_remove(dev->proxy.masks.module, formid, parentid);
+}
+void dt_dev_masks_selection_change(dt_develop_t *dev,
+                                   dt_iop_module_t *module,
+                                   const dt_mask_id_t selectid)
+{
+  if(dev->proxy.masks.module && dev->proxy.masks.selection_change)
+    dev->proxy.masks.selection_change(dev->proxy.masks.module, module, selectid);
 }
 
 /** duplicate a existent module */
@@ -4199,7 +3698,7 @@ gboolean dt_dev_distort_transform(dt_develop_t *dev,
                                   const size_t points_count)
 {
   return dt_dev_distort_transform_plus(
-    dev, dev->preview_pipe, 0, DT_DEV_TRANSFORM_DIR_ALL, points, points_count);
+    dev, dev->preview_pipe, 0.0f, DT_DEV_TRANSFORM_DIR_ALL, points, points_count);
 }
 
 gboolean dt_dev_distort_backtransform(dt_develop_t *dev,
@@ -4207,12 +3706,12 @@ gboolean dt_dev_distort_backtransform(dt_develop_t *dev,
                                       const size_t points_count)
 {
   return dt_dev_distort_backtransform_plus(
-    dev, dev->preview_pipe, 0, DT_DEV_TRANSFORM_DIR_ALL, points, points_count);
+    dev, dev->preview_pipe, 0.0f, DT_DEV_TRANSFORM_DIR_ALL, points, points_count);
 }
 
 gboolean dt_dev_distort_transform_plus(dt_develop_t *dev,
                                        dt_dev_pixelpipe_t *pipe,
-                                       const int iop_order,
+                                       const double iop_order,
                                        const dt_dev_transform_direction_t transf_direction,
                                        float *points,
                                        const size_t points_count)
@@ -4227,7 +3726,7 @@ gboolean dt_dev_distort_transform_plus(dt_develop_t *dev,
 
 gboolean dt_dev_distort_backtransform_plus(dt_develop_t *dev,
                                            dt_dev_pixelpipe_t *pipe,
-                                           const int iop_order,
+                                           const double iop_order,
                                            const dt_dev_transform_direction_t transf_direction,
                                            float *points,
                                            const size_t points_count)
@@ -4258,7 +3757,7 @@ dt_dev_pixelpipe_iop_t *dt_dev_distort_get_iop_pipe(dt_develop_t *dev,
 
 dt_hash_t dt_dev_hash_plus(dt_develop_t *dev,
                            dt_dev_pixelpipe_t *pipe,
-                           const int iop_order,
+                           const double iop_order,
                            const dt_dev_transform_direction_t transf_direction)
 {
   dt_hash_t hash = DT_INITHASH;
@@ -4295,7 +3794,7 @@ dt_hash_t dt_dev_hash_plus(dt_develop_t *dev,
 
 static gboolean _dev_wait_hash(dt_develop_t *dev,
                                dt_dev_pixelpipe_t *pipe,
-                               const int iop_order,
+                               const double iop_order,
                                const dt_dev_transform_direction_t transf_direction,
                                dt_pthread_mutex_t *lock,
                                const volatile dt_hash_t *const hash)
@@ -4316,7 +3815,7 @@ static gboolean _dev_wait_hash(dt_develop_t *dev,
 
   for(int n = 0; n < nloop; n++)
   {
-    if(dt_atomic_get_int(&pipe->shutdown) > DT_DEV_PIXELPIPE_PROCESSING)
+    if(dt_atomic_get_int(&pipe->shutdown) != DT_DEV_PIXELPIPE_STOP_NO)
       return TRUE;  // stop waiting if pipe shuts down
 
     dt_hash_t probehash;
@@ -4341,7 +3840,7 @@ static gboolean _dev_wait_hash(dt_develop_t *dev,
 
 gboolean dt_dev_sync_pixelpipe_hash(dt_develop_t *dev,
                                     dt_dev_pixelpipe_t *pipe,
-                                    const int iop_order,
+                                    const double iop_order,
                                     const dt_dev_transform_direction_t transf_direction,
                                     dt_pthread_mutex_t *lock,
                                     const volatile dt_hash_t *const hash)
@@ -4365,7 +3864,7 @@ gboolean dt_dev_sync_pixelpipe_hash(dt_develop_t *dev,
 
 dt_hash_t dt_dev_hash_distort_plus(dt_develop_t *dev,
                                    dt_dev_pixelpipe_t *pipe,
-                                   const int iop_order,
+                                   const double iop_order,
                                    const dt_dev_transform_direction_t transf_direction)
 {
   dt_hash_t hash = DT_INITHASH;
@@ -4438,16 +3937,19 @@ void dt_dev_undo_end_record(dt_develop_t *dev)
     DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_HISTORY_CHANGE);
 }
 
-dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
-                         const size_t width,
-                         const size_t height,
-                         const gboolean fit,
-                         const int history_end,
-                         const int snapshot_id,
-                         GList *module_filter_out,
-                         const int devid,
-                         const gboolean finalscale,
-                         const dt_display_output_t *output)
+void dt_dev_image(const dt_imgid_t imgid,
+                  const size_t width,
+                  const size_t height,
+                  const int history_end,
+                  uint8_t **buf,
+                  float *scale,
+                  size_t *buf_width,
+                  size_t *buf_height,
+                  dt_dev_zoom_pos_t zoom_pos,
+                  const int snapshot_id,
+                  GList *module_filter_out,
+                  const int devid,
+                  const gboolean finalscale)
 {
   dt_develop_t dev;
   dt_dev_init(&dev, TRUE);
@@ -4455,7 +3957,6 @@ dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
   dt_dev_pixelpipe_t *pipe = dev.full.pipe;
 
   pipe->type |= DT_DEV_PIXELPIPE_IMAGE | (finalscale ? DT_DEV_PIXELPIPE_IMAGE_FINAL : DT_DEV_PIXELPIPE_NONE);
-  pipe->output = *output;
   // load image and set history_end
 
   dev.snapshot_id = snapshot_id;
@@ -4469,7 +3970,7 @@ dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
   dev.full.dev = &dev;
   dev.full.pipe = pipe;
 
-  if(fit)
+  if(!zoom_pos)
   {
     dev.full.zoom      = DT_ZOOM_FIT;
     dev.full.width     = width;
@@ -4484,12 +3985,20 @@ dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
 
   dt_dev_process_image_job(&dev, &dev.full, pipe, -1, devid);
 
-  // the frame names its profile as the registry holds it, so it outlives
-  // this develop and the profile infos it frees
-  dt_frame_t *frame = pipe->frame;
-  pipe->frame = NULL;
+  // record resulting image and dimensions
+
+  const uint32_t bufsize =
+    sizeof(uint32_t) * pipe->backbuf_width * pipe->backbuf_height;
+  *buf = dt_alloc_aligned(bufsize);
+  memcpy(*buf, pipe->backbuf, bufsize);
+
+  if(buf_width) *buf_width = pipe->backbuf_width;
+  if(buf_height) *buf_height = pipe->backbuf_height;
+  if(scale) *scale = pipe->backbuf_scale;
+
+  if(zoom_pos) memcpy(zoom_pos, pipe->backbuf_zoom_pos, sizeof(dt_dev_zoom_pos_t));
+
   dt_dev_cleanup(&dev);
-  return frame;
 }
 
 gboolean dt_dev_equal_chroma(const float *f, const double *d)
@@ -4499,34 +4008,16 @@ gboolean dt_dev_equal_chroma(const float *f, const double *d)
       && feqf(f[2], (float)d[2], 0.00001f);
 }
 
-// dev->chroma.temperature/adaptation are raw module pointers that nothing owns.
-// dt_iop_cleanup_module clears the one it frees, but the cache is written from
-// too many places to rely on that alone: a module missing from dev->iop has
-// been freed, whatever freed it, and must not be dereferenced
-static gboolean _chroma_module_alive(const dt_develop_t *dev,
-                                     const dt_iop_module_t *const module)
-{
-  if(!module) return FALSE;
-  for(const GList *m = dev->iop; m; m = g_list_next(m))
-    if(m->data == module) return TRUE;
-
-  // loud on purpose: some write site left a dangling module in the cache
-  dt_print(DT_DEBUG_ALWAYS,
-           "[chroma] stale module %p in dev->chroma (not in dev->iop) -- ignored",
-           (const void *)module);
-  return FALSE;
-}
-
 void dt_dev_clear_chroma_troubles(dt_develop_t *dev)
 {
   if(!dev->gui_attached)
     return;
 
   dt_dev_chroma_t *chr = &dev->chroma;
-  if(_chroma_module_alive(dev, chr->temperature))
-    dt_iop_clear_module_trouble_message(chr->temperature);
-  if(_chroma_module_alive(dev, chr->adaptation))
-    dt_iop_clear_module_trouble_message(chr->adaptation);
+  if(chr->temperature)
+    dt_iop_set_module_trouble_message(chr->temperature, NULL, NULL, NULL);
+  if(chr->adaptation)
+    dt_iop_set_module_trouble_message(chr->adaptation, NULL, NULL, NULL);
 }
 
 void dt_dev_reset_chroma(dt_develop_t *dev)
@@ -4538,27 +4029,19 @@ void dt_dev_reset_chroma(dt_develop_t *dev)
   chr->adaptation = NULL;
   chr->temperature = NULL;
   for_four_channels(c)
-    chr->wb.coeffs[c] = 1.0f;
-}
-
-void dt_dev_wb_set_neutral(dt_dev_wb_t *wb)
-{
-  wb->late_correction = FALSE;
-  wb->camera_reference = FALSE;
-  for_four_channels(c)
-  {
-    wb->coeffs[c] = 1.0f;
-    wb->D65coeffs[c] = 1.0;
-  }
+    chr->wb_coeffs[c] = 1.0f;
 }
 
 void dt_dev_init_chroma(dt_develop_t *dev)
 {
   dt_dev_reset_chroma(dev);
   dt_dev_chroma_t *chr = &dev->chroma;
-  dt_dev_wb_set_neutral(&chr->wb);
+  chr->late_correction = FALSE;
   for_four_channels(c)
+  {
+    chr->D65coeffs[c] = 1.0;
     chr->as_shot[c] = 1.0;
+  }
 }
 
 // clang-format off

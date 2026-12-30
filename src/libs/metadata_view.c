@@ -16,8 +16,6 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-#include "common/gdk_event_utils.h"
-
 #include "common/collection.h"
 #include "common/darktable.h"
 #include "common/debug.h"
@@ -35,11 +33,9 @@
 
 #include <gdk/gdkkeysyms.h>
 #include <sys/param.h>
-
 #ifdef GDK_WINDOWING_QUARTZ
 #include "osx/osx.h"
 #endif
-
 #ifdef USE_LUA
 #include "lua/call.h"
 #include "lua/image.h"
@@ -180,6 +176,8 @@ static const char *_labels[] = {
 };
 
 
+static gboolean _dndactive = FALSE;
+
 const char *name(dt_lib_module_t *self)
 {
   return _("image information");
@@ -213,7 +211,7 @@ static void _lib_metadata_init_queue(dt_lib_module_t *self)
   uint32_t i = 0;
   while(i < md_xmp_metadata)
   {
-    dt_lib_metadata_info_t *m = g_try_malloc0(sizeof(dt_lib_metadata_info_t));
+    dt_lib_metadata_info_t *m = g_malloc0(sizeof(dt_lib_metadata_info_t));
     if(m)
     {
       m->name = g_strdup(_labels[i]);
@@ -236,7 +234,7 @@ static void _lib_metadata_init_queue(dt_lib_module_t *self)
 
     if(!metadata->internal)
     {
-      dt_lib_metadata_info_t *m = g_try_malloc0(sizeof(dt_lib_metadata_info_t));
+      dt_lib_metadata_info_t *m = g_malloc0(sizeof(dt_lib_metadata_info_t));
       if(m)
       {
         m->name = g_strdup(metadata->name);
@@ -513,7 +511,21 @@ void gui_update(dt_lib_module_t *self)
     else
     {
       images = dt_act_on_get_query(FALSE);
-      count = dt_image_count_in_query(images, &mouse_over_id);
+      sqlite3_stmt *stmt;
+      // clang-format off
+      gchar *query = g_strdup_printf("SELECT id, COUNT(id) "
+                                     "FROM main.images "
+                                     "WHERE id IN (%s)",
+                                     images);
+      // clang-format on
+      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
+      if(sqlite3_step(stmt) == SQLITE_ROW)
+      {
+        mouse_over_id = sqlite3_column_int(stmt, 0);
+        count = sqlite3_column_int(stmt, 1);
+      }
+      sqlite3_finalize(stmt);
+      g_free(query);
 
       // Still 0 => no selection in progress
       if(count == 0)
@@ -612,6 +624,17 @@ void gui_update(dt_lib_module_t *self)
 
     DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
 
+    sqlite3_stmt *stmt_tags = NULL;
+    // clang-format off
+    gchar *tag_query = g_strdup_printf("SELECT flags, COUNT(DISTINCT imgid)"
+                                       " FROM main.tagged_images"
+                                       " JOIN data.tags"
+                                       " ON data.tags.id = main.tagged_images.tagid"
+                                       "   AND name NOT LIKE 'darktable|%%' "
+                                       " WHERE imgid in (%s) GROUP BY tagid", images);
+    // clang-format on
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), tag_query, -1, &stmt_tags, NULL);
+    g_free(tag_query);
     g_free(query);
 
     if(sqlite3_step(stmt) == SQLITE_ROW)
@@ -631,23 +654,22 @@ void gui_update(dt_lib_module_t *self)
     gboolean same_tags = TRUE;
     gboolean same_categories = TRUE;
 
-    GList *tag_counts = dt_tag_get_flags_counts(images);
-    for(GList *iter = tag_counts; iter; iter = g_list_next(iter))
+    while(sqlite3_step(stmt_tags) == SQLITE_ROW)
     {
-      const dt_tag_flags_count_t *fc = iter->data;
-      if(fc->flags & DT_TF_CATEGORY)
+      if(sqlite3_column_int(stmt_tags, 0) & DT_TF_CATEGORY)
       {
-        same_categories &= (fc->count == count);
+        same_categories &= (sqlite3_column_int(stmt_tags, 1) == count);
       }
       else
       {
-        same_tags &= (fc->count == count);
+        same_tags &= (sqlite3_column_int(stmt_tags, 1) == count);
       }
     }
-    g_list_free_full(tag_counts, g_free);
 
     skip[md_tag_names] = !same_tags;
     skip[md_categories] = !same_categories;
+
+    sqlite3_finalize(stmt_tags);
   }
 
   g_free(images);
@@ -666,7 +688,7 @@ void gui_update(dt_lib_module_t *self)
   // Update the metadata values
   for(int32_t md = 0; md < md_xmp_metadata + d->metadata_count; md++)
   {
-    if(skip[md])
+    if(skip[md] == TRUE)
     {
       if(md == md_internal_flags)
       {
@@ -1131,10 +1153,11 @@ static void _jump_to()
   }
 }
 
-static void _filmroll_clicked(GtkGestureSingle *gesture, gint n_press, gdouble x, gdouble y, gpointer null)
+static gboolean _filmroll_clicked(GtkWidget *widget, GdkEventButton *event, gpointer null)
 {
-  if(n_press < 2) return;
+  if(event->type != GDK_2BUTTON_PRESS) return FALSE;
   _jump_to();
+  return TRUE;
 }
 
 static void _jump_to_accel(dt_action_t *data)
@@ -1195,7 +1218,8 @@ static void _lib_metadata_refill_grid(dt_lib_module_t *self)
       if(d->filmroll_event && GTK_IS_WIDGET(d->filmroll_event))
         g_signal_handlers_disconnect_by_func(d->filmroll_event,
                                              G_CALLBACK(_filmroll_clicked), NULL);
-      dt_gui_connect_click(w_value, _filmroll_clicked, NULL, NULL);
+      g_signal_connect(G_OBJECT(w_value), "button-press-event",
+                       G_CALLBACK(_filmroll_clicked), NULL);
       d->filmroll_event = G_OBJECT(w_value);
     }
 
@@ -1420,11 +1444,17 @@ static void _select_toggled_callback(GtkCellRendererToggle *cell_renderer,
   gtk_tree_path_free(path);
 }
 
-static void _menuitem_preferences(GSimpleAction *action,
-                                  GVariant *parameter,
-                                  gpointer user_data)
+static void _drag_data_inserted(GtkTreeModel *tree_model,
+                                GtkTreePath *path,
+                                GtkTreeIter *iter,
+                                gpointer user_data)
 {
-  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
+  _dndactive = TRUE;
+}
+
+void _menuitem_preferences(GtkMenuItem *menuitem,
+                           dt_lib_module_t *self)
+{
   dt_lib_metadata_view_t *d = self->data;
 
   GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
@@ -1434,7 +1464,7 @@ static void _menuitem_preferences(GSimpleAction *action,
                                                   _("_cancel"), GTK_RESPONSE_NONE,
                                                   _("_save"), GTK_RESPONSE_ACCEPT, NULL);
   gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
-  dt_gui_connect_key(dialog, dt_handle_dialog_enter, NULL);
+  g_signal_connect(dialog, "key-press-event", G_CALLBACK(dt_handle_dialog_enter), NULL);
 
   GtkListStore *store = gtk_list_store_new(DT_METADATA_PREF_NUM_COLS,
                                            G_TYPE_INT, G_TYPE_STRING, G_TYPE_BOOLEAN);
@@ -1477,6 +1507,7 @@ static void _menuitem_preferences(GSimpleAction *action,
 
   // drag & drop
   gtk_tree_view_set_reorderable(GTK_TREE_VIEW(view), TRUE);
+  g_signal_connect(G_OBJECT(model), "row-inserted", G_CALLBACK(_drag_data_inserted), NULL);
   GtkWidget *w = dt_gui_scroll_wrap(view);
   gtk_widget_set_size_request(w, -1, DT_PIXEL_APPLY_DPI(600));
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(w),
@@ -1539,12 +1570,12 @@ static void _menuitem_preferences(GSimpleAction *action,
   gtk_widget_destroy(dialog);
 }
 
-void set_preferences(GMenu *menu, GActionGroup *action_group, dt_lib_module_t *self)
+void set_preferences(void *menu,
+                     dt_lib_module_t *self)
 {
-  GSimpleAction *action = g_simple_action_new("preferences", NULL);
-  g_signal_connect(action, "activate", G_CALLBACK(_menuitem_preferences), self);
-  g_action_map_add_action(G_ACTION_MAP(action_group), G_ACTION(action));
-  g_menu_append(menu, _("preferences..."), "presets.preferences");
+  GtkWidget *mi = gtk_menu_item_new_with_label(_("preferences..."));
+  g_signal_connect(G_OBJECT(mi), "activate", G_CALLBACK(_menuitem_preferences), self);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
 }
 
 void *get_params(dt_lib_module_t *self,
@@ -1859,7 +1890,6 @@ void init(struct dt_lib_module_t *self)
   lua_pop(L, 2);
 }
 #endif
-
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

@@ -74,8 +74,7 @@ typedef unsigned int u_int;
 #include <sys/types.h>
 #endif
 #if defined(__NetBSD__) || defined(__OpenBSD__)
-typedef unsigned long u_long;
-#include <sys/types.h>
+#include <sys/param.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -129,14 +128,8 @@ typedef unsigned long u_long;
 
 #define DT_OMP_SIMD(clauses) DT_OMP_PRAGMA(simd clauses)
 #define DT_OMP_DECLARE_SIMD(clauses) DT_OMP_PRAGMA(declare simd clauses)
-// num_threads() overrides any thread count a library set with
-// omp_set_num_threads(), so a loop never runs more threads than the
-// per-thread buffers have slots. The field is read directly because
-// dt_get_num_threads() makes a system call on each loop start with libgomp
-#define DT_OMP_FOR_CAP_THREADS(max_threads, clauses) DT_OMP_PRAGMA(parallel for default(firstprivate) schedule(static) num_threads(MIN((int)(max_threads), darktable.num_openmp_threads)) clauses)
-#define DT_OMP_FOR_SIMD_CAP_THREADS(max_threads, clauses) DT_OMP_PRAGMA(parallel for simd default(firstprivate) schedule(simd:static) num_threads(MIN((int)(max_threads), darktable.num_openmp_threads)) clauses)
-#define DT_OMP_FOR(clauses) DT_OMP_FOR_CAP_THREADS(darktable.num_openmp_threads, clauses)
-#define DT_OMP_FOR_SIMD(clauses) DT_OMP_FOR_SIMD_CAP_THREADS(darktable.num_openmp_threads, clauses)
+#define DT_OMP_FOR(clauses) DT_OMP_PRAGMA(parallel for default(firstprivate) schedule(static) clauses)
+#define DT_OMP_FOR_SIMD(clauses) DT_OMP_PRAGMA(parallel for simd default(firstprivate) schedule(simd:static) clauses)
 
 #ifndef _RELEASE
 #include "common/poison.h"
@@ -147,36 +140,15 @@ typedef unsigned long u_long;
 // for signal debugging symbols
 #include "control/signal.h"
 
-// system headers for the architecture specific helpers below, they must not be
-// included inside extern "C"
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
-
-#if defined(__SSE__)
-#include <xmmintrin.h>
-#else
-#ifdef __cplusplus
-#include <atomic>
-#else
-#include <stdatomic.h>
-#endif
-#endif
-
 G_BEGIN_DECLS
 
 /* Create cloned functions for various CPU SSE generations */
 /* See for instructions https://hannes.hauswedell.net/post/2017/12/09/fmv/ */
 /* TL;DR : use only on SIMD functions containing low-level paralellized/vectorized loops */
-#if __has_attribute(target_clones) \
-    && (((defined(__linux__) || defined(__GNU__)) && defined(__GLIBC__)) \
-        || (!defined(NATIVE_ARCH) \
-            && !defined(_WIN32) \
-            && !defined(__APPLE__) \
-            && !defined(__OpenBSD__)))
+#if __has_attribute(target_clones) && !defined(_WIN32) && !defined(NATIVE_ARCH) && !defined(__APPLE__) && defined(__GLIBC__)
 # if defined(__amd64__) || defined(__amd64) || defined(__x86_64__) || defined(__x86_64)
 #define __DT_CLONE_TARGETS__ __attribute__((target_clones("default", "sse2", "sse3", "sse4.1", "sse4.2", "popcnt", "avx", "avx2", "avx512f", "fma4")))
-# elif defined(__PPC64__) && defined(__GLIBC__)
+# elif defined(__PPC64__)
 /* __PPC64__ is the only macro tested for in is_supported_platform.h, other macros would fail there anyway. */
 #define __DT_CLONE_TARGETS__ __attribute__((target_clones("default","cpu=power9")))
 # else
@@ -205,15 +177,6 @@ typedef int32_t dt_filmid_t;
 
 #define DT_DEVICE_CPU -1
 #define DT_DEVICE_NONE -2
-
-// We have several bitmask opencl start options passed to dt_opencl_init()
-#define DT_OPENCL_OPTION_NONE 0         // default
-#define DT_OPENCL_OPTION_EXCLUDE 1      // --disable-opencl:  disables OpenCL for the session
-// some reserved options, mentioned cli options might not be available depending on build
-#define DT_OPENCL_OPTION_FAST_TILE 2    // --opencl-tiling:   use OpenCL tiling mode (debugging session)
-#define DT_OPENCL_OPTION_SPURIOS 4      // --opencl-spurious: insert random OpenCL errors while processing modules (debugging session)
-#define DT_OPENCL_OPTION_MIGRATE 8      // --opencl-migrate:  enforce cl_mem migration while allocating cl_mem (debugging session)
-#define DT_OPENCL_OPTION_NOFAST_TILE 16 // --opencl-notiling: disable OpenCL fast tiling mode (debugging session)
 
 typedef int32_t dt_mask_id_t;
 #define INVALID_MASKID (-1)
@@ -329,6 +292,14 @@ char *dt_version_major_minor();
 
 #define DT_IMAGE_DBLOCKS 64
 
+// If platform supports hardware-accelerated fused-multiply-add
+// This is not only faster but more accurate because rounding happens at the right place
+#ifdef FP_FAST_FMAF
+  #define DT_FMA(x, y, z) fmaf(x, y, z)
+#else
+  #define DT_FMA(x, y, z) ((x) * (y) + (z))
+#endif
+
 #define DT_TRY_GUI_UPDATE(ret)                                         \
      if(!dt_atomic_incr_int_if_zero(&darktable.gui->reset)) return ret \
 
@@ -410,7 +381,6 @@ typedef enum dt_debug_thread_t
   DT_DEBUG_EXPOSE         = 1 << 26,
   DT_DEBUG_PICKER         = 1 << 27,
   DT_DEBUG_AI             = 1 << 28,
-  DT_DEBUG_HDR_MERGE      = 1 << 29,  // HDR exposure-bracket merge + auto-alignment
   DT_DEBUG_ALL            = 0xffffffff & ~DT_DEBUG_VERBOSE,
   DT_DEBUG_COMMON         = DT_DEBUG_OPENCL | DT_DEBUG_PARAMS | DT_DEBUG_IMAGEIO | DT_DEBUG_PIPE | DT_DEBUG_LUA | DT_DEBUG_AI,
   DT_DEBUG_RESTRICT       = DT_DEBUG_VERBOSE | DT_DEBUG_PERF,
@@ -425,7 +395,6 @@ typedef struct dt_sys_resources_t
 {
   size_t total_memory;
   size_t mipmap_memory;
-  size_t cl_uni_memory;
   int *fractions;   // fractions are calculated as res=input / 1024  * fraction
   int *refresource; // for the debug resource modes we use fixed settings
   int level;
@@ -482,7 +451,6 @@ typedef struct darktable_t
   const struct dt_pwstorage_t *pwstorage;
   struct dt_camctl_t *camctl;
   const struct dt_collection_t *collection;
-  struct dt_collection_navigation_state_t *collection_navigation;
   struct dt_selection_t *selection;
   struct dt_points_t *points;
   struct dt_imageio_t *imageio;
@@ -499,8 +467,6 @@ typedef struct darktable_t
   dt_pthread_mutex_t readFile_mutex;
   dt_pthread_mutex_t metadata_threadsafe;
   char *progname;
-  gboolean restart;     /* relaunch after dt_cleanup */
-  char **restart_argv;  /* NULL-terminated copy of original argv */
   char *datadir;
   char *sharedir;
   char *plugindir;
@@ -515,15 +481,11 @@ typedef struct darktable_t
   char *bench_module;
   dt_lua_state_t lua_state;
   GList *guides;
-  gint64 start_mtime;
+  double start_wtime;
   GList *themes;
   int32_t unmuted_signal_dbg_acts;
   gboolean unmuted_signal_dbg[DT_SIGNAL_COUNT];
   gboolean pipe_cache;
-  gboolean cldiff_stats;
-  // Keep database history for known images rather than replacing it from XMP.
-  // Set by darktable-cli with explicit --library <db>; GUI and CLI use XMP by default.
-  gboolean prefer_library_history;
   int gui_running;		// atomic, access with g_atomic_int_*()
   GTimeZone *utc_tz;
   GDateTime *origin_gdt;
@@ -763,7 +725,9 @@ void dt_capabilities_cleanup();
 
 static inline double dt_get_wtime(void)
 {
-  return(double)(g_get_monotonic_time() - darktable.start_mtime) * 1e-6;
+  struct timeval time;
+  gettimeofday(&time, NULL);
+  return time.tv_sec - 1290608000 + (1.0 / 1000000.0) * time.tv_usec;
 }
 
 static inline double dt_get_debug_wtime(void)
@@ -910,6 +874,20 @@ static inline float *dt_calloc_perthread_float(const size_t n,
 // return a pointer to the indicated thread's private buffer.
 #define dt_get_bythread(buf, padsize, tnum) \
   DT_IS_ALIGNED((buf) + ((padsize) * (tnum)))
+
+// Most code in dt assumes that the compiler is capable of
+// auto-vectorization.  In some cases, this will yield suboptimal code
+// if the compiler in fact does NOT auto-vectorize.  Uncomment the
+// following line for such a compiler.
+
+//#define DT_NO_VECTORIZATION
+
+// For some combinations of compiler and architecture, the compiler
+// may actually emit inferior code if given a hint to vectorize a
+// loop.  Uncomment the following line if such a combination is the
+// compilation target.
+
+//#define DT_NO_SIMD_HINTS
 
 // copy the RGB channels of a pixel; includes the 'alpha' channel as
 // well if faster due to vectorization, but subsequent code should
@@ -1090,107 +1068,6 @@ static inline gboolean dt_check_gimpmode_ok(const char *mode)
 {
   return darktable.gimp.mode ? !darktable.gimp.error && strcmp(darktable.gimp.mode, mode) == 0 : FALSE;
 }
-
-// ---------------------------------------------------------------------------
-// The only remaining architecture specific (SSE / NEON) code lives here, all
-// other code must be plain C relying on the compiler's auto-vectorization.
-// These can't be expressed in portable C because the compiler never
-// generates them on its own:
-//  - non-temporal stores (copy_pixel_nontemporal) and the matching fence
-//  - flush-to-zero mode for denormals
-//  - cache prefetch hints
-// Everything falls back to a plain implementation on other platforms.
-// ---------------------------------------------------------------------------
-// copy the RGB channels of a pixel using nontemporal stores if
-// possible; includes the 'alpha' channel as well if faster due to
-// vectorization, but subsequent code should ignore the value of the
-// alpha unless explicitly set afterwards (since it might not have
-// been copied).  NOTE: nontemporal stores will actually be *slower*
-// if we immediately access the pixel again.  This function should
-// only be used when processing an entire image before doing anything
-// else with the destination buffer.
-static inline void copy_pixel_nontemporal(float *const __restrict__ out,
-                                          const float *const __restrict__ in)
-{
-#if defined(__SSE__)
-  _mm_stream_ps(out, *((__m128*)in));
-#elif defined(__aarch64__)
-  vst1q_f32(out, *((float32x4_t *)in));
-#elif (__clang__+0 > 7) && (__clang__+0 < 10)
-  for_each_channel(k,aligned(in,out:16)) __builtin_nontemporal_store(in[k],out[k]);
-#else
-  for_each_channel(k,aligned(in,out:16) dt_omp_nontemporal(out)) out[k] = in[k];
-#endif
-}
-
-// after writing data using copy_pixel_nontemporal, it is necessary to
-// ensure that the writes have completed before attempting reads from
-// a different core.  This function produces the required memory
-// fence to ensure proper visibility
-static inline void dt_sfence()
-{
-#if defined(__SSE__)
-  _mm_sfence();
-#else
-  // the following generates an MFENCE instruction on x86/x64.  We
-  // only really need SFENCE, which is less expensive, but none of the
-  // other memory orders generate *any* fence instructions on x64.
-#ifdef __cplusplus
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-#else
-  atomic_thread_fence(memory_order_seq_cst);
-#endif
-#endif
-}
-
-// if the copy_pixel_nontemporal() writes were inside an OpenMP
-// parallel loop, the OpenMP parallelization will have performed a
-// memory fence before resuming single-threaded operation, so a
-// dt_sfence would be superfluous.  But if compiled without OpenMP
-// parallelization, we should play it safe and emit a memory fence.
-// This function should be used right after a parallelized for loop,
-// where it will produce a barrier only if needed.
-#ifdef _OPENMP
-#define dt_omploop_sfence()
-#else
-#define dt_omploop_sfence() dt_sfence()
-#endif
-
-#ifdef __SSE2__
-static inline unsigned int dt_mm_enable_flush_zero()
-{
-  // flush denormals to zero for masking to avoid performance penalty
-  // if there are a lot of zero values in the mask
-  const unsigned int oldMode = _MM_GET_FLUSH_ZERO_MODE();
-  _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
-  return oldMode;
-}
-
-static inline void dt_mm_restore_flush_zero(const unsigned int mode)
-{
-  _MM_SET_FLUSH_ZERO_MODE(mode);
-}
-
-#define DT_PREFETCH(addr) _mm_prefetch(addr, _MM_HINT_T2)
-#define PREFETCH_NTA(addr) _mm_prefetch(addr, _MM_HINT_NTA)
-#define DT_PREFETCH_T0(addr) _mm_prefetch(addr, _MM_HINT_T0)
-
-#else // no SSE2
-
-#define dt_mm_enable_flush_zero() 0
-#define dt_mm_restore_flush_zero(mode) (void)mode;
-
-#if defined(__GNUC__)
-#define DT_PREFETCH(addr) __builtin_prefetch(addr,1,1)
-#define PREFETCH_NTA(addr) __builtin_prefetch(addr,1,0)
-#define DT_PREFETCH_T0(addr) __builtin_prefetch(addr,1,3)
-#else
-#define DT_PREFETCH(addr)
-#define PREFETCH_NTA(addr)
-#define DT_PREFETCH_T0(addr)
-#endif
-
-#endif /* __SSE2__ */
 
 G_END_DECLS
 

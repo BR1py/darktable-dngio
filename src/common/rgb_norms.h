@@ -1,6 +1,6 @@
 /*
  *    This file is part of darktable,
- *    Copyright (C) 2019-2026 darktable developers.
+ *    Copyright (C) 2019-2023 darktable developers.
  *
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
@@ -18,7 +18,6 @@
 
 #include "common/iop_profile.h"
 #include "common/dttypes.h"
-#include "common/math.h"
 
  typedef enum dt_iop_rgb_norms_t
  {
@@ -50,11 +49,11 @@ static inline float dt_rgb_norm(const float *in, const int norm, const dt_iop_or
   }
   else if (norm == DT_RGB_NORM_AVERAGE)
   {
-    return mean3f(in);
+    return (in[0] + in[1] + in[2]) / 3.0f;
   }
   else if (norm == DT_RGB_NORM_SUM)
   {
-    return sum3f(in);
+    return in[0] + in[1] + in[2];
   }
   else if (norm == DT_RGB_NORM_NORM)
   {
@@ -66,10 +65,9 @@ static inline float dt_rgb_norm(const float *in, const int norm, const dt_iop_or
     R = in[0] * in[0];
     G = in[1] * in[1];
     B = in[2] * in[2];
-    const float sum = R + G + B;
-    return sum != 0.0f ? (in[0] * R + in[1] * G + in[2] * B) / sum : 0.0f;
+    return (in[0] * R + in[1] * G + in[2] * B) / (R + G + B);
   }
-  else return mean3f(in);
+  else return (in[0] + in[1] + in[2]) / 3.0f;
 }
 
 // clang-format off

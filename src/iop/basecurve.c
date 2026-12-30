@@ -16,8 +16,6 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-#include "common/gdk_event_utils.h"
-
 #include "bauhaus/bauhaus.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/debug.h"
@@ -39,6 +37,7 @@
 #include "iop/iop_api.h"
 
 #include <regex.h>
+#include <assert.h>
 #include <gtk/gtk.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -341,6 +340,7 @@ typedef struct dt_iop_basecurve_data_t
 typedef struct dt_iop_basecurve_global_data_t
 {
   int kernel_basecurve_lut;
+  int kernel_basecurve_zero;
   int kernel_basecurve_legacy_lut;
   int kernel_basecurve_compute_features;
   int kernel_basecurve_blur_h;
@@ -712,7 +712,6 @@ int process_cl_fusion(dt_iop_module_t *self,
   // allocate buffers for wavelet transform and blending
   for(int k = 0, step = 1, w = width, h = height; k < num_levels; k++)
   {
-    const size_t area[2] = { w, h };
     // coarsest step is some % of image width.
     dev_col[k] = dt_opencl_alloc_device(devid, w, h, sizeof(float) * 4);
     if(dev_col[k] == NULL) goto error;
@@ -720,7 +719,8 @@ int process_cl_fusion(dt_iop_module_t *self,
     dev_comb[k] = dt_opencl_alloc_device(devid, w, h, sizeof(float) * 4);
     if(dev_comb[k] == NULL) goto error;
 
-    err = dt_opencl_fill_image(devid, dev_comb[k], CLIMG_ORIGIN, area, 0.0f);
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_zero, w, h,
+      CLARG(dev_comb[k]), CLARG(w), CLARG(h));
     if(err != CL_SUCCESS) goto error;
 
     w = (w - 1) / 2 + 1;
@@ -906,7 +906,7 @@ int process_cl_lut(dt_iop_module_t *self,
 
   cl_mem dev_profile_info = NULL;
   cl_mem dev_profile_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl = NULL;
+  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl;
   cl_float *profile_lut_cl = NULL;
 
   const int use_work_profile = (work_profile == NULL) ? 0 : 1;
@@ -1395,12 +1395,6 @@ void process(dt_iop_module_t *self,
     process_lut(self, piece, ivoid, ovoid, roi_in, roi_out);
 }
 
-static inline int _basecurve_nodes(const int nodes)
-{
-  // stored counts index the fixed node arrays, and the last node at nodes - 1
-  return CLAMP(nodes, 1, MAXNODES);
-}
-
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
                    dt_dev_pixelpipe_t *pipe,
@@ -1423,7 +1417,7 @@ void commit_params(dt_iop_module_t *self,
     d->curve = dt_draw_curve_new(0.0, 1.0, p->basecurve_type[ch]);
     d->basecurve_nodes = p->basecurve_nodes[ch];
     d->basecurve_type = p->basecurve_type[ch];
-    for(int k = 0; k < _basecurve_nodes(p->basecurve_nodes[ch]); k++)
+    for(int k = 0; k < p->basecurve_nodes[ch]; k++)
     {
       // printf("p->basecurve[%i][%i].x = %f;\n", ch, k, p->basecurve[ch][k].x);
       // printf("p->basecurve[%i][%i].y = %f;\n", ch, k, p->basecurve[ch][k].y);
@@ -1432,13 +1426,13 @@ void commit_params(dt_iop_module_t *self,
   }
   else
   {
-    for(int k = 0; k < _basecurve_nodes(p->basecurve_nodes[ch]); k++)
+    for(int k = 0; k < p->basecurve_nodes[ch]; k++)
       dt_draw_curve_set_point(d->curve, k, p->basecurve[ch][k].x, p->basecurve[ch][k].y);
   }
   dt_draw_curve_calc_values(d->curve, 0.0f, 1.0f, 0x10000, NULL, d->table);
 
   // now the extrapolation stuff:
-  const float xm = p->basecurve[0][_basecurve_nodes(p->basecurve_nodes[0]) - 1].x;
+  const float xm = p->basecurve[0][p->basecurve_nodes[0] - 1].x;
   const float x[4] = { 0.7f * xm, 0.8f * xm, 0.9f * xm, 1.0f * xm };
   const float y[4] = { d->table[CLAMP((int)(x[0] * 0x10000ul), 0, 0xffff)],
                        d->table[CLAMP((int)(x[1] * 0x10000ul), 0, 0xffff)],
@@ -1472,9 +1466,6 @@ void gui_update(dt_iop_module_t *self)
   dt_iop_basecurve_params_t *p = self->params;
   dt_iop_basecurve_gui_data_t *g = self->gui_data;
 
-  // every GUI handler uses the stored count of curve 0, and adding a node writes through it
-  p->basecurve_nodes[0] = _basecurve_nodes(p->basecurve_nodes[0]);
-
   gtk_widget_set_visible(g->exposure_step, p->exposure_fusion != 0);
   gtk_widget_set_visible(g->exposure_bias, p->exposure_fusion != 0);
 
@@ -1503,6 +1494,7 @@ void init_global(dt_iop_module_so_t *self)
   dt_iop_basecurve_global_data_t *gd = malloc(sizeof(dt_iop_basecurve_global_data_t));
   self->data = gd;
   gd->kernel_basecurve_lut = dt_opencl_create_kernel(program, "basecurve_lut");
+  gd->kernel_basecurve_zero = dt_opencl_create_kernel(program, "basecurve_zero");
   gd->kernel_basecurve_legacy_lut = dt_opencl_create_kernel(program, "basecurve_legacy_lut");
   gd->kernel_basecurve_compute_features = dt_opencl_create_kernel(program, "basecurve_compute_features");
   gd->kernel_basecurve_blur_h = dt_opencl_create_kernel(program, "basecurve_blur_h");
@@ -1522,6 +1514,7 @@ void cleanup_global(dt_iop_module_so_t *self)
 {
   dt_iop_basecurve_global_data_t *gd = self->data;
   dt_opencl_free_kernel(gd->kernel_basecurve_lut);
+  dt_opencl_free_kernel(gd->kernel_basecurve_zero);
   dt_opencl_free_kernel(gd->kernel_basecurve_legacy_lut);
   dt_opencl_free_kernel(gd->kernel_basecurve_compute_features);
   dt_opencl_free_kernel(gd->kernel_basecurve_blur_h);
@@ -1539,13 +1532,15 @@ void cleanup_global(dt_iop_module_so_t *self)
   self->data = NULL;
 }
 
-static void dt_iop_basecurve_leave_notify(GtkEventControllerMotion *controller,
-                                                 dt_iop_module_t *self)
+static gboolean dt_iop_basecurve_leave_notify(GtkWidget *widget,
+                                              GdkEventCrossing *event,
+                                              dt_iop_module_t *self)
 {
   dt_iop_basecurve_gui_data_t *g = self->gui_data;
-  if(!(dt_key_modifier_state() & GDK_BUTTON1_MASK))
+  if(!(event->state & GDK_BUTTON1_MASK))
     g->selected = -1;
-  gtk_widget_queue_draw(dt_gui_get_widget(controller));
+  gtk_widget_queue_draw(widget);
+  return FALSE;
 }
 
 static float to_log(const float x, const float base)
@@ -1629,7 +1624,7 @@ static gboolean dt_iop_basecurve_draw(GtkWidget *widget, cairo_t *crf, dt_iop_mo
     // draw information about current selected node
     PangoLayout *layout;
     PangoRectangle ink;
-    PangoFontDescription *desc = dt_gui_get_font();
+    PangoFontDescription *desc = pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
     pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
     pango_font_description_set_absolute_size(desc, PANGO_SCALE);
     layout = pango_cairo_create_layout(cr);
@@ -1782,12 +1777,10 @@ static gboolean _move_point_internal(dt_iop_module_t *self,
                                      float dy,
                                      const guint state);
 
-static void dt_iop_basecurve_motion_notify(GtkEventControllerMotion *controller,
-                                                  gdouble x,
-                                                  gdouble y,
-                                                  dt_iop_module_t *self)
+static gboolean dt_iop_basecurve_motion_notify(GtkWidget *widget,
+                                               GdkEventMotion *event,
+                                               dt_iop_module_t *self)
 {
-  GtkWidget *widget = dt_gui_get_widget(controller);
   dt_iop_basecurve_gui_data_t *g = self->gui_data;
   dt_iop_basecurve_params_t *p = self->params;
   int ch = 0;
@@ -1800,14 +1793,14 @@ static void dt_iop_basecurve_motion_notify(GtkEventControllerMotion *controller,
   int height = allocation.height - 2 * inset, width = allocation.width - 2 * inset;
   const double old_m_x = g->mouse_x;
   const double old_m_y = g->mouse_y;
-  g->mouse_x = x - inset;
-  g->mouse_y = y - inset;
+  g->mouse_x = event->x - inset;
+  g->mouse_y = event->y - inset;
 
   const float mx = CLAMP(g->mouse_x, 0, width) / (float)width;
   const float my = 1.0f - CLAMP(g->mouse_y, 0, height) / (float)height;
   const float linx = to_lin(mx, g->loglogscale), liny = to_lin(my, g->loglogscale);
 
-  if(dt_key_modifier_state() & GDK_BUTTON1_MASK)
+  if(event->state & GDK_BUTTON1_MASK)
   {
     // got a vertex selected:
     if(g->selected >= 0)
@@ -1821,7 +1814,7 @@ static void dt_iop_basecurve_motion_notify(GtkEventControllerMotion *controller,
       const float dy = to_lin(1 - g->mouse_y / height - translate_mouse_y, g->loglogscale)
                        - to_lin(1 - old_m_y / height - translate_mouse_y, g->loglogscale);
 
-      _move_point_internal(self, widget, dx, dy, dt_key_modifier_state());
+      return _move_point_internal(self, widget, dx, dy, event->state);
     }
     else if(nodes < MAXNODES && g->selected >= -1)
     {
@@ -1851,15 +1844,13 @@ static void dt_iop_basecurve_motion_notify(GtkEventControllerMotion *controller,
   }
   if(g->selected >= 0) gtk_widget_grab_focus(widget);
   gtk_widget_queue_draw(widget);
+  return TRUE;
 }
 
-static void dt_iop_basecurve_button_press(GtkGestureSingle *gesture,
-                                                 gint n_press,
-                                                 gdouble x,
-                                                 gdouble y,
-                                                 dt_iop_module_t *self)
+static gboolean dt_iop_basecurve_button_press(GtkWidget *widget,
+                                              GdkEventButton *event,
+                                              dt_iop_module_t *self)
 {
-  GtkWidget *widget = dt_gui_get_widget(gesture);
   dt_iop_basecurve_params_t *p = self->params;
   const dt_iop_basecurve_params_t *const d = self->default_params;
   dt_iop_basecurve_gui_data_t *g = self->gui_data;
@@ -1868,9 +1859,9 @@ static void dt_iop_basecurve_button_press(GtkGestureSingle *gesture,
   int nodes = p->basecurve_nodes[ch];
   dt_iop_basecurve_node_t *basecurve = p->basecurve[ch];
 
-  if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_PRIMARY)
+  if(event->button == GDK_BUTTON_PRIMARY)
   {
-    if(dt_modifier_is(dt_key_modifier_state(), GDK_CONTROL_MASK)
+    if(event->type == GDK_BUTTON_PRESS && dt_modifier_is(event->state, GDK_CONTROL_MASK)
       && nodes < MAXNODES && g->selected == -1)
     {
       // if we are not on a node -> add a new node at the current x of the pointer and y of the curve at that x
@@ -1878,8 +1869,8 @@ static void dt_iop_basecurve_button_press(GtkGestureSingle *gesture,
       GtkAllocation allocation;
       gtk_widget_get_allocation(widget, &allocation);
       int width = allocation.width - 2 * inset;
-      g->mouse_x = x - inset;
-      g->mouse_y = y - inset;
+      g->mouse_x = event->x - inset;
+      g->mouse_y = event->y - inset;
 
       const float mx = CLAMP(g->mouse_x, 0, width) / (float)width;
       const float linx = to_lin(mx, g->loglogscale);
@@ -1906,12 +1897,12 @@ static void dt_iop_basecurve_button_press(GtkGestureSingle *gesture,
            (selected < nodes && basecurve[selected].x - linx <= 0.025)))
       {
         // evaluate the curve at the current x position
-        const float curve_y = dt_draw_curve_calc_value(g->minmax_curve, linx);
+        const float y = dt_draw_curve_calc_value(g->minmax_curve, linx);
 
-        if(curve_y >= 0.0 && curve_y <= 1.0) // never add something outside the viewport, you couldn't change it afterwards
+        if(y >= 0.0 && y <= 1.0) // never add something outside the viewport, you couldn't change it afterwards
         {
           // create a new node
-          selected = _add_node(basecurve, &p->basecurve_nodes[ch], linx, curve_y);
+          selected = _add_node(basecurve, &p->basecurve_nodes[ch], linx, y);
 
           // maybe set the new one as being selected
           float min = .04f;
@@ -1919,7 +1910,7 @@ static void dt_iop_basecurve_button_press(GtkGestureSingle *gesture,
           for(int k = 0; k < nodes; k++)
           {
             float other_y = to_log(basecurve[k].y, g->loglogscale);
-            float dist = (curve_y - other_y) * (curve_y - other_y);
+            float dist = (y - other_y) * (y - other_y);
             if(dist < min) g->selected = selected;
           }
 
@@ -1927,8 +1918,9 @@ static void dt_iop_basecurve_button_press(GtkGestureSingle *gesture,
           gtk_widget_queue_draw(GTK_WIDGET(g->area));
         }
       }
+      return TRUE;
     }
-    else if(n_press >= 2)
+    else if(event->type == GDK_2BUTTON_PRESS)
     {
       // reset current curve
       p->basecurve_nodes[ch] = d->basecurve_nodes[ch];
@@ -1941,21 +1933,18 @@ static void dt_iop_basecurve_button_press(GtkGestureSingle *gesture,
       g->selected = -2; // avoid motion notify re-inserting immediately.
       dt_dev_add_history_item_target(darktable.develop, self, TRUE, widget);
       gtk_widget_queue_draw(GTK_WIDGET(g->area));
+      return TRUE;
     }
   }
-  else if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_SECONDARY && g->selected >= 0)
+  else if(event->button == GDK_BUTTON_SECONDARY && g->selected >= 0)
   {
-    // consume the event so it does not bubble to the module body's
-    // right-click handler (which opens the presets menu)
-    dt_gui_claim(gesture);
-
     if(g->selected == 0 || g->selected == nodes - 1)
     {
       float reset_value = g->selected == 0 ? 0 : 1;
       basecurve[g->selected].y = basecurve[g->selected].x = reset_value;
       gtk_widget_queue_draw(GTK_WIDGET(g->area));
       dt_dev_add_history_item_target(darktable.develop, self, TRUE, widget);
-      return; // an endpoint reset must not fall through into node removal
+      return TRUE;
     }
 
     for(int k = g->selected; k < nodes - 1; k++)
@@ -1968,7 +1957,9 @@ static void dt_iop_basecurve_button_press(GtkGestureSingle *gesture,
     p->basecurve_nodes[ch]--;
     gtk_widget_queue_draw(GTK_WIDGET(g->area));
     dt_dev_add_history_item_target(darktable.develop, self, TRUE, widget);
+    return TRUE;
   }
+  return FALSE;
 }
 
 static gboolean _move_point_internal(dt_iop_module_t *self,
@@ -1999,49 +1990,50 @@ static gboolean _move_point_internal(dt_iop_module_t *self,
 
 #define BASECURVE_DEFAULT_STEP (0.001f)
 
-static void _scrolled(GtkEventControllerScroll *controller, gdouble dx, gdouble dy, dt_iop_module_t *self)
+static gboolean _scrolled(GtkWidget *widget, GdkEventScroll *event, dt_iop_module_t *self)
 {
   dt_iop_basecurve_gui_data_t *g = self->gui_data;
-  GtkWidget *widget = dt_gui_get_widget(controller);
 
-  if(g->selected < 0) return;
+  if(dt_gui_ignore_scroll(event)) return FALSE;
 
-  if(dy != 0.0)
+  if(g->selected < 0) return TRUE;
+
+  gdouble delta_y;
+  if(dt_gui_get_scroll_delta(event, &delta_y))
   {
-    dy *= -BASECURVE_DEFAULT_STEP;
-    _move_point_internal(self, widget, 0.0, dy, dt_key_modifier_state());
+    delta_y *= -BASECURVE_DEFAULT_STEP;
+    return _move_point_internal(self, widget, 0.0, delta_y, event->state);
   }
+
+  return TRUE;
 }
 
-static gboolean dt_iop_basecurve_key_press(GtkEventControllerKey *controller,
-                                                guint keyval,
-                                                guint keycode,
-                                                GdkModifierType state,
-                                                dt_iop_module_t *self)
+static gboolean dt_iop_basecurve_key_press(GtkWidget *widget,
+                                           GdkEventKey *event,
+                                           dt_iop_module_t *self)
 {
-  GtkWidget *widget = dt_gui_get_widget(controller);
   dt_iop_basecurve_gui_data_t *g = self->gui_data;
 
   if(g->selected < 0) return TRUE;
 
   int handled = 0;
   float dx = 0.0f, dy = 0.0f;
-  if(keyval == GDK_KEY_Up || keyval == GDK_KEY_KP_Up)
+  if(event->keyval == GDK_KEY_Up || event->keyval == GDK_KEY_KP_Up)
   {
     handled = 1;
     dy = BASECURVE_DEFAULT_STEP;
   }
-  else if(keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down)
+  else if(event->keyval == GDK_KEY_Down || event->keyval == GDK_KEY_KP_Down)
   {
     handled = 1;
     dy = -BASECURVE_DEFAULT_STEP;
   }
-  else if(keyval == GDK_KEY_Right || keyval == GDK_KEY_KP_Right)
+  else if(event->keyval == GDK_KEY_Right || event->keyval == GDK_KEY_KP_Right)
   {
     handled = 1;
     dx = BASECURVE_DEFAULT_STEP;
   }
-  else if(keyval == GDK_KEY_Left || keyval == GDK_KEY_KP_Left)
+  else if(event->keyval == GDK_KEY_Left || event->keyval == GDK_KEY_KP_Left)
   {
     handled = 1;
     dx = -BASECURVE_DEFAULT_STEP;
@@ -2049,7 +2041,7 @@ static gboolean dt_iop_basecurve_key_press(GtkEventControllerKey *controller,
 
   if(!handled) return FALSE;
 
-  return _move_point_internal(self, widget, dx, dy, state);
+  return _move_point_internal(self, widget, dx, dy, event->state);
 }
 
 #undef BASECURVE_DEFAULT_STEP
@@ -2134,19 +2126,16 @@ void gui_init(dt_iop_module_t *self)
   g_signal_connect(G_OBJECT(g->logbase), "value-changed", G_CALLBACK(logbase_callback), self);
   dt_gui_box_add(self->widget, g->logbase);
 
+  gtk_widget_add_events(GTK_WIDGET(g->area), GDK_POINTER_MOTION_MASK | darktable.gui->scroll_mask
+                                           | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
+                                           | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
   gtk_widget_set_can_focus(GTK_WIDGET(g->area), TRUE);
   g_signal_connect(G_OBJECT(g->area), "draw", G_CALLBACK(dt_iop_basecurve_draw), self);
-  gtk_widget_add_events(GTK_WIDGET(g->area),
-                        GDK_POINTER_MOTION_MASK | GDK_BUTTON_PRESS_MASK
-                        | GDK_BUTTON_RELEASE_MASK
-                        | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK
-                        | darktable.gui->scroll_mask);
-  dt_gui_connect_click(g->area, dt_iop_basecurve_button_press, NULL, self);
-  dt_gui_connect_motion(g->area, dt_iop_basecurve_motion_notify, NULL, dt_iop_basecurve_leave_notify, self);
-  dt_gui_connect_scroll(g->area, GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES
-                                   | GTK_EVENT_CONTROLLER_SCROLL_DISCRETE,
-                        _scrolled, self);
-  dt_gui_connect_key(g->area, dt_iop_basecurve_key_press, self);
+  g_signal_connect(G_OBJECT(g->area), "button-press-event", G_CALLBACK(dt_iop_basecurve_button_press), self);
+  g_signal_connect(G_OBJECT(g->area), "motion-notify-event", G_CALLBACK(dt_iop_basecurve_motion_notify), self);
+  g_signal_connect(G_OBJECT(g->area), "leave-notify-event", G_CALLBACK(dt_iop_basecurve_leave_notify), self);
+  g_signal_connect(G_OBJECT(g->area), "scroll-event", G_CALLBACK(_scrolled), self);
+  g_signal_connect(G_OBJECT(g->area), "key-press-event", G_CALLBACK(dt_iop_basecurve_key_press), self);
 }
 
 void gui_cleanup(dt_iop_module_t *self)

@@ -362,29 +362,6 @@ size_t dt_strlcpy_to_fixed(char *dest, const char *src, const size_t dest_size)
   return g_strlcpy(dest, src, dest_size);
 }
 
-void dt_strlcpy_fixed_to_fixed(char *dest,
-                               const size_t dest_size,
-                               const char *src,
-                               const size_t src_size)
-{
-  memset(dest, 0, dest_size);
-  if(dest_size == 0) return;
-  const char *const end = memchr(src, '\0', src_size);
-  const size_t len = end ? (size_t)(end - src) : src_size;
-  memcpy(dest, src, MIN(len, dest_size - 1));
-}
-
-gboolean dt_util_blob_has_fixed_string(const void *blob,
-                                       const size_t blob_size,
-                                       const size_t field_offset,
-                                       const size_t field_size)
-{
-  // compare by subtraction: field_offset + field_size can wrap around
-  if(!blob || field_size > blob_size || field_offset > blob_size - field_size)
-    return FALSE;
-  return memchr((const char *)blob + field_offset, '\0', field_size) != NULL;
-}
-
 
 gboolean dt_util_test_image_file(const char *filename)
 {
@@ -1173,28 +1150,6 @@ char *dt_filename_change_extension(const char *filename,
   return output;
 }
 
-// case-insensitive on purpose: g_str_has_suffix() would not match
-// IMG_1234.JPG for ext "jpg", and the export would append a second ".jpg"
-gboolean dt_util_strcase_ends_with_extension(const char *filename,
-                                             const char *ext)
-{
-  if(!filename || !ext) return FALSE;
-  const size_t fn_len = strlen(filename);
-  const size_t ext_len = strlen(ext);
-  return fn_len > ext_len + 1
-    && filename[fn_len - ext_len - 1] == '.'
-    && !g_ascii_strcasecmp(filename + fn_len - ext_len, ext);
-}
-
-size_t dt_util_strcase_extension_offset(const char *filename,
-                                        const char *ext)
-{
-  const size_t fn_len = strlen(filename);
-  return dt_util_strcase_ends_with_extension(filename, ext)
-    ? fn_len - strlen(ext) - 1
-    : fn_len;
-}
-
 GList *dt_read_file_pattern(const char *dir_path,
                             const char *pattern_str)
 {
@@ -1241,19 +1196,10 @@ gchar *dt_str_replace(const char *string,
   return res;
 }
 
-gchar *dt_str_unmnemonic(const char *string)
-{
-  gchar **parts = g_strsplit(string, "_", -1);
-  gchar *res = g_strjoinv("__", parts);
-  g_strfreev(parts);
-  return res;
-}
-
-
 gboolean dt_str_commasubstring(const char *list,
                                const char *search)
 {
-  if(list == NULL || search == NULL)
+  if(search == NULL)
     return FALSE;
 
   gchar *nlist = g_strdup(list);
@@ -1278,8 +1224,7 @@ gboolean dt_is_scene_referred(void)
 {
   return dt_conf_is_equal("plugins/darkroom/workflow", "scene-referred (filmic)")
     || dt_conf_is_equal("plugins/darkroom/workflow", "scene-referred (sigmoid)")
-    || dt_conf_is_equal("plugins/darkroom/workflow", "scene-referred (AgX)")
-    || dt_conf_is_equal("plugins/darkroom/workflow", "scene-referred (spektrafilm)");
+    || dt_conf_is_equal("plugins/darkroom/workflow", "scene-referred (AgX)");
 }
 
 gboolean dt_is_display_referred(void)

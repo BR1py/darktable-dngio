@@ -77,7 +77,7 @@ static inline float4 gaussian_noise_simd(const float4 mu, const float4 sigma, ui
   // flip needs to be flipped every next iteration
   // reference : https://en.wikipedia.org/wiki/Box%E2%80%93Muller_transform
 
-  float4 u1 = 0.f, u2 = 0.f;
+  float4 u1, u2;
 
   u1.x = xoshiro128plus(state);
   u1.y = xoshiro128plus(state);
@@ -93,8 +93,8 @@ static inline float4 gaussian_noise_simd(const float4 mu, const float4 sigma, ui
   const float4 flip_comp = { 0.0f, 1.0f, 0.0f, 0.0f };
 
   // flip is a 4×1 boolean mask
-  const float4 noise = flip * dtcl_sqrt(-2.0f * dtcl_log(u1)) * cos(DT_2PI_F * u2) +
-                       flip_comp * dtcl_sqrt(-2.0f * dtcl_log(u1)) * sin(DT_2PI_F * u2);
+  const float4 noise = flip * dtcl_sqrt(-2.0f * dtcl_log(u1)) * dtcl_cos(DT_2PI_F * u2) +
+                       flip_comp * dtcl_sqrt(-2.0f * dtcl_log(u1)) * dtcl_sin(DT_2PI_F * u2);
   return noise * sigma + mu;
 }
 
@@ -102,7 +102,7 @@ static inline float4 gaussian_noise_simd(const float4 mu, const float4 sigma, ui
 static inline float4 poisson_noise_simd(const float4 mu, const float4 sigma, uint state[4])
 {
   // create poissonian noise - It's just gaussian noise with Anscombe transform applied
-  float4 u1 = 0.f, u2 = 0.f;
+  float4 u1, u2;
 
   // we need to generate the random numbers in this order to match CPU path.
   u1.x = xoshiro128plus(state);
@@ -118,8 +118,8 @@ static inline float4 poisson_noise_simd(const float4 mu, const float4 sigma, uin
   const float4 flip_comp = { 0.0f, 1.0f, 0.0f, 0.0f };
 
   // flip is a 4×1 boolean mask
-  const float4 noise = flip * dtcl_sqrt(-2.0f * dtcl_log(u1)) * cos(DT_2PI_F * u2) +
-                       flip_comp * dtcl_sqrt(-2.0f * dtcl_log(u1)) * sin(DT_2PI_F * u2);
+  const float4 noise = flip * dtcl_sqrt(-2.0f * dtcl_log(u1)) * dtcl_cos(DT_2PI_F * u2) +
+                       flip_comp * dtcl_sqrt(-2.0f * dtcl_log(u1)) * dtcl_sin(DT_2PI_F * u2);
 
   // now we have gaussian noise, then apply Anscombe transform to get poissonian one
   const float4 r = noise * sigma + 2.0f * dtcl_sqrt(fmax(mu + (3.f / 8.f), 0.0f));

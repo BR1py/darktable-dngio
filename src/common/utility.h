@@ -67,20 +67,6 @@ size_t dt_utf8_strlcpy(char *dest,
 /** g_strlcpy variant that zero-fills the destination first, useful e.g.
     to keep hash stable for IOP params filename fields */
 size_t dt_strlcpy_to_fixed(char *dest, const char *src, const size_t dest_size);
-/** dt_strlcpy_to_fixed variant for a source that is itself a fixed-size array,
-    such as a field of stored IOP params: reads at most src_size bytes, since
-    params from sidecars or the database need not NUL-terminate the field */
-void dt_strlcpy_fixed_to_fixed(char *dest,
-                               const size_t dest_size,
-                               const char *src,
-                               const size_t src_size);
-/** returns TRUE if a fixed-size char field of a stored params blob can be
-    read as a string: the blob is non-NULL, the field at field_offset lies
-    entirely within blob_size, and a NUL occurs within field_size bytes */
-gboolean dt_util_blob_has_fixed_string(const void *blob,
-                                       const size_t blob_size,
-                                       const size_t field_offset,
-                                       const size_t field_size);
 /** returns true if a file is regular, has read access and a filesize > 0 */
 gboolean dt_util_test_image_file(const char *filename);
 /** returns true if the path represents a directory with write access */
@@ -182,14 +168,6 @@ char *dt_copy_filename_extension(const char *filename1,
 char *dt_filename_change_extension(const char *filename,
                                    const char *ext);
 
-// true if filename ends with ".ext" (case-insensitive)
-gboolean dt_util_strcase_ends_with_extension(const char *filename,
-                                             const char *ext);
-
-// index of ".ext" if present (any case), otherwise strlen(filename)
-size_t dt_util_strcase_extension_offset(const char *filename,
-                                        const char *ext);
-
 //  returns a list of filenames read from dir_path and matching pattern_str
 GList *dt_read_file_pattern(const char *dir_path, const char *pattern_str);
 
@@ -197,9 +175,6 @@ GList *dt_read_file_pattern(const char *dir_path, const char *pattern_str);
 gchar *dt_str_replace(const char *string,
                       const char *search,
                       const char *replace);
-
-// underscores '_' in strings needs to be doubled to not use mnemonics
-gchar *dt_str_unmnemonic(const char *string);
 
 // returns true if current settings is scene-referred
 gboolean dt_is_scene_referred(void);

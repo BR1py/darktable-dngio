@@ -246,6 +246,10 @@ typedef struct dt_view_manager_t
     sqlite3_stmt *delete_from_selected;
     /* insert into selected_images values (?1) */
     sqlite3_stmt *make_selected;
+    /* select color from color_labels where imgid=?1 */
+    sqlite3_stmt *get_color;
+    /* select images in group from images where imgid=?1 (also bind to ?2) */
+    sqlite3_stmt *get_grouped;
   } statements;
 
   struct
@@ -664,14 +668,20 @@ void dt_view_paint_pixbuf(cairo_t *cr,
                           const size_t processed_height,
                           const dt_window_t window);
 
-/** paint port's view of frame, a render other than port's pipe's (a
- * snapshot, a duplicate's preview); NULL paints the frame of port's pipe */
+cairo_surface_t *dt_view_create_surface(uint8_t *buffer,
+                                        const size_t processed_width,
+                                        const size_t processed_height);
+
 void dt_view_paint_surface(cairo_t *cr,
                            const size_t width,
                            const size_t height,
                            dt_dev_viewport_t *port,
                            const dt_window_t window,
-                           struct dt_frame_t *frame);
+                           uint8_t *buf,
+                           float buf_scale,
+                           int buf_width,
+                           int buf_height,
+                           dt_dev_zoom_pos_t buf_zoom_pos);
 
 typedef dt_hash_t dt_view_context_t;
 

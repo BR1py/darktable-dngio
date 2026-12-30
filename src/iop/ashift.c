@@ -15,7 +15,6 @@
   You should have received a copy of the GNU General Public License
   along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
-#include "common/gdk_event_utils.h"
 
 #include "bauhaus/bauhaus.h"
 #include "common/bilateral.h"
@@ -651,16 +650,6 @@ int legacy_params(dt_iop_module_t *self,
 
 // normalized product of two 3x1 vectors
 // dst needs to be different from v1 and v2
-// same accumulation order and fma as the ashift OpenCL kernels, so both sides round identically
-static inline void _mat3mulv_fma(float *dst, const float *const mat, const float *const v)
-{
-  for(int i = 0; i < 3; i++)
-  {
-    dst[i] = 0.0f;
-    for(int j = 0; j < 3; j++) dst[i] = fmaf(mat[3 * i + j], v[j], dst[i]);
-  }
-}
-
 static inline void vec3prodn(float *dst, const float *const v1, const float *const v2)
 {
   const float l1 = v1[1] * v2[2] - v1[2] * v2[1];
@@ -720,11 +709,6 @@ static inline int vec3isnull(const float *const v)
   return (fabsf(v[0]) < eps && fabsf(v[1]) < eps && fabsf(v[2]) < eps);
 }
 
-static inline gboolean _is_portrait(dt_dev_pixelpipe_iop_t *piece)
-{
-  return piece->pipe->final_width < piece->pipe->final_height;
-}
-
 static inline void _shadow_crop_box(const dt_iop_ashift_params_t *p,
                                     dt_iop_ashift_gui_data_t *g)
 {
@@ -764,48 +748,6 @@ static inline void _swap_shadow_crop_box(dt_iop_ashift_params_t *p,
   tmp = p->cr; p->cr = g->cr; g->cr = tmp;
   tmp = p->ct; p->ct = g->ct; g->ct = tmp;
   tmp = p->cb; p->cb = g->cb; g->cb = tmp;
-}
-
-// process() and process_cl() publish g->buf and the geometry describing it in
-// one critical section; a reader taking the fields one by one can pair a new
-// width with an old height and fit a crop to a size that never existed, so
-// snapshot them together
-typedef struct dt_iop_ashift_bufgeom_t
-{
-  gboolean valid;   // g->buf was allocated when the snapshot was taken
-  int width;
-  int height;
-  int x_off;
-  int y_off;
-} dt_iop_ashift_bufgeom_t;
-
-static dt_iop_ashift_bufgeom_t _get_buf_geometry(dt_iop_module_t *self)
-{
-  const dt_iop_ashift_gui_data_t *g = self->gui_data;
-  dt_iop_ashift_bufgeom_t b;
-
-  dt_iop_gui_enter_critical_section(self);
-  b.valid = g->buf != NULL;
-  b.width = g->buf_width;
-  b.height = g->buf_height;
-  b.x_off = g->buf_x_off;
-  b.y_off = g->buf_y_off;
-  dt_iop_gui_leave_critical_section(self);
-
-  return b;
-}
-
-// isflipped is published by the same two writers, and stays -1 until the
-// preview pipe has run once
-static int _get_isflipped(dt_iop_module_t *self)
-{
-  const dt_iop_ashift_gui_data_t *g = self->gui_data;
-
-  dt_iop_gui_enter_critical_section(self);
-  const int isflipped = g->isflipped;
-  dt_iop_gui_leave_critical_section(self);
-
-  return isflipped;
 }
 
 #define MAT3SWAP(a, b) { float (*tmp)[3] = (a); (a) = (b); (b) = tmp; }
@@ -2353,7 +2295,7 @@ static dt_iop_ashift_nmsresult_t nmsfit(dt_iop_module_t *self,
      (mdir & ASHIFT_FIT_LENS_BOTH) != 0)
   {
     // flip all directions
-    mdir ^= _get_isflipped(self) ? ASHIFT_FIT_FLIP : 0;
+    mdir ^= g->isflipped ? ASHIFT_FIT_FLIP : 0;
     // special case that needs to be corrected
     mdir |= (mdir & ASHIFT_FIT_LINES_BOTH) == 0 ? ASHIFT_FIT_LINES_BOTH : 0;
   }
@@ -2558,7 +2500,7 @@ static void model_probe(dt_iop_module_t *self,
      (mdir & ASHIFT_FIT_LENS_BOTH) != 0)
   {
     // flip all directions
-    mdir ^= _get_isflipped(self) ? ASHIFT_FIT_FLIP : 0;
+    mdir ^= g->isflipped ? ASHIFT_FIT_FLIP : 0;
     // special case that needs to be corrected
     mdir |= (mdir & ASHIFT_FIT_LINES_BOTH) == 0 ? ASHIFT_FIT_LINES_BOTH : 0;
   }
@@ -2699,14 +2641,12 @@ static double crop_fitness(double *params, void *data)
 // center coordinates (and optionally the aspect angle) that delivers
 // the largest overall crop area.
 
-static void do_crop(dt_iop_module_t *self, dt_iop_ashift_params_t *p)
+static void do_crop(const dt_iop_module_t *self, dt_iop_ashift_params_t *p)
 {
   dt_iop_ashift_gui_data_t *g = self->gui_data;
 
-  const dt_iop_ashift_bufgeom_t b = _get_buf_geometry(self);
-
   // if sizes are not ready (module disabled), just ignore this
-  if(b.width == 0 || b.height == 0) return;
+  if(g->buf_width == 0 || g->buf_height == 0) return;
 
   // skip if fitting is still running
   if(g->fitting) return;
@@ -2738,8 +2678,8 @@ static void do_crop(dt_iop_module_t *self, dt_iop_ashift_params_t *p)
 
   // prepare structure of constant parameters
   dt_iop_ashift_cropfit_params_t DT_ALIGNED_ARRAY cropfit;
-  cropfit.width = b.width;
-  cropfit.height = b.height;
+  cropfit.width = g->buf_width;
+  cropfit.height = g->buf_height;
   _homography((float *)cropfit.homograph, rotation, lensshift_v, lensshift_h,
               shear, f_length_kb,
               orthocorr, aspect, cropfit.width, cropfit.height, ASHIFT_HOMOGRAPH_FORWARD);
@@ -2866,7 +2806,7 @@ failed:
 }
 
 // manually adjust crop area by shifting its center
-static void crop_adjust(dt_iop_module_t *self,
+static void crop_adjust(const dt_iop_module_t *self,
                         const dt_iop_ashift_params_t *const p,
                         const float newx,
                         const float newy)
@@ -2887,9 +2827,8 @@ static void crop_adjust(dt_iop_module_t *self,
   const float lensshift_v = p->lensshift_v;
   const float lensshift_h = p->lensshift_h;
   const float shear = p->shear;
-  const dt_iop_ashift_bufgeom_t b = _get_buf_geometry(self);
-  const float wd = b.width;
-  const float ht = b.height;
+  const float wd = g->buf_width;
+  const float ht = g->buf_height;
 
   const float alpha = atan2f(ht, wd);
 
@@ -3183,9 +3122,7 @@ static gboolean _draw_retrieve_lines_from_params(dt_iop_module_t *self,
     }
   }
 
-  // the stored count indexes the fixed saved-lines array
-  if(method == ASHIFT_METHOD_LINES && p->last_drawn_lines_count > 0
-     && p->last_drawn_lines_count <= MAX_SAVED_LINES)
+  if(method == ASHIFT_METHOD_LINES && p->last_drawn_lines_count > 0)
   {
     float pts[MAX_SAVED_LINES * 4] = { 0.0f };
 
@@ -3275,7 +3212,8 @@ static gboolean _do_get_structure_auto(dt_iop_module_t *self,
   {
     dt_control_log(_("data pending - please repeat"));
     // force to reprocess the preview, otherwise the buffer is ko
-    dt_dev_reprocess_preview(self->dev, self->iop_order);
+    dt_dev_pixelpipe_cache_flush(self->dev->preview_pipe);
+    dt_dev_reprocess_preview(self->dev);
     goto error;
   }
 
@@ -3326,7 +3264,8 @@ static void _do_get_structure_lines(dt_iop_module_t *self)
   {
     dt_control_log(_("data pending - please repeat"));
     // force to reprocess the preview, otherwise the buffer is ko
-    dt_dev_reprocess_preview(self->dev, self->iop_order);
+    dt_dev_pixelpipe_cache_flush(self->dev->preview_pipe);
+    dt_dev_reprocess_preview(self->dev);
     return;
   }
 
@@ -3372,7 +3311,8 @@ static void _do_get_structure_quad(dt_iop_module_t *self)
   {
     dt_control_log(_("data pending - please repeat"));
     // force to reprocess the preview, otherwise the buffer is ko
-    dt_dev_reprocess_preview(self->dev, self->iop_order);
+    dt_dev_pixelpipe_cache_flush(self->dev->preview_pipe);
+    dt_dev_reprocess_preview(self->dev);
     return;
   }
 
@@ -3509,7 +3449,32 @@ void process(dt_iop_module_t *self,
   // only for preview pipe: collect input buffer data and do some other evaluations
   if(g && self->dev->gui_attached && dt_pipe_is_preview(piece->pipe))
   {
-    const gboolean isflipped = _is_portrait(piece);
+    // we want to find out if the final output image is flipped in relation to this iop
+    // so we can adjust the gui labels accordingly
+    // origin of image and opposite corner as reference points
+    dt_boundingbox_t points = { 0.0f,
+                                0.0f,
+                                (float)piece->buf_in.width,
+                                (float)piece->buf_in.height };
+
+    const float ivec[2] = { points[2] - points[0], points[3] - points[1] };
+    const float ivecl = dt_fast_hypotf(ivec[0], ivec[1]);
+
+    // where do they go?
+    dt_dev_distort_backtransform_plus(self->dev, self->dev->preview_pipe, self->iop_order,
+                                      DT_DEV_TRANSFORM_DIR_FORW_EXCL, points, 2);
+
+    const float ovec[2] = { points[2] - points[0], points[3] - points[1] };
+    const float ovecl = dt_fast_hypotf(ovec[0], ovec[1]);
+
+    // angle between input vector and output vector
+    const float alpha = acosf(CLAMP((ivec[0] * ovec[0] + ivec[1] * ovec[1]) / (ivecl * ovecl),
+                             -1.0f, 1.0f));
+
+    // we are interested if |alpha| is in the range of 90° +/- 45° ->
+    // we assume the image is flipped
+    const int isflipped = fabsf(fmodf(alpha + M_PI_F, M_PI_F) - M_PI_2f) < M_PI_4f;
+
     // did modules prior to this one in pixelpipe have changed? -> check via hash value
     const dt_hash_t hash = dt_dev_hash_plus(self->dev, self->dev->preview_pipe,
                                            self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_EXCL);
@@ -3584,7 +3549,7 @@ void process(dt_iop_module_t *self,
       pout[2] = 1.0f;
 
       // apply homograph
-      _mat3mulv_fma(pin, (float *)ihomograph, pout);
+      mat3mulv(pin, (float *)ihomograph, pout);
 
       // convert to input pixel coordinates
       pin[0] /= pin[2];
@@ -3622,7 +3587,32 @@ int process_cl(dt_iop_module_t *self,
   // only for preview pipe: collect input buffer data and do some other evaluations
   if(self->dev->gui_attached && g && dt_pipe_is_preview(piece->pipe))
   {
-    const gboolean isflipped = _is_portrait(piece);
+    // we want to find out if the final output image is flipped in relation to this iop
+    // so we can adjust the gui labels accordingly
+    // origin of image and opposite corner as reference points
+    dt_boundingbox_t points = { 0.0f,
+                                0.0f,
+                                (float)piece->buf_in.width,
+                                (float)piece->buf_in.height };
+
+    const float ivec[2] = { points[2] - points[0], points[3] - points[1] };
+    const float ivecl = dt_fast_hypotf(ivec[0], ivec[1]);
+
+    // where do they go?
+    dt_dev_distort_backtransform_plus(self->dev, self->dev->preview_pipe, self->iop_order,
+                                      DT_DEV_TRANSFORM_DIR_FORW_EXCL, points, 2);
+
+    const float ovec[2] = { points[2] - points[0], points[3] - points[1] };
+    const float ovecl = dt_fast_hypotf(ovec[0], ovec[1]);
+
+    // angle between input vector and output vector
+    const float alpha =
+      acosf(CLAMP((ivec[0] * ovec[0] + ivec[1] * ovec[1]) / (ivecl * ovecl), -1.0f, 1.0f));
+
+    // we are interested if |alpha| is in the range of 90° +/- 45° ->
+    // we assume the image is flipped
+    const int isflipped =
+      fabsf(fmodf(alpha + M_PI_F, M_PI_F) - M_PI_2f) < M_PI_4f;
 
     // do modules coming before this one in pixelpipe have changed? -> check via hash value
     const dt_hash_t hash = dt_dev_hash_plus(self->dev, self->dev->preview_pipe,
@@ -3856,12 +3846,14 @@ static dt_hash_t _get_lines_hash(const dt_iop_ashift_line_t *lines,
 // update color information in points_idx if lines have changed in
 // terms of type (but not in terms of number or position)
 
-static gboolean _update_colors(dt_iop_module_t *self,
+static gboolean _update_colors(const dt_iop_module_t *self,
                                dt_iop_ashift_points_idx_t *points_idx,
                                const int points_lines_count)
 {
+  const dt_iop_ashift_gui_data_t *g = self->gui_data;
+
   // is the display flipped relative to the original image?
-  const gboolean isflipped = _get_isflipped(self);
+  const gboolean isflipped = g->isflipped;
 
   // go through all lines
   for(int n = 0; n < points_lines_count; n++)
@@ -3887,7 +3879,7 @@ static gboolean _update_colors(dt_iop_module_t *self,
 }
 
 // get all the points to display lines in the gui
-static gboolean _get_points(dt_iop_module_t *self,
+static gboolean _get_points(const dt_iop_module_t *self,
                             const dt_iop_ashift_line_t *lines,
                             const int lines_count,
                             const int lines_version,
@@ -3907,7 +3899,7 @@ static gboolean _get_points(dt_iop_module_t *self,
   float *my_extremas = NULL;
 
   // is the display flipped relative to the original image?
-  const int isflipped = _get_isflipped(self);
+  const int isflipped = g->isflipped;
 
   // allocate new index array
   my_points_idx = malloc(sizeof(dt_iop_ashift_points_idx_t) * lines_count);
@@ -4042,6 +4034,12 @@ error:
   return FALSE;
 }
 
+/* this function replaces this sentence, it calls distort_transform()
+   for this module on the pipe
+   if(!dt_dev_distort_transform_plus(self->dev, self->dev->preview_pipe,
+                                     self->priority, self->priority + 1,
+                                     (float *)V, 4))
+*/
 static int call_distort_transform(const dt_develop_t *dev,
                                   const dt_dev_pixelpipe_t *pipe,
                                   dt_iop_module_t *self,
@@ -4128,20 +4126,15 @@ void gui_post_expose(dt_iop_module_t *self,
   const double fillc = dimmed ? 0.9 : 0.2;
 
   // we draw the cropping area; we need x_off/y_off/width/height which is only available
-  // after g->buf has been processed. take the lock only once the cheap tests
-  // say the outline will actually be drawn
-  dt_iop_ashift_bufgeom_t b = { .valid = FALSE };
-  if(self->enabled && dt_iop_has_focus(self))
-    b = _get_buf_geometry(self);
-
-  if(b.valid)
+  // after g->buf has been processed
+  if(g->buf && self->enabled && dt_iop_has_focus(self))
   {
     // roi data of the preview pipe input buffer
 
-    const float iwd = b.width;
-    const float iht = b.height;
-    const float ixo = b.x_off;
-    const float iyo = b.y_off;
+    const float iwd = g->buf_width;
+    const float iht = g->buf_height;
+    const float ixo = g->buf_x_off;
+    const float iyo = g->buf_y_off;
 
     // the four corners of the input buffer of this module
     const float V[4][2] = { { ixo,        iyo       },
@@ -4298,7 +4291,8 @@ void gui_post_expose(dt_iop_module_t *self,
     {
       PangoRectangle ink;
       PangoLayout *layout;
-      PangoFontDescription *desc = dt_gui_get_font();
+      PangoFontDescription *desc =
+        pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
       pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
       pango_font_description_set_absolute_size
         (desc,
@@ -4338,7 +4332,7 @@ void gui_post_expose(dt_iop_module_t *self,
   // get hash value that reflects distortions from here to the end of the pixelpipe
   const dt_hash_t hash = dt_dev_hash_distort_plus(dev,
                                                   dev->preview_pipe,
-                                                  self->iop_order,
+                                                  (double)self->iop_order,
                                                   DT_DEV_TRANSFORM_DIR_FORW_INCL);
   // get hash value that changes if coordinates of lines have changed
   const dt_hash_t lines_hash = _get_lines_hash(g->lines, g->lines_count);
@@ -5286,8 +5280,7 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 #endif
 
   if(w != g->cropmode) dt_dev_invalidate_all(self->dev);
-  const dt_iop_ashift_bufgeom_t b = _get_buf_geometry(self);
-  if(b.height > 0 && b.width > 0)
+  if(g->buf_height > 0 && g->buf_width > 0)
   {
     do_crop(self, p);
     _commit_crop_box(p, g);
@@ -5327,22 +5320,19 @@ static void cropmode_callback(GtkWidget *widget, dt_iop_module_t *self)
   _swap_shadow_crop_box(p,g);
 }
 
-static void _event_fit_v_button_clicked(GtkGestureSingle *gesture,
-                                            gint n_press,
-                                            gdouble x,
-                                            gdouble y,
-                                            dt_iop_module_t *self)
+static int _event_fit_v_button_clicked(GtkWidget *widget,
+                                       const GdkEventButton *event,
+                                       dt_iop_module_t *self)
 {
-  DT_GUARD_GUI_UPDATE();
+  DT_GUARD_GUI_UPDATE(FALSE);
 
-  if(dt_gui_current_button(gesture) == GDK_BUTTON_PRIMARY)
+  if(event->button == GDK_BUTTON_PRIMARY)
   {
     dt_iop_ashift_params_t *p = self->params;
     dt_iop_ashift_gui_data_t *g = self->gui_data;
 
-    const GdkModifierType state = dt_gui_current_state(gesture);
-    const int control = dt_modifiers_include(state, GDK_CONTROL_MASK);
-    const int shift = dt_modifiers_include(state, GDK_SHIFT_MASK);
+    const int control = dt_modifiers_include(event->state, GDK_CONTROL_MASK);
+    const int shift = dt_modifiers_include(event->state, GDK_SHIFT_MASK);
 
     dt_iop_ashift_fitaxis_t fitaxis = ASHIFT_FIT_NONE;
 
@@ -5373,26 +5363,24 @@ static void _event_fit_v_button_clicked(GtkGestureSingle *gesture,
     //also calls dt_control_queue_redraw_center
     dt_dev_add_history_item(darktable.develop, self, TRUE);
     _swap_shadow_crop_box(p, g);
-  
+    return TRUE;
   }
+  return FALSE;
 }
 
-static void _event_fit_h_button_clicked(GtkGestureSingle *gesture,
-                                            gint n_press,
-                                            gdouble x,
-                                            gdouble y,
-                                            dt_iop_module_t *self)
+static int _event_fit_h_button_clicked(GtkWidget *widget,
+                                       const GdkEventButton *event,
+                                       dt_iop_module_t *self)
 {
-  DT_GUARD_GUI_UPDATE();
+  DT_GUARD_GUI_UPDATE(FALSE);
 
-  if(dt_gui_current_button(gesture) == GDK_BUTTON_PRIMARY)
+  if(event->button == GDK_BUTTON_PRIMARY)
   {
     dt_iop_ashift_params_t *p = self->params;
     dt_iop_ashift_gui_data_t *g = self->gui_data;
 
-    const GdkModifierType state = dt_gui_current_state(gesture);
-    const int control = dt_modifiers_include(state, GDK_CONTROL_MASK);
-    const int shift = dt_modifiers_include(state, GDK_SHIFT_MASK);
+    const int control = dt_modifiers_include(event->state, GDK_CONTROL_MASK);
+    const int shift = dt_modifiers_include(event->state, GDK_SHIFT_MASK);
 
     dt_iop_ashift_fitaxis_t fitaxis = ASHIFT_FIT_NONE;
 
@@ -5423,26 +5411,24 @@ static void _event_fit_h_button_clicked(GtkGestureSingle *gesture,
      //also calls dt_control_queue_redraw_center
     dt_dev_add_history_item(darktable.develop, self, TRUE);
     _swap_shadow_crop_box(p, g);
-  
+    return TRUE;
   }
+  return FALSE;
 }
 
-static void _event_fit_both_button_clicked(GtkGestureSingle *gesture,
-                                                gint n_press,
-                                                gdouble x,
-                                                gdouble y,
-                                                dt_iop_module_t *self)
+static int _event_fit_both_button_clicked(GtkWidget *widget,
+                                          const GdkEventButton *event,
+                                          dt_iop_module_t *self)
 {
-  DT_GUARD_GUI_UPDATE();
+  DT_GUARD_GUI_UPDATE(FALSE);
 
-  if(dt_gui_current_button(gesture) == GDK_BUTTON_PRIMARY)
+  if(event->button == GDK_BUTTON_PRIMARY)
   {
     dt_iop_ashift_params_t *p = self->params;
     dt_iop_ashift_gui_data_t *g = self->gui_data;
 
-    const GdkModifierType state = dt_gui_current_state(gesture);
-    const int control = dt_modifiers_include(state, GDK_CONTROL_MASK);
-    const int shift = dt_modifiers_include(state, GDK_SHIFT_MASK);
+    const int control = dt_modifiers_include(event->state, GDK_CONTROL_MASK);
+    const int shift = dt_modifiers_include(event->state, GDK_SHIFT_MASK);
 
     dt_iop_ashift_fitaxis_t fitaxis = ASHIFT_FIT_NONE;
 
@@ -5475,29 +5461,26 @@ static void _event_fit_both_button_clicked(GtkGestureSingle *gesture,
     //also calls dt_control_queue_redraw_center
     dt_dev_add_history_item(darktable.develop, self, TRUE);
     _swap_shadow_crop_box(p, g);
-  
+    return TRUE;
   }
+  return FALSE;
 }
 
-static void _event_structure_auto_clicked(GtkGestureSingle *gesture,
-                                               gint n_press,
-                                               gdouble x,
-                                               gdouble y,
-                                               dt_iop_module_t *self)
+static int _event_structure_auto_clicked(GtkWidget *widget,
+                                         const GdkEventButton *event,
+                                         dt_iop_module_t *self)
 {
-  GtkWidget *widget = dt_gui_get_widget(gesture);
-  DT_GUARD_GUI_UPDATE();
+  DT_GUARD_GUI_UPDATE(FALSE);
 
-  if(dt_gui_current_button(gesture) == GDK_BUTTON_PRIMARY)
+  if(event->button == GDK_BUTTON_PRIMARY)
   {
     dt_iop_ashift_params_t *p = self->params;
     dt_iop_ashift_gui_data_t *g = self->gui_data;
 
     _do_clean_structure(self, p, TRUE);
 
-    const GdkModifierType state = dt_gui_current_state(gesture);
-    const int control = dt_modifiers_include(state, GDK_CONTROL_MASK);
-    const int shift = dt_modifiers_include(state, GDK_SHIFT_MASK);
+    const int control = dt_modifiers_include(event->state, GDK_CONTROL_MASK);
+    const int shift = dt_modifiers_include(event->state, GDK_SHIFT_MASK);
 
     dt_iop_ashift_enhance_t enhance;
 
@@ -5516,7 +5499,7 @@ static void _event_structure_auto_clicked(GtkGestureSingle *gesture,
     {
       _gui_update_structure_states(self, widget);
       dt_control_queue_redraw_center();
-      return;
+      return TRUE;
     }
     else
     {
@@ -5545,8 +5528,9 @@ static void _event_structure_auto_clicked(GtkGestureSingle *gesture,
 
     // also calls dt_control_queue_redraw_center
     dt_dev_add_history_item(darktable.develop, self, TRUE);
-    
+    return TRUE;
   }
+  return FALSE;
 }
 
 // routine that is called after preview image has been processed. we
@@ -5569,16 +5553,6 @@ static void _event_process_after_preview_callback(gpointer instance, dt_iop_modu
   switch(jobcode)
   {
     case ASHIFT_JOBCODE_DO_CROP:
-    {
-      // the signal can come from a preview run that started before the
-      // module was enabled and so never filled g->buf; do_crop() would
-      // return without cropping, so keep the request for the next run
-      const dt_iop_ashift_bufgeom_t b = _get_buf_geometry(self);
-      if(b.width == 0 || b.height == 0)
-      {
-        g->jobcode = ASHIFT_JOBCODE_DO_CROP;
-        break;
-      }
       do_crop(self, p);
       _commit_crop_box(p, g);
       // save all that
@@ -5587,7 +5561,6 @@ static void _event_process_after_preview_callback(gpointer instance, dt_iop_modu
       _swap_shadow_crop_box(p, g);
       dt_dev_invalidate_all(darktable.develop);
       break;
-    }
 
     case ASHIFT_JOBCODE_GET_STRUCTURE_QUAD:
       _do_get_structure_quad(self);
@@ -5823,7 +5796,9 @@ static gboolean _event_draw(GtkWidget *widget,
   const dt_iop_ashift_gui_data_t *g = self->gui_data;
   DT_GUARD_GUI_UPDATE(FALSE);
 
-  const int isflipped = _get_isflipped(self);
+  dt_iop_gui_enter_critical_section(self);
+  const int isflipped = g->isflipped;
+  dt_iop_gui_leave_critical_section(self);
 
   if(isflipped == -1) return FALSE;
 
@@ -5880,14 +5855,12 @@ static float log2_curve(const float inval, const dt_bauhaus_curve_t dir)
   return outval;
 }
 
-static void _event_structure_quad_clicked(GtkGestureSingle *gesture,
-                                                gint n_press,
-                                                gdouble x,
-                                                gdouble y,
-                                                dt_iop_module_t *self)
+static int _event_structure_quad_clicked(GtkWidget *widget,
+                                         GdkEventButton *event,
+                                         dt_iop_module_t *self)
 {
   dt_iop_ashift_gui_data_t *g = self->gui_data;
-  DT_GUARD_GUI_UPDATE();
+  DT_GUARD_GUI_UPDATE(FALSE);
 
   dt_iop_request_focus(self);
 
@@ -5907,17 +5880,15 @@ static void _event_structure_quad_clicked(GtkGestureSingle *gesture,
   // also calls dt_control_queue_redraw_center
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 
-
+  return TRUE;
 }
 
-static void _event_structure_lines_clicked(GtkGestureSingle *gesture,
-                                                  gint n_press,
-                                                  gdouble x,
-                                                  gdouble y,
-                                                  dt_iop_module_t *self)
+static int _event_structure_lines_clicked(GtkWidget *widget,
+                                          GdkEventButton *event,
+                                          dt_iop_module_t *self)
 {
   dt_iop_ashift_gui_data_t *g = self->gui_data;
-  DT_GUARD_GUI_UPDATE();
+  DT_GUARD_GUI_UPDATE(FALSE);
 
   dt_iop_request_focus(self);
 
@@ -5937,22 +5908,7 @@ static void _event_structure_lines_clicked(GtkGestureSingle *gesture,
   // also calls dt_control_queue_redraw_center
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 
-
-}
-
-// the structure buttons implement radio-button behavior by managing all
-// toggle states themselves, so keep GTK from flipping the button on release:
-// claim the sequence in CAPTURE phase (same pattern as dt_iop_togglebutton_new)
-// and the button's own bubble-phase gesture never emits "clicked"
-static GtkGestureSingle *_connect_structure_button(GtkWidget *widget,
-                                                   GCallback pressed,
-                                                   dt_iop_module_t *self)
-{
-  GtkGestureSingle *gesture = dt_gui_connect_click(widget, pressed, NULL, self);
-  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(gesture),
-                                             GTK_PHASE_CAPTURE);
-  g_signal_connect(G_OBJECT(gesture), "begin", G_CALLBACK(dt_gui_gesture_claim), NULL);
-  return gesture;
+  return TRUE;
 }
 
 void gui_init(dt_iop_module_t *self)
@@ -6154,18 +6110,24 @@ void gui_init(dt_iop_module_t *self)
     (g->structure_quad, _("manually define perspective rectangle"));
   gtk_widget_set_tooltip_text(g->structure_lines, _("manually draw structure lines"));
 
-  g_object_set_data(G_OBJECT(g->fit_v), DT_ACTION_GESTURE_KEY,
-                    dt_gui_connect_click(g->fit_v, _event_fit_v_button_clicked, NULL, self));
-  g_object_set_data(G_OBJECT(g->fit_h), DT_ACTION_GESTURE_KEY,
-                    dt_gui_connect_click(g->fit_h, _event_fit_h_button_clicked, NULL, self));
-  g_object_set_data(G_OBJECT(g->fit_both), DT_ACTION_GESTURE_KEY,
-                    dt_gui_connect_click(g->fit_both, _event_fit_both_button_clicked, NULL, self));
-  g_object_set_data(G_OBJECT(g->structure_quad), DT_ACTION_GESTURE_KEY,
-                    _connect_structure_button(g->structure_quad, G_CALLBACK(_event_structure_quad_clicked), self));
-  g_object_set_data(G_OBJECT(g->structure_lines), DT_ACTION_GESTURE_KEY,
-                    _connect_structure_button(g->structure_lines, G_CALLBACK(_event_structure_lines_clicked), self));
-  g_object_set_data(G_OBJECT(g->structure_auto), DT_ACTION_GESTURE_KEY,
-                    _connect_structure_button(g->structure_auto, G_CALLBACK(_event_structure_auto_clicked), self));
+  g_signal_connect(G_OBJECT(g->fit_v), "button-press-event",
+                   G_CALLBACK(_event_fit_v_button_clicked),
+                   (gpointer)self);
+  g_signal_connect(G_OBJECT(g->fit_h), "button-press-event",
+                   G_CALLBACK(_event_fit_h_button_clicked),
+                   (gpointer)self);
+  g_signal_connect(G_OBJECT(g->fit_both), "button-press-event",
+                   G_CALLBACK(_event_fit_both_button_clicked),
+                   (gpointer)self);
+  g_signal_connect(G_OBJECT(g->structure_quad), "button-press-event",
+                   G_CALLBACK(_event_structure_quad_clicked),
+                   (gpointer)self);
+  g_signal_connect(G_OBJECT(g->structure_lines), "button-press-event",
+                   G_CALLBACK(_event_structure_lines_clicked),
+                   (gpointer)self);
+  g_signal_connect(G_OBJECT(g->structure_auto), "button-press-event",
+                   G_CALLBACK(_event_structure_auto_clicked),
+                   (gpointer)self);
   g_signal_connect(G_OBJECT(self->widget), "draw", G_CALLBACK(_event_draw), self);
 
   dt_action_define_iop(self, N_("fit"),

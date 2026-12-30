@@ -21,25 +21,13 @@
 #include <stddef.h>
 #include <math.h>
 #include <stdint.h>
-#include "common/darktable.h"
+#include "common/sse.h"		// also includes darktable.h
 
 #define LUT_ELEM 512 // gamut LUT number of elements:
 
 #define DT_MEGA 1048576lu
 
 #define NORM_MIN 1.52587890625e-05f // norm can't be < to 2^(-16)
-#define DT_ONE_THIRD 0x1.555556p-2f // the float nearest to 1/3, as in data/kernels/common.h
-
-// sum and mean of the first three channels, like sum3() and mean3() in data/kernels/common.h
-static inline float sum3f(const float *array)
-{
-  return array[0] + array[1] + array[2];
-}
-
-static inline float mean3f(const float *array)
-{
-  return sum3f(array) * DT_ONE_THIRD;
-}
 
 // select speed vs accuracy tradeoff
 // supported values for EXP_POLY_DEGREE are 4 and 5
@@ -79,8 +67,6 @@ static inline float mean3f(const float *array)
 #define M_PI_4f 0.78539816339744830962f
 #endif
 
-#define INVERSE_SQRT_3 0.5773502691896258f
-
 // clip channel value to be between 0 and 1
 // NaN-safe: NaN compares false and will result in 0.0
 // also does not force promotion of floats to doubles, but will use the type of its argument
@@ -112,38 +98,22 @@ static inline float mean3f(const float *array)
 
 static inline gboolean dt_isnan(const float val)
 {
-#ifdef __cplusplus
-  return std::isnan(val);
-#else
   return isnan(val);
-#endif
 }
 
 static inline gboolean dt_isinf(const float val)
 {
-#ifdef __cplusplus
-  return std::isinf(val);
-#else
   return isinf(val);
-#endif
 }
 
 static inline gboolean dt_isfinite(const float val)
 {
-#ifdef __cplusplus
-  return std::isfinite(val);
-#else
   return isfinite(val);
-#endif
 }
 
 static inline gboolean dt_isnormal(const float val)
 {
-#ifdef __cplusplus
-  return std::isnormal(val);
-#else
   return isnormal(val);
-#endif
 }
 
 #ifdef __GNUC__
@@ -167,33 +137,12 @@ static inline float sqrf(const float a)
   return a * a;
 }
 
-static inline float mixf(const float x,
-                         const float y,
-                         const float a)
+// taken from rt code: calculate a * b + (1 - a) * c
+static inline float interpolatef(const float a,
+                                 const float b,
+                                 const float c)
 {
-  if(a == 0.0f) return x;
-  if(a == 1.0f) return y;
-  return fmaf(y - x, a, x);
-}
-
-/* Mitchell-Netravali cubic filter weight (B = C = 1/3) at distance t.
-   fma-pinned in the same nesting as dt_mitchell_weight() in
-   data/kernels/common.h, so CPU and OpenCL weights agree bit for bit in
-   files built with -fno-fast-math -ffp-contract=off. */
-static inline float dt_mitchell_weight(const float t)
-{
-  const float B = 1.0f / 3.0f, C = 1.0f / 3.0f;
-  const float x = fabsf(t);
-  if(x < 1.0f)
-    return (1.0f / 6.0f)
-           * fmaf((12.0f - 9.0f * B - 6.0f * C) * x * x, x,
-                  fmaf((-18.0f + 12.0f * B + 6.0f * C) * x, x, (6.0f - 2.0f * B)));
-  else if(x < 2.0f)
-    return (1.0f / 6.0f)
-           * fmaf((-B - 6.0f * C) * x * x, x,
-                  fmaf((6.0f * B + 30.0f * C) * x, x,
-                       fmaf((-12.0f * B - 48.0f * C), x, (8.0f * B + 24.0f * C))));
-  return 0.0f;
+  return a * (b - c) + c;
 }
 
 // Kahan summation algorithm
@@ -206,31 +155,6 @@ static inline float Kahan_sum(const float m,
    const float t2 = m + t1;
    *c = (t2 - m) - t1;
    return t2;
-}
-
-static inline float hypotf_refined(const float x, const float y)
-{
-  /*
-  This would be the CPU equivalent fro OpenCL code.
-  Tested on various systems and the code gives bit-identical results
-  with libc hypotf() but is much slower ...
-
-  const float ax = fabsf(x), ay = fabsf(y);
-  const float a = fmaxf(ax, ay), b = fminf(ax, ay);
-  if(a == 0.0f) return 0.0f;
-
-  const float aa = a * a;
-  const float bb = b * b;
-  const float s = aa + bb;
-
-  const float e = ((aa - s) + bb)
-                + (fmaf(a, a, -aa) + fmaf(b, b, -bb));
-
-  const float h = sqrtf(s);
-  const float residual = fmaf(-h, h, s) + e;
-  return fmaf(residual, 0.5f / h, h);
-  */
-  return hypotf(x, y);
 }
 
 static inline float Log2(const float x)
@@ -452,9 +376,14 @@ union float_int {
   int k;
 };
 
-/* _DARKTABLE_RELEASE allows some precision loss for performance making
-   sure this matches OpenCL fast vs normal mode to keep differences small.
+/* __FAST_MATH__ is defined via -ffast-math compiler option,
+  for darktable this is currently used for "Release" builds and in some
+  special parts of the code.
+  For these builds we accept some precision loss for performance and in
+  addition to compiler optimizing we allow some perf optimized inline functions
+  or macros.
 */
+#ifdef __FAST_MATH__
 
 // a faster, vectorizable version of hypotf() when we know that there
 // won't be overflow, NaNs or infinities. Looses some precision for very small inputs
@@ -464,23 +393,27 @@ static inline float dt_fast_hypotf(const float x, const float y)
   return sqrtf(x * x + y * y);
 }
 
+#else // __FAST_MATH__
+
+static inline float dt_fast_hypotf(const float x, const float y)
+{
+  return hypotf(x, y);
+}
+
+#endif // __FAST_MATH__
+
 static inline float scharr_gradient(const float *p, const int w)
 {
-  /** Use these as the compiler folding precision depends on math compiler flags
-      and might not be exact.
-      c47 = 47.0f / 255.0f, c162 = 162.0f / 255.0f
-  */
-  const float c47  = 0x1.79797ap-3f;
-  const float c162 = 0x1.454546p-1f;
-  const float gx = c47 * (p[-w-1] - p[-w+1] + p[w-1]  - p[w+1])
-                + c162 * (p[-1] - p[1]);
-  const float gy = c47 * (p[-w-1] - p[w-1]  + p[-w+1] - p[w+1])
-                + c162 * (p[-w] - p[w]);
-  return sqrt(gx * gx + gy * gy);
+  const float gx = 47.0f / 255.0f * (p[-w-1] - p[-w+1] + p[w-1]  - p[w+1])
+                + 162.0f / 255.0f * (p[-1] - p[1]);
+  const float gy = 47.0f / 255.0f * (p[-w-1] - p[w-1]  + p[-w+1] - p[w+1])
+                + 162.0f / 255.0f * (p[-w] - p[w]);
+  return dt_fast_hypotf(gx, gy);
 }
 
 // fast approximation of expf()
-// Note: if you change this function, you need to make the same change in data/kernels/common.h
+/****** if you change this function, you need to make the same change
+ * in data/kernels/{basecurve,basic}.cl ***/
 DT_OMP_DECLARE_SIMD()
 static inline float dt_fast_expf(const float x)
 {
@@ -529,20 +462,45 @@ static inline float fast_mexp2f(const float x)
   return k.f;
 }
 
+/** Compute ceil value of a float
+ * @remark Avoid libc ceil for now. Maybe we'll revert to libc later.
+ * @param x Value to ceil
+ * @return ceil value
+ */
+static inline float ceil_fast(const float x)
+{
+  if(x <= 0.f)
+  {
+    return (float)(int)x;
+  }
+  else
+  {
+    return -((float)(int)-x) + 1.f;
+  }
+}
+
 static inline void dt_vector_min(dt_aligned_pixel_t min,
                                  const dt_aligned_pixel_t v1,
                                  const dt_aligned_pixel_t v2)
 {
+#ifdef __SSE__
+  *((__m128*)min) = _mm_min_ps(*((__m128*)v1), *((__m128*)v2));
+#else
   for_four_channels(c)
     min[c] = MIN(v1[c], v2[c]);
+#endif
 }
 
 static inline void dt_vector_max(dt_aligned_pixel_t max,
                                  const dt_aligned_pixel_t v1,
                                  const dt_aligned_pixel_t v2)
 {
+#ifdef __SSE__
+  *((__m128*)max) = _mm_max_ps(*((__m128*)v1), *((__m128*)v2));
+#else
   for_four_channels(c)
     max[c] = MAX(v1[c], v2[c]);
+#endif
 }
 
 static inline void dt_vector_max_nan(dt_aligned_pixel_t max,
@@ -556,9 +514,15 @@ static inline void dt_vector_max_nan(dt_aligned_pixel_t max,
 static inline void dt_vector_round(const dt_aligned_pixel_t input,
                                    dt_aligned_pixel_t rounded)
 {
-  // rintf() rounds to nearest even like cvtps2dq and vectorizes to roundps with SSE4.1
+  // unfortunately, casting to int truncates toward zero, so we need
+  // to use an SSE intrinsic to make the compiler convert with
+  // rounding instead
+#ifdef __SSE2__
+  *((__m128*)rounded) = _mm_cvtepi32_ps(_mm_cvtps_epi32(*((__m128*)input)));
+#else
   for_four_channels(c)
-    rounded[c] = rintf(input[c]);
+    rounded[c] = roundf(input[c]);
+#endif
 }
 
 // plain auto-vectorizing C implementation of _mm_log2_ps from sse.h
@@ -602,7 +566,6 @@ static inline void dt_vector_log2(const dt_aligned_pixel_t x,
     res[c] = (logmant[c] * (mant.f[c] - 1.0f)) + exp[c];
 }
 
-#ifdef _DARKTABLE_RELEASE
 static inline void dt_vector_exp(const dt_aligned_pixel_t x,
                                  dt_aligned_pixel_t result)
 {
@@ -678,6 +641,16 @@ static inline void dt_vector_exp2(const dt_aligned_pixel_t input,
     res[c] = expipart.f[c] * expfpart[c];
 }
 
+static inline void dt_vector_exp10(const dt_aligned_pixel_t x,
+                                   dt_aligned_pixel_t res)
+{
+  // 10^x == 2^(3.3219280948873626 * x)
+  dt_aligned_pixel_t scaled;
+  for_four_channels(c,aligned(x,scaled))
+    scaled[c] = 3.3219280948873626f * x[c];
+  dt_vector_exp2(scaled, res);
+}
+
 static inline void dt_vector_powf(const dt_aligned_pixel_t input,
                                   const dt_aligned_pixel_t power,
                                   dt_aligned_pixel_t output)
@@ -688,39 +661,6 @@ static inline void dt_vector_powf(const dt_aligned_pixel_t input,
   for_four_channels(c)
     log[c] *= power[c];
   dt_vector_exp2(log, output);
-}
-
-#else
-static inline void dt_vector_exp(const dt_aligned_pixel_t x,
-                                 dt_aligned_pixel_t result)
-{
-  for_four_channels(c, aligned(x, result))
-    result[c] = expf(x[c]);
-}
-static inline void dt_vector_exp2(const dt_aligned_pixel_t input,
-                                  dt_aligned_pixel_t res)
-{
-  for_four_channels(c,aligned(input,res))
-    res[c] = exp2f(input[c]);
-}
-static inline void dt_vector_powf(const dt_aligned_pixel_t input,
-                                  const dt_aligned_pixel_t power,
-                                  dt_aligned_pixel_t output)
-{
-  for_four_channels(c,aligned(input,output,power))
-    output[c] = powf(input[c], power[c]);
-}
-
-#endif
-
-static inline void dt_vector_exp10(const dt_aligned_pixel_t x,
-                                   dt_aligned_pixel_t res)
-{
-  // 10^x == 2^(3.3219280948873626 * x)
-  dt_aligned_pixel_t scaled;
-  for_four_channels(c,aligned(x,scaled))
-    scaled[c] = 3.3219280948873626f * x[c];
-  dt_vector_exp2(scaled, res);
 }
 
 static inline void dt_vector_pow1(const dt_aligned_pixel_t input,
@@ -826,7 +766,11 @@ static inline void dt_vector_sin(const dt_aligned_pixel_t arg,
                                  dt_aligned_pixel_t sine)
 {
   static const dt_aligned_pixel_t pi = { M_PI_F, M_PI_F, M_PI_F, M_PI_F };
-  static const dt_aligned_pixel_t a = { 0x1.9f02f4p-2f, 0x1.9f02f4p-2f, 0x1.9f02f4p-2f, 0x1.9f02f4p-2f }; // each 4 / (M_PI_F * M_PI_F),
+  static const dt_aligned_pixel_t a
+    = { 4 / (M_PI_F * M_PI_F),
+        4 / (M_PI_F * M_PI_F),
+        4 / (M_PI_F * M_PI_F),
+        4 / (M_PI_F * M_PI_F) };
   static const dt_aligned_pixel_t p = { 0.225f,  0.225f, 0.225f, 0.225f };
   static const dt_aligned_pixel_t one = { 1.0f, 1.0f, 1.0f, 1.0f };
 

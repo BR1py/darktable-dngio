@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    Copyright (C) 2012-2026 darktable developers.
+    Copyright (C) 2012-2025 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -34,11 +34,9 @@
 #include "imageio/imageio_common.h"
 #include "imageio/imageio_module.h"
 #include "imageio/storage/imageio_storage_api.h"
-
 #ifdef GDK_WINDOWING_QUARTZ
 #include "osx/osx.h"
 #endif
-
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -190,13 +188,10 @@ void gui_init(dt_imageio_module_storage_t *self)
                                            dt_conf_get_string_const("plugins/imageio/storage/latex/file_directory")));
   dt_gtkentry_setup_variables_completion(d->entry);
 
-  GtkWidget *widget = dtgtk_button_new_full(dtgtk_cairo_paint_directory, CPF_NONE, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("select directory"),
-        .clicked_cb = G_CALLBACK(button_clicked),
-        .clicked_data = self,
-      });
+  GtkWidget *widget = dtgtk_button_new(dtgtk_cairo_paint_directory, CPF_NONE, NULL);
   gtk_widget_set_name(widget, "non-flat");
+  gtk_widget_set_tooltip_text(widget, _("select directory"));
+  g_signal_connect(G_OBJECT(widget), "clicked", G_CALLBACK(button_clicked), self);
 
   d->title_entry = GTK_ENTRY(dt_action_entry_new(DT_ACTION(self), N_("path"), G_CALLBACK(title_changed_callback), self,
                                            _("enter the title of the book"),
@@ -266,15 +261,14 @@ int store(dt_imageio_module_storage_t *self, dt_imageio_module_data_t *sdata, co
     d->vp->jobcode = "export";
     d->vp->imgid = imgid;
     d->vp->sequence = num;
-    d->vp->export_extension = format->extension(fdata);
 
-    gchar *result_filename = dt_variables_expand_path(d->vp, d->filename, TRUE);
+    gchar *result_filename = dt_variables_expand(d->vp, d->filename, TRUE);
     g_strlcpy(filename, result_filename, sizeof(filename));
     g_free(result_filename);
 
     g_strlcpy(dirname, filename, sizeof(dirname));
 
-    const char *ext = d->vp->export_extension;
+    const char *ext = format->extension(fdata);
     char *c = dirname + strlen(dirname);
     for(; c > dirname && *c != '/'; c--)
       ;
@@ -290,14 +284,11 @@ int store(dt_imageio_module_storage_t *self, dt_imageio_module_data_t *sdata, co
     // store away dir.
     g_strlcpy(d->cached_dirname, dirname, sizeof(d->cached_dirname));
 
-    if(!dt_util_strcase_ends_with_extension(filename, ext))
-    {
-      c = filename + strlen(filename);
-      //     for(; c>filename && *c != '.' && *c != '/' ; c--);
-      //     if(c <= filename || *c=='/') c = filename + strlen(filename);
+    c = filename + strlen(filename);
+    //     for(; c>filename && *c != '.' && *c != '/' ; c--);
+    //     if(c <= filename || *c=='/') c = filename + strlen(filename);
 
-      sprintf(c, ".%s", ext);
-    }
+    sprintf(c, ".%s", ext);
 
     // save image to list, in order:
     pair_t *pair = malloc(sizeof(pair_t));
@@ -371,19 +362,12 @@ int store(dt_imageio_module_storage_t *self, dt_imageio_module_data_t *sdata, co
   dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
 
   /* export image to file */
-  if(dt_imageio_export(imgid, filename, format, fdata, high_quality, upscale,
-                       is_scaling, scale_factor,
-                       TRUE, export_masks, icc_type, icc_filename,
-                       icc_intent, self, sdata, num, total, metadata) != 0)
-  {
-    dt_print(DT_DEBUG_ALWAYS,
-             "[imageio_storage_latex] could not export to latex book: '%s'!",
-             filename);
-    dt_control_log(_("could not export to latex book '%s'!"), filename);
-    return 1;
-  }
+  dt_imageio_export(imgid, filename, format, fdata, high_quality, upscale,
+                    is_scaling, scale_factor,
+                    TRUE, export_masks, icc_type, icc_filename,
+                    icc_intent, self, sdata, num, total, metadata);
 
-  dt_print(DT_DEBUG_IMAGEIO, "[export_job] exported to '%s'", filename);
+  dt_print(DT_DEBUG_ALWAYS, "[export_job] exported to `%s'", filename);
   dt_control_log(ngettext("%d/%d exported to `%s'", "%d/%d exported to `%s'",
                           num),
                  num, total, filename);
@@ -445,7 +429,6 @@ void init(dt_imageio_module_storage_t *self)
   dt_lua_register_module_member(darktable.lua_state.state, self, dt_imageio_latex_t, title, char_1024);
 #endif
 }
-
 void *get_params(dt_imageio_module_storage_t *self)
 {
   dt_imageio_latex_t *d = calloc(1, sizeof(dt_imageio_latex_t));

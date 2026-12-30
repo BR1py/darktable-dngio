@@ -1,11 +1,5 @@
 #!/bin/sh
 
-VERSION_FILE="$(dirname "$0")/../DNGIO_VERSION"
-if [ -r "$VERSION_FILE" ]; then
-  cat "$VERSION_FILE"
-  exit 0
-fi
-
 VERSION="$(git describe --tags --dirty --match release-*)"
 
 if [ $? -eq 0 ] ;

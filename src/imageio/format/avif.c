@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    Copyright (C) 2019-2026 darktable developers.
+    Copyright (C) 2019-2025 darktable developers.
 
     Copyright (c) 2019      Andreas Schneider
 
@@ -35,7 +35,7 @@
 
 #define AVIF_MIN_TILE_SIZE 512
 #define AVIF_MAX_TILE_SIZE 3072
-#define AVIF_DEFAULT_TILE_SIZE (AVIF_MIN_TILE_SIZE * 2)
+#define AVIF_DEFAULT_TILE_SIZE AVIF_MIN_TILE_SIZE * 2
 
 DT_MODULE(2)
 
@@ -267,7 +267,6 @@ int write_image(struct dt_imageio_module_data_t *data,
   avifEncoder *encoder = NULL;
   uint8_t *icc_profile_data = NULL;
   avifResult result = AVIF_RESULT_OK;
-  avifRWData output = AVIF_DATA_EMPTY;
   int rc;
 
   const size_t width = d->global.width;
@@ -407,33 +406,6 @@ int write_image(struct dt_imageio_module_data_t *data,
 
   dt_print(DT_DEBUG_IMAGEIO, "[avif colorprofile profile: %s]", dt_colorspaces_get_name(cp->type, filename));
 
-#if AVIF_VERSION >= 1000000
-  /*
-   * HDR10 content light level (clli) metadata.
-   *
-   * For PQ (SMPTE ST 2084) output the float samples are absolute-luminance
-   * encoded, so we can derive the real content light levels from the pixels:
-   *   - MaxCLL  = the brightest single sample (max RGB component) in nits,
-   *   - MaxFALL = the brightest picture's average light level; for a still this
-   *               is the mean over all samples of that per-sample peak.
-   * Players and HDR displays use these to tone-map appropriately. We only write
-   * them for PQ; HLG is relative and has no fixed nit scale.
-   */
-  if(have_nclx
-     && image->transferCharacteristics == AVIF_TRANSFER_CHARACTERISTICS_SMPTE2084)
-  {
-    float max_cll = 0.0f, max_fall = 0.0f;
-    dt_imageio_pq_light_level((const float *)in, (size_t)width * height, &max_cll, &max_fall);
-
-    image->clli.maxCLL  = (uint16_t)CLAMP(roundf(max_cll),  0.0f, 65535.0f);
-    image->clli.maxPALL = (uint16_t)CLAMP(roundf(max_fall), 0.0f, 65535.0f);
-
-    dt_print(DT_DEBUG_IMAGEIO, "[avif HDR10 clli: MaxCLL=%u nits, MaxFALL=%u nits]",
-             image->clli.maxCLL, image->clli.maxPALL);
-  }
-
-#endif
-
   if(!have_nclx)
   {
     /* If we didn't manage to write the color encoding natively we need to fallback to ICC */
@@ -492,12 +464,6 @@ int write_image(struct dt_imageio_module_data_t *data,
   }
 #else
   avifRGBImageAllocatePixels(&rgb);
-  if(!rgb.pixels)
-  {
-    dt_print(DT_DEBUG_IMAGEIO, "avifRGBImageAllocatePixels failed");
-    rc = 1;
-    goto out;
-  }
 #endif
 
   const float max_channel_f = (float)((1 << bit_depth) - 1);
@@ -652,19 +618,19 @@ int write_image(struct dt_imageio_module_data_t *data,
       size_t height_tile_size = AVIF_DEFAULT_TILE_SIZE;
       size_t max_threads;
 
-      if(width >= 8192)
+      if(width >= 6144)
       {
-        width_tile_size = AVIF_MAX_TILE_SIZE;
-      }
-      else if(width >= 6144) {
         width_tile_size = AVIF_MIN_TILE_SIZE * 4;
       }
-      if(height >= 8192)
-      {
-        height_tile_size = AVIF_MAX_TILE_SIZE;
+      else if(width >= 8192) {
+        width_tile_size = AVIF_MAX_TILE_SIZE;
       }
-      else if(height >= 6144) {
+      if(height >= 6144)
+      {
         height_tile_size = AVIF_MIN_TILE_SIZE * 4;
+      }
+      else if(height >= 8192) {
+        height_tile_size = AVIF_MAX_TILE_SIZE;
       }
 
       encoder->tileColsLog2 = floor_log2(width / width_tile_size) / 2;
@@ -691,6 +657,8 @@ int write_image(struct dt_imageio_module_data_t *data,
            encoder->tileColsLog2,
            encoder->tileRowsLog2,
            encoder->maxThreads);
+
+  avifRWData output = AVIF_DATA_EMPTY;
 
   result = avifEncoderWrite(encoder, image, &output);
   if(result != AVIF_RESULT_OK)

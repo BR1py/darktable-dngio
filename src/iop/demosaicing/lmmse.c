@@ -50,8 +50,15 @@
    The default is now 2 times slower than RCD and 2 times faster than AMaZE
 */
 
+#ifdef __GNUC__
+  #pragma GCC push_options
+  #pragma GCC optimize ("fp-contract=fast", "finite-math-only", "no-math-errno")
+#endif
+
+#define LMMSE_OVERLAP 8
 #define BORDER_AROUND 4
 #define LMMSE_TILE_INT (DT_LMMSE_TILESIZE - 2 * BORDER_AROUND)
+#define LMMSE_TILEVALID (LMMSE_TILE_INT - 2 * LMMSE_OVERLAP)
 #define w1 (DT_LMMSE_TILESIZE)
 #define w2 (DT_LMMSE_TILESIZE * 2)
 #define w3 (DT_LMMSE_TILESIZE * 3)
@@ -142,15 +149,9 @@ static void lmmse_demosaic(float *const restrict out,
   const int refine = (mode > DT_LMMSE_REFINE_2) ? mode - 2 : 0;
   const float revscaler = 1.0f / scaler;
 
-  // the overlap must cover how far a wrong value at the tile edge spreads:
-  // 11 pixels from the edge after the basic passes, 1 more per median pass
-  // and at most 3 more per refine step (1 for each of its three passes)
-  const int overlap = 11 - BORDER_AROUND + medians + 3 * refine;
-  const int tilevalid = LMMSE_TILE_INT - 2 * overlap;
-
-  const int num_vertical =   1 + (height - 2 * overlap -1) / tilevalid;
-  const int num_horizontal = 1 + (width  - 2 * overlap -1) / tilevalid;
-  DT_OMP_PRAGMA(parallel num_threads(darktable.num_openmp_threads) firstprivate(width, height, out, in, scaler, revscaler, filters))
+  const int num_vertical =   1 + (height - 2 * LMMSE_OVERLAP -1) / LMMSE_TILEVALID;
+  const int num_horizontal = 1 + (width  - 2 * LMMSE_OVERLAP -1) / LMMSE_TILEVALID;
+  DT_OMP_PRAGMA(parallel firstprivate(width, height, out, in, scaler, revscaler, filters))
   {
     float *qix[6];
     float *buffer = dt_alloc_align_float(DT_LMMSE_TILESIZE * DT_LMMSE_TILESIZE * 6);
@@ -160,16 +161,17 @@ static void lmmse_demosaic(float *const restrict out,
     {
       qix[i] = qix[i - 1] + DT_LMMSE_TILESIZE * DT_LMMSE_TILESIZE;
     }
+    memset(buffer, 0, sizeof(float) * DT_LMMSE_TILESIZE * DT_LMMSE_TILESIZE * 6);
 
     DT_OMP_PRAGMA(for schedule(simd:static) collapse(2))
     for(int tile_vertical = 0; tile_vertical < num_vertical; tile_vertical++)
     {
       for(int tile_horizontal = 0; tile_horizontal < num_horizontal; tile_horizontal++)
       {
-        const int rowStart = tile_vertical * tilevalid;
+        const int rowStart = tile_vertical * LMMSE_TILEVALID;
         const int rowEnd = MIN(rowStart + LMMSE_TILE_INT, height);
 
-        const int colStart = tile_horizontal * tilevalid;
+        const int colStart = tile_horizontal * LMMSE_TILEVALID;
         const int colEnd = MIN(colStart + LMMSE_TILE_INT, width);
 
         const int tileRows = MIN(rowEnd - rowStart, LMMSE_TILE_INT);
@@ -180,17 +182,17 @@ static void lmmse_demosaic(float *const restrict out,
         const int last_rr = tileRows + 2 * BORDER_AROUND;
         const int last_cc = tileCols + 2 * BORDER_AROUND;
 
-        // the passes read buffer margins they never write and the CFA data of
-        // the tile border: start each tile from zeros and load the border, zero
-        // outside the image, or those reads see the thread's previous tile
-        memset(buffer, 0, sizeof(float) * DT_LMMSE_TILESIZE * DT_LMMSE_TILESIZE * 6);
-        for(int rrr = 0, row = rowStart - BORDER_AROUND; rrr < last_rr; rrr++, row++)
+        for(int rrr = BORDER_AROUND, row = rowStart;
+            rrr < tileRows + BORDER_AROUND; rrr++,
+              row++)
         {
-          float *cfa = qix[5] + rrr * DT_LMMSE_TILESIZE;
-          for(int ccc = 0, col = colStart - BORDER_AROUND; ccc < last_cc; ccc++, col++)
+          float *cfa = qix[5] + rrr * DT_LMMSE_TILESIZE + BORDER_AROUND;
+          int idx = row * width + colStart;
+          for(int ccc = BORDER_AROUND;
+              ccc < tileCols + BORDER_AROUND;
+              ccc++, cfa++, idx++)
           {
-            const gboolean inside = row >= 0 && row < height && col >= 0 && col < width;
-            cfa[ccc] = inside ? _calc_gamma(revscaler * in[(size_t)row * width + col], lmmse_gamma_in) : 0.0f;
+            cfa[0] = _calc_gamma(revscaler * in[idx], lmmse_gamma_in);
           }
         }
 
@@ -288,7 +290,7 @@ static void lmmse_demosaic(float *const restrict out,
             p7 = vlp[ w2];
             p8 = vlp[ w3];
             p9 = vlp[ w4];
-            mu = (p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9) * 0x1.c71c72p-4f; // / 9.0f;
+            mu = (p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9) / 9.0f;
             vx = 1e-7f + sqrf(p1 - mu) + sqrf(p2 - mu) + sqrf(p3 - mu) + sqrf(p4 - mu) + sqrf(p5 - mu) + sqrf(p6 - mu) + sqrf(p7 - mu) + sqrf(p8 - mu) + sqrf(p9 - mu);
             p1 -= vdiff[-w4];
             p2 -= vdiff[-w3];
@@ -542,10 +544,10 @@ static void lmmse_demosaic(float *const restrict out,
 
         // write result to out
         // For the outermost tiles in all directions we also write the otherwise overlapped area
-        const int first_vertical =   rowStart + ((tile_vertical == 0)                    ? BORDER_AROUND : overlap);
-        const int last_vertical =    rowEnd   - ((tile_vertical == num_vertical - 1)     ? BORDER_AROUND : overlap);
-        const int first_horizontal = colStart + ((tile_horizontal == 0)                  ? BORDER_AROUND : overlap);
-        const int last_horizontal =  colEnd   - ((tile_horizontal == num_horizontal - 1) ? BORDER_AROUND : overlap);
+        const int first_vertical =   rowStart + ((tile_vertical == 0)                    ? BORDER_AROUND : LMMSE_OVERLAP);
+        const int last_vertical =    rowEnd   - ((tile_vertical == num_vertical - 1)     ? BORDER_AROUND : LMMSE_OVERLAP);
+        const int first_horizontal = colStart + ((tile_horizontal == 0)                  ? BORDER_AROUND : LMMSE_OVERLAP);
+        const int last_horizontal =  colEnd   - ((tile_horizontal == num_horizontal - 1) ? BORDER_AROUND : LMMSE_OVERLAP);
         for(int row = first_vertical, rr = row - rowStart + BORDER_AROUND; row < last_vertical; row++, rr++)
         {
           float *dest = out + 4 * (row * width + first_horizontal);
@@ -567,8 +569,15 @@ static void lmmse_demosaic(float *const restrict out,
   }
 }
 
+// revert specific aggressive optimizing
+#ifdef __GNUC__
+  #pragma GCC pop_options
+#endif
+
 #undef LMMSE_TILE_INT
+#undef LMMSE_OVERLAP
 #undef BORDER_AROUND
+#undef LMMSE_TILEVALID
 #undef w1
 #undef w2
 #undef w3

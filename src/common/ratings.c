@@ -103,7 +103,7 @@ static void _pop_undo(gpointer user_data,
 static void _ratings_undo_data_free(gpointer data)
 {
   GList *l = (GList *)data;
-  g_list_free_full(l, free);
+  g_list_free(l);
 }
 
 static int _ratings_effective(const int old_rating,
@@ -131,7 +131,6 @@ static void _ratings_log_multi(const GList *imgs,
 {
   const guint count = g_list_length((GList *)imgs);
   int effective = -1;
-  gboolean mixed = FALSE;
 
   for(const GList *images = imgs; images; images = g_list_next(images))
   {
@@ -140,27 +139,15 @@ static void _ratings_log_multi(const GList *imgs,
 
     if(effective == -1)
       effective = e;
-    else if(effective != e)
-      mixed = TRUE;
   }
 
   if(rating == DT_VIEW_REJECT)
   {
-    if(toggle) /* all were rejected → un-reject */
-      dt_control_log(ngettext("unrejecting %d image",
-                              "unrejecting %d images", count), count);
-    else
-      dt_control_log(ngettext("rejecting %d image",
-                              "rejecting %d images", count), count);
-  }
-  else if(mixed)
-  {
-    dt_control_log(ngettext("applying ratings to %d image",
-                            "applying ratings to %d images", count), count);
+    dt_control_log(ngettext("rejecting %d image",
+                            "rejecting %d images", count), count);
   }
   else
   {
-    /* Map internal effective values to display star number */
     int display = effective;
     if(effective == DT_RATINGS_UNREJECT)
       display = DT_VIEW_DESERT;

@@ -16,19 +16,15 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-#include "common/gdk_event_utils.h"
-
 #include "bauhaus/bauhaus.h"
 #include "common/collection.h"
 #include "common/colorspaces.h"
 #include "common/darktable.h"
 #include "common/debug.h"
-#include "common/presets.h"
 #include "common/styles.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "control/signal.h"
-#include "develop/develop.h"
 #include "dtgtk/button.h"
 #include "dtgtk/stylemenu.h"
 #include "gui/accelerators.h"
@@ -36,8 +32,6 @@
 #include "imageio/imageio_module.h"
 #include "libs/lib.h"
 #include "libs/lib_api.h"
-#include "views/view.h"
-
 #include <gdk/gdkkeysyms.h>
 #include <gtk/gtk.h>
 #include <stdlib.h>
@@ -45,7 +39,7 @@
 
 #include <glib.h>
 
-DT_MODULE(10)
+DT_MODULE(8)
 
 typedef enum dt_export_batch_cols_t
 {
@@ -67,12 +61,11 @@ typedef struct dt_lib_export_t
   GtkWidget *storage, *format;
   int format_lut[128];
   uint32_t max_allowed_width , max_allowed_height;
-  GtkWidget *upscale, *profile, *pq_peak, *intent, *style, *style_mode;
+  GtkWidget *upscale, *profile, *intent, *style, *style_mode;
   dt_gui_collapsible_section_t cs;
   GtkWidget *batch_treeview;
   GtkButton *export_button, *batch_export_button;
   GtkWidget *storage_extra_container, *format_extra_container;
-  GtkWidget *global_options;
   GtkWidget *high_quality;
   GtkWidget *export_masks;
   char *metadata_export;
@@ -259,95 +252,72 @@ static void _export_enable_callback(gpointer instance, dt_lib_module_t *self)
   dt_lib_gui_queue_update(self);
 }
 
-// the shortest representation that rounds back to the same double, in plain
-// decimal notation. the scale sanitizer (_scale_changed()) cannot parse
-// exponent notation, and %.17g would expand "0.33" to its exact but
-// unreadable "0.33000000000000002". values with no plain representation
-// within 17 decimal places fall back to %.17g
-static char *_format_scale(const double v)
+gboolean _is_int(double value)
 {
-  char buf[64];
-  char fmt[16];
-
-  for(int prec = 1; prec <= 17; prec++)
-  {
-    // g_ascii_formatd does not implement the '*' width/precision specifiers
-    snprintf(fmt, sizeof(fmt), "%%.%dg", prec);
-    g_ascii_formatd(buf, sizeof(buf), fmt, v);
-    if(!strchr(buf, 'e') && g_ascii_strtod(buf, NULL) == v)
-      return g_strdup(buf);
-  }
-  for(int prec = 1; prec <= 17; prec++)
-  {
-    snprintf(fmt, sizeof(fmt), "%%.%df", prec);
-    g_ascii_formatd(buf, sizeof(buf), fmt, v);
-    if(g_ascii_strtod(buf, NULL) == v)
-      return g_strdup(buf);
-  }
-
-  g_ascii_formatd(buf, sizeof(buf), "%.17g", v);
-  return g_strdup(buf);
-}
-
-// the scale string is part of the preset identity: the params blob is
-// compared byte-for-byte against the stored presets to decide which preset
-// is active, so equivalent spellings of the same value must serialize to
-// the same string or the active-preset label flickers. each piece is
-// therefore re-emitted with an exact round trip and a unit denominator is
-// dropped, so "2.0", "2" and "2/1" collapse to one string.
-// shortcut: unreduced fractions stay unreduced ("2/4" != "1/2"); reducing
-// would need rational reconstruction, and the spelling variants that occur
-// in practice are covered
-static char *_scale_canonical(const char *const scale_str)
-{
-  const char *pdiv = strchr(scale_str, '/');
-  char num[64] = "";
-  char den[64] = "";
-
-  if(pdiv)
-  {
-    g_strlcpy(num, scale_str, MIN(sizeof(num), (size_t)(pdiv - scale_str) + 1));
-    g_strlcpy(den, pdiv + 1, sizeof(den));
-  }
-  else
-  {
-    g_strlcpy(num, scale_str, sizeof(num));
-  }
-
-  char *num_str = NULL;
-  char *den_str = NULL;
-  // the entry and the export parser accept both separators; normalize to
-  // '.' and parse with the ascii functions so the canonical string never
-  // depends on the locale
-  g_strdelimit(num, ",", '.');
-  g_strdelimit(den, ",", '.');
-  if(num[0])
-    num_str = _format_scale(g_ascii_strtod(num, NULL));
-  if(den[0])
-    den_str = _format_scale(g_ascii_strtod(den, NULL));
-
-  char *result;
-  if(!den[0] || !strcmp(den_str, "1"))
-    result = g_strdup(num_str ? num_str : "");
-  else
-    result = g_strconcat(num_str ? num_str : "", "/", den_str, NULL);
-
-  g_free(num_str);
-  g_free(den_str);
-  return result;
+  return (value == (int)value);
 }
 
 static void _scale_optim()
 {
-  gchar *const scale = dt_conf_get_string(CONFIG_PREFIX "resizing_factor");
-  gchar *const canonical = _scale_canonical(scale);
-  g_free(scale);
+  double num = 1.0, denum = 1.0;
+  dt_imageio_resizing_factor_get_and_parsing(&num, &denum);
+  gchar *scale_str = dt_conf_get_string(CONFIG_PREFIX "resizing_factor");
+  gchar _str[6] = "";
 
-  dt_conf_set_string(CONFIG_PREFIX "resizing_factor", canonical);
-  g_free(canonical);
+  gchar *pdiv = strchr(scale_str, '/');
+
+  gchar scale_buf[64] = "";
+  if(pdiv == NULL)
+  {
+    if(_is_int(num) && num > 0.0)
+    {
+      sprintf(_str, "%d", (int) num);
+      g_strlcat(scale_buf, _str, sizeof(scale_buf));
+    }
+    else
+    {
+      g_strlcat(scale_buf, scale_str, sizeof(scale_buf));
+    }
+  }
+  else if(pdiv-scale_str == 0)
+  {
+    if(_is_int(denum) && denum > 0.0)
+    {
+      sprintf(_str, "%d", (int) denum);
+      g_strlcat(scale_buf, _str, sizeof(scale_buf));
+    }
+    else
+    {
+      g_strlcat(scale_buf, "1/", sizeof(scale_buf));
+      g_strlcat(scale_buf, pdiv+1, sizeof(scale_buf));
+    }
+  }
+  else
+  {
+    if(_is_int(num) && num > 0.0)
+    {
+      sprintf(_str, "%d", (int) num);
+      g_strlcat(scale_buf, _str, sizeof(scale_buf));
+    }
+    else
+    {
+      g_strlcat(scale_buf, scale_str, sizeof(scale_buf));
+    }
+    g_strlcat(scale_buf, "/", sizeof(scale_buf));
+    if(_is_int(denum) && denum > 0.0)
+    {
+      sprintf(_str, "%d", (int) denum);
+      g_strlcat(scale_buf, _str, sizeof(scale_buf));
+    }
+    else
+    {
+      g_strlcat(scale_buf, pdiv+1, sizeof(scale_buf));
+    }
+  }
+  dt_conf_set_string(CONFIG_PREFIX "resizing_factor", scale_buf);
+
+  free(scale_str);
 }
-
-static void _scale_changed(GtkEntry *spin, dt_lib_export_t *d);
 
 static void _export_with_current_settings(dt_lib_module_t *self)
 {
@@ -446,25 +416,20 @@ static void _export_with_current_settings(dt_lib_module_t *self)
     dt_conf_get_int(CONFIG_PREFIX "icctype");
   gchar *icc_filename = dt_conf_get_string(CONFIG_PREFIX "iccprofile");
   const dt_iop_color_intent_t icc_intent = dt_conf_get_int(CONFIG_PREFIX "iccintent");
-  const int pq_peak_nits = dt_conf_get_int(CONFIG_PREFIX "pq_peak_nits");
 
   GList *list = dt_act_on_get_images(TRUE, TRUE, TRUE);
   dt_control_export(list, max_width, max_height, format_index, storage_index,
                     high_quality, upscale, scaledimension,
                     is_scaling, scale_factor,
                     export_masks, style, style_append,
-                    icc_type, icc_filename, icc_intent, pq_peak_nits,
+                    icc_type, icc_filename, icc_intent,
                     d->metadata_export);
 
   g_free(icc_filename);
 
   _scale_optim();
-  // the sanitizer in _scale_changed() only round-trips plain decimals and
-  // fractions, so do not feed it the canonical value written above
-  g_signal_handlers_block_by_func(d->scale, _scale_changed, d);
   gtk_entry_set_text(GTK_ENTRY(d->scale),
                      dt_conf_get_string_const(CONFIG_PREFIX "resizing_factor"));
-  g_signal_handlers_unblock_by_func(d->scale, _scale_changed, d);
 }
 
 static void _export_with_preset(const gchar *preset_name, dt_lib_module_t *self)
@@ -474,13 +439,21 @@ static void _export_with_preset(const gchar *preset_name, dt_lib_module_t *self)
   // get current settings from the GUI
   int params_size;
   void *params = get_params(self, &params_size);
-  // not in params when the current profile cannot be PQ
-  const int pq_peak_nits = dt_conf_get_int(CONFIG_PREFIX "pq_peak_nits");
 
-  void *op_params = NULL;
-  int op_params_size = 0;
-  if(dt_presets_get_params_any_version("export", preset_name, &op_params, &op_params_size))
+  sqlite3_stmt *stmt;
+  DT_DEBUG_SQLITE3_PREPARE_V2(
+      dt_database_get(darktable.db),
+      "SELECT op_params"
+      " FROM data.presets"
+      " WHERE operation='export'"
+      " AND name = ?1", -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, preset_name, -1, SQLITE_TRANSIENT);
+
+  if(sqlite3_step(stmt) == SQLITE_ROW)
   {
+    const void *op_params = (void *)sqlite3_column_blob(stmt, 0);
+    const size_t op_params_size = sqlite3_column_bytes(stmt, 0);
+
     set_params(self, op_params, op_params_size);
 
     gboolean login = TRUE;
@@ -492,11 +465,10 @@ static void _export_with_preset(const gchar *preset_name, dt_lib_module_t *self)
     else
       dt_control_log(_("could not login to storage `%s'!"), d->storage_module->name(d->storage_module));
   }
-  g_free(op_params);
+  sqlite3_finalize(stmt);
 
   // restore previous settings
   set_params(self, params, params_size);
-  dt_bauhaus_slider_set(d->pq_peak, pq_peak_nits);
 }
 
 static void _export_button_clicked(GtkWidget *widget, dt_lib_module_t *self)
@@ -535,13 +507,11 @@ static void _scale_changed(GtkEntry *spin,
   const char *validSign = ",.0123456789";
   const gchar *value = gtk_entry_get_text(spin);
 
-  const int len = strlen(value);
+  const int len = sizeof(value);
   int i, j = 0, idec = 0, idiv = 0, pdiv = 0;
-  char new_value[64] = "";
+  char new_value[30] = "";
 
-  // bound j by the buffer: len is the whole entry now, not a pointer-sized
-  // fragment of it
-  for(i = 0; i < len && j < (int)sizeof(new_value) - 1; i++)
+  for(i = 0; i < len; i++)
   {
     char *val = strchr(validSign, value[i]);
     if(val == NULL)
@@ -596,12 +566,11 @@ static void _scale_changed(GtkEntry *spin,
 static void _width_changed(GtkEditable *entry, gpointer user_data);
 static void _height_changed(GtkEditable *entry, gpointer user_data);
 
-static void _scale_mdlclick_cb(GtkGestureSingle *gesture, int n_press,
-                                  double x, double y,
-                                  dt_lib_export_t *d)
+static gboolean _scale_mdlclick(GtkEntry *spin,
+                                GdkEventButton *event,
+                                dt_lib_export_t *d)
 {
-  GtkWidget *spin = dt_gui_get_widget(gesture);
-  if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_MIDDLE)
+  if(event->button == GDK_BUTTON_MIDDLE)
   {
     dt_conf_set_string(CONFIG_PREFIX "resizing_factor", "1");
     g_signal_handlers_block_by_func(spin, _scale_changed, d);
@@ -610,44 +579,46 @@ static void _scale_mdlclick_cb(GtkGestureSingle *gesture, int n_press,
   }
   else
   {
-    _scale_changed(GTK_ENTRY(spin), d);
+    _scale_changed(spin, d);
   }
+  return FALSE;
 }
 
-static void _widht_mdlclick_cb(GtkGestureSingle *gesture, int n_press,
-                                  double x, double y,
-                                  dt_lib_export_t *d)
+static gboolean _widht_mdlclick(GtkEntry *spin,
+                                GdkEventButton *event,
+                                gpointer user_data)
 {
-  GtkWidget *spin = dt_gui_get_widget(gesture);
-  if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_MIDDLE)
+  if(event->button == GDK_BUTTON_MIDDLE)
   {
     dt_conf_set_int(CONFIG_PREFIX "width", 0);
-    g_signal_handlers_block_by_func(spin, _width_changed, d);
+    g_signal_handlers_block_by_func(spin, _width_changed, user_data);
     gtk_entry_set_text(GTK_ENTRY(spin), "0");
-    g_signal_handlers_unblock_by_func(spin, _width_changed, d);
+    g_signal_handlers_unblock_by_func(spin, _width_changed, user_data);
   }
   else
   {
-    _width_changed(GTK_EDITABLE(spin), d);
+    _width_changed(GTK_EDITABLE(spin), user_data);
   }
+
+  return FALSE;
 }
 
-static void _height_mdlclick_cb(GtkGestureSingle *gesture, int n_press,
-                                   double x, double y,
-                                   dt_lib_export_t *d)
+static gboolean _height_mdlclick(GtkEntry *spin,
+                                 GdkEventButton *event,
+                                 gpointer user_data)
 {
-  GtkWidget *spin = dt_gui_get_widget(gesture);
-  if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_MIDDLE)
+  if(event->button == GDK_BUTTON_MIDDLE)
   {
     dt_conf_set_int(CONFIG_PREFIX "height", 0);
-    g_signal_handlers_block_by_func(spin, _height_changed, d);
+    g_signal_handlers_block_by_func(spin, _height_changed, user_data);
     gtk_entry_set_text(GTK_ENTRY(spin), "0");
-    g_signal_handlers_unblock_by_func(spin, _height_changed, d);
+    g_signal_handlers_unblock_by_func(spin, _height_changed, user_data);
   }
   else
   {
-    _height_changed(GTK_EDITABLE(spin), d);
+    _height_changed(GTK_EDITABLE(spin), user_data);
   }
+  return FALSE;
 }
 
 static void _size_in_px_update(dt_lib_export_t *d)
@@ -671,11 +642,11 @@ static void _size_in_px_update(dt_lib_export_t *d)
   }
 }
 
-static void _set_dimensions(dt_lib_export_t *d,
-                            const uint32_t max_width,
-                            const uint32_t max_height,
-                            const uint32_t print_dpi,
-                            const gchar *scale)
+void _set_dimensions(dt_lib_export_t *d,
+                     const uint32_t max_width,
+                     const uint32_t max_height,
+                     const uint32_t print_dpi,
+                     const gchar *scale)
 {
   gchar *max_width_char = g_strdup_printf("%u", max_width);
   gchar *max_height_char = g_strdup_printf("%u", max_height);
@@ -701,7 +672,7 @@ static void _set_dimensions(dt_lib_export_t *d,
 }
 
 
-static void _size_update_display(dt_lib_export_t *self)
+void _size_update_display(dt_lib_export_t *self)
 {
   const dt_dimensions_type_t d_type =
     (dt_dimensions_type_t)dt_bauhaus_combobox_get(self->dimensions_type);
@@ -761,9 +732,6 @@ void gui_reset(dt_lib_module_t *self)
   dt_bauhaus_combobox_set(d->intent,
                           dt_confgen_get_int(CONFIG_PREFIX "iccintent",
                                              DT_DEFAULT) + 1);
-
-  dt_bauhaus_slider_set(d->pq_peak, dt_confgen_get_int(CONFIG_PREFIX "pq_peak_nits",
-                                                       DT_DEFAULT));
 
   // iccprofile
   const int icctype = dt_confgen_get_int(CONFIG_PREFIX "icctype", DT_DEFAULT);
@@ -842,10 +810,6 @@ static void set_format_by_name(dt_lib_export_t *d,
 
   // Let's also update combination of storage/format dimension restrictions
   _update_dimensions(d);
-
-  const gboolean show_global_options =
-    !(module->flags(NULL) & FORMAT_FLAGS_NO_GLOBAL_OPTIONS);
-  gtk_widget_set_visible(d->global_options, show_global_options);
 
   // only some modules support export of masks set it to 0 when
   // insensitive and restore when making it sensitive again. this
@@ -1016,28 +980,7 @@ static void _storage_changed(GtkWidget *widget, dt_lib_module_t *self)
   dt_lib_gui_queue_update(self);
 }
 
-// the PQ peak only matters when the export may be PQ
-static gboolean _export_may_be_pq(const dt_colorspaces_color_profile_type_t icctype)
-{
-  return icctype == DT_COLORSPACE_NONE || dt_colorspaces_hdr_transfer(icctype) == DT_HDR_PQ;
-}
-
-// the PQ peak this machine exports with: the conf value, or the config
-// default when the key was never written. the slider clamps an unset conf
-// to its minimum, so params must not store the raw 0 or presets stop
-// matching across machines that did and did not write the key
-static int _pq_peak_effective(void)
-{
-  const int pq = dt_conf_get_int(CONFIG_PREFIX "pq_peak_nits");
-  return pq != 0 ? pq : dt_confgen_get_int(CONFIG_PREFIX "pq_peak_nits", DT_DEFAULT);
-}
-
-static void _update_pq_peak_visibility(dt_lib_export_t *d)
-{
-  gtk_widget_set_visible(d->pq_peak, _export_may_be_pq(dt_conf_get_int(CONFIG_PREFIX "icctype")));
-}
-
-static void _set_profile_conf(GtkWidget *widget)
+static void _profile_changed(GtkWidget *widget, dt_lib_export_t *d)
 {
   int pos = dt_bauhaus_combobox_get(widget);
   if(pos > 0)
@@ -1061,21 +1004,6 @@ static void _set_profile_conf(GtkWidget *widget)
   }
   dt_conf_set_int(CONFIG_PREFIX "icctype", DT_COLORSPACE_NONE);
   dt_conf_set_string(CONFIG_PREFIX "iccprofile", "");
-}
-
-static void _profile_changed(GtkWidget *widget, dt_lib_export_t *d)
-{
-  _set_profile_conf(widget);
-  _update_pq_peak_visibility(d);
-}
-
-static void _pq_peak_changed(GtkWidget *widget, dt_lib_export_t *d)
-{
-  dt_conf_set_int(CONFIG_PREFIX "pq_peak_nits", (int)roundf(dt_bauhaus_slider_get(widget)));
-  // colorout reads the peak when it commits, and a soft proof to a PQ
-  // profile renders with it too
-  if(dt_view_get_current() == DT_VIEW_DARKROOM)
-    dt_dev_reprocess_all(darktable.develop);
 }
 
 static void _dimensions_type_changed(GtkWidget *widget,
@@ -1256,43 +1184,42 @@ static void _update_style(const dt_stylemenu_data_t *menu_data)
   _update_style_label(menu_data->user_data,menu_data->name);
 }
 
-static void _apply_style_activate_callback(GSimpleAction *action,
-                                           GVariant *parameter,
-                                           gpointer user_data)
+static void _apply_style_activate_callback(GtkMenuItem *menuitem,
+                                           const dt_stylemenu_data_t *menu_data)
 {
-  const dt_stylemenu_data_t *menu_data = (dt_stylemenu_data_t *)g_variant_get_uint64(parameter);
-
-  _update_style(menu_data);
-  dtgtk_stylemenu_free_menu_data();
+  GdkEvent *event = gtk_get_current_event();
+  if(event && event->type == GDK_KEY_PRESS)
+  {
+    _update_style(menu_data);
+  }
+  gdk_event_free(event);
 }
 
-static void _style_popupmenu_callback(GtkWidget *w,
-                                      gpointer user_data)
+static gboolean _apply_style_button_callback(GtkMenuItem *menuitem,
+                                             GdkEventButton *event,
+                                             const dt_stylemenu_data_t *menu_data)
 {
-  GActionGroup *action_group = gtk_widget_get_action_group(w, "styles");
-  if(action_group == NULL)
+  if(event->button == GDK_BUTTON_PRIMARY)
   {
-    GActionEntry action_entries[] =
-    {
-      { "activate", _apply_style_activate_callback, "t", NULL },
-    };
-
-    action_group = G_ACTION_GROUP(g_simple_action_group_new());
-    g_action_map_add_action_entries(G_ACTION_MAP(action_group),
-                                    action_entries,
-                                    G_N_ELEMENTS(action_entries),
-                                    NULL);
-    gtk_widget_insert_action_group(w, 
-                                   "styles",
-                                   G_ACTION_GROUP(action_group));
-    g_object_unref(action_group);
+    _update_style(menu_data);
   }
-
-  /* if we got any styles, lets popup menu for selection */
-  GtkWidget *popover_menu = dtgtk_build_style_popover_menu(w, TRUE, user_data);
-  if(popover_menu)
+  else
   {
-    gtk_popover_popup(GTK_POPOVER(popover_menu));
+    //??? dt_shortcut_copy_lua(NULL, name);
+  }
+  return FALSE;
+}
+
+static void _style_popupmenu_callback(GtkWidget *w, gpointer user_data)
+{
+  /* if we got any styles, lets popup menu for selection */
+  GtkMenuShell *menu = dtgtk_build_style_menu_hierarchy(TRUE,
+                                                        _apply_style_activate_callback,
+                                                        _apply_style_button_callback,
+                                                        user_data);
+  if(menu)
+  {
+    dt_gui_menu_popup(GTK_MENU(menu), w, GDK_GRAVITY_SOUTH_WEST, GDK_GRAVITY_NORTH_WEST);
   }
   else
     dt_control_log(_("no styles have been created yet"));
@@ -1348,11 +1275,8 @@ static void _on_storage_list_changed(gpointer instance,
   dt_bauhaus_combobox_set(d->storage, dt_imageio_get_index_of_storage(storage));
 }
 
-static void _menuitem_preferences(GSimpleAction *action,
-                                  GVariant *parameter,
-                                  gpointer user_data)
+static void _menuitem_preferences(GtkMenuItem *menuitem, dt_lib_module_t *self)
 {
-  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
   dt_lib_export_t *d = self->data;
   const gchar *name = dt_bauhaus_combobox_get_text(d->storage);
   const gboolean ondisk = name
@@ -1441,10 +1365,18 @@ static void _fill_batch_export_list(dt_lib_module_t *self)
   gtk_list_store_clear(GTK_LIST_STORE(model));
   gboolean has_active = FALSE;
 
-  GList *names = dt_presets_version_names("export", self->version(), FALSE);
-  for(const GList *l = names; l; l = g_list_next(l))
+  sqlite3_stmt *stmt;
+  DT_DEBUG_SQLITE3_PREPARE_V2(
+      dt_database_get(darktable.db),
+      "SELECT name"
+      " FROM data.presets"
+      " WHERE operation='export'"
+      " AND op_version = ?1"
+      " ORDER BY name", -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, self->version());
+  while(sqlite3_step(stmt) == SQLITE_ROW)
   {
-    const char *name = l->data;
+    const char *name = (char *)sqlite3_column_text(stmt, 0);
 
     gchar *setting = g_strdup_printf(CONFIG_PREFIX "batch_%s", name);
     gboolean active = dt_conf_get_bool(setting);
@@ -1469,7 +1401,7 @@ static void _fill_batch_export_list(dt_lib_module_t *self)
       }
     }
   }
-  g_list_free_full(names, g_free);
+  sqlite3_finalize(stmt);
 
   gtk_widget_set_sensitive(GTK_WIDGET(d->batch_export_button), has_active);
 
@@ -1491,12 +1423,12 @@ static void _export_presets_changed_callback(gpointer instance, gpointer module,
     _fill_batch_export_list(self);
 }
 
-void set_preferences(GMenu *menu, GActionGroup *action_group, dt_lib_module_t *self)
+void set_preferences(void *menu, dt_lib_module_t *self)
 {
-  GSimpleAction *action = g_simple_action_new("preferences", NULL);
-  g_signal_connect(action, "activate", G_CALLBACK(_menuitem_preferences), self);
-  g_action_map_add_action(G_ACTION_MAP(action_group), G_ACTION(action));
-  g_menu_append(menu, _("preferences..."), "presets.preferences");
+  GtkWidget *mi = gtk_menu_item_new_with_label(_("preferences..."));
+  g_signal_connect(G_OBJECT(mi), "activate",
+                   G_CALLBACK(_menuitem_preferences), self);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
 }
 
 void gui_init(dt_lib_module_t *self)
@@ -1535,8 +1467,8 @@ void gui_init(dt_lib_module_t *self)
   dt_bauhaus_widget_set_label(d->format, NULL, N_("file format"));
   gtk_widget_set_tooltip_markup(GTK_WIDGET(d->format),
     _("images will be exported according to the format specified here\n\n"
-      "when exporting to AVIF, EXR, HEIF, JPEG XL, or XCF, selecting\n"
-      "specific metadata is not currently possible\n\n"
+      "when exporting to AVIF, EXR, JPEG XL, or XCF, selecting specific\n"
+      "metadata is not currently possible\n\n"
       "for these formats, no metadata fields will be included\n"
       "unless the user selects <b>all</b> of the metadata checkboxes in\n"
       "the export module preferences"));
@@ -1680,22 +1612,6 @@ void gui_init(dt_lib_module_t *self)
   gtk_widget_set_tooltip_markup(d->profile, tooltip);
   g_free(tooltip);
 
-  //  Add PQ peak slider
-
-  d->pq_peak = dt_bauhaus_slider_new_action(DT_ACTION(self), 203.f, 10000.f, 1.f,
-                                            dt_confgen_get_int(CONFIG_PREFIX "pq_peak_nits",
-                                                               DT_DEFAULT), 0);
-  dt_bauhaus_widget_set_label(d->pq_peak, NULL, N_("PQ peak"));
-  dt_bauhaus_slider_set_log_curve(d->pq_peak);
-  dt_bauhaus_slider_set_format(d->pq_peak, _(" nits"));
-  // the effective value: an unset key would clamp to the slider minimum
-  // and display a value that params never store
-  dt_bauhaus_slider_set(d->pq_peak, _pq_peak_effective());
-  gtk_widget_set_tooltip_text(d->pq_peak,
-                              _("the brightest highlight of a PQ (HDR) export, in nits.\n"
-                                "tone mappers that follow the output map their white to it.\n"
-                                "HLG exports always peak at 1000 nits."));
-
   //  Add intent combo
 
   DT_BAUHAUS_COMBOBOX_NEW_FULL
@@ -1735,13 +1651,10 @@ void gui_init(dt_lib_module_t *self)
 
   //  Add style combo
 
-  GtkWidget *styles_button = dtgtk_button_new_full(dtgtk_cairo_paint_styles, 0, NULL,
-      &(dtgtk_button_config_t){
-        .tooltip = _("select style to be applied on export"),
-        .clicked_cb = G_CALLBACK(_style_popupmenu_callback),
-        .clicked_data = (gpointer)d,
-      });
+  GtkWidget *styles_button = dtgtk_button_new(dtgtk_cairo_paint_styles, 0, NULL);
   gtk_widget_set_halign(styles_button,GTK_ALIGN_END);
+  g_signal_connect(G_OBJECT(styles_button), "clicked", G_CALLBACK(_style_popupmenu_callback), (gpointer)d);
+  gtk_widget_set_tooltip_text(styles_button, _("select style to be applied on export"));
 //  dt_gui_add_help_link(styles, "bottom_panel_styles");
   GtkBox *style_box = (GtkBox*)gtk_box_new(GTK_ORIENTATION_HORIZONTAL,0);
   gtk_widget_set_tooltip_text(GTK_WIDGET(style_box), _("temporary style to use while exporting"));
@@ -1762,8 +1675,6 @@ void gui_init(dt_lib_module_t *self)
   //  Set callback signals
   g_signal_connect(G_OBJECT(d->profile), "value-changed",
                    G_CALLBACK(_profile_changed), (gpointer)d);
-  g_signal_connect(G_OBJECT(d->pq_peak), "value-changed",
-                   G_CALLBACK(_pq_peak_changed), (gpointer)d);
 
   // Export button
   d->export_button = GTK_BUTTON(dt_action_button_new
@@ -1772,19 +1683,16 @@ void gui_init(dt_lib_module_t *self)
                                  NULL,
                                  GDK_KEY_e, GDK_CONTROL_MASK));
 
-  d->global_options = dt_gui_vbox
-    (dt_ui_section_label_new(C_("section", "global options")),
-     d->dimensions_type, d->px_size, d->print_size, d->scale, d->size_in_px,
-     d->upscale, d->high_quality, d->export_masks,
-     d->profile, d->pq_peak, d->intent,
-     style_box, d->style_mode);
-
   self->widget = dt_gui_vbox
     (dt_ui_section_label_new(C_("section", "storage options")),
      d->storage, d->storage_extra_container,
      dt_ui_section_label_new(C_("section", "format options")),
      d->format, d->format_extra_container,
-     d->global_options,
+     dt_ui_section_label_new(C_("section", "global options")),
+     d->dimensions_type, d->px_size, d->print_size, d->scale, d->size_in_px,
+     d->upscale, d->high_quality, d->export_masks,
+     d->profile, d->intent,
+     style_box, d->style_mode,
      d->export_button);
 
   // multi-preset export
@@ -1828,11 +1736,22 @@ void gui_init(dt_lib_module_t *self)
 
   dt_gui_box_add(d->cs.container, view, d->batch_export_button);
 
-  dt_gui_connect_click_all(d->width, _widht_mdlclick_cb, NULL, d);
-  dt_gui_connect_click_all(d->height, _height_mdlclick_cb, NULL, d);
-  dt_gui_connect_click_all(d->print_width, _widht_mdlclick_cb, NULL, d);
-  dt_gui_connect_click_all(d->print_height, _height_mdlclick_cb, NULL, d);
-  dt_gui_connect_click_all(d->scale, _scale_mdlclick_cb, NULL, d);
+  gtk_widget_add_events(d->width, GDK_BUTTON_PRESS_MASK);
+  gtk_widget_add_events(d->height, GDK_BUTTON_PRESS_MASK);
+  gtk_widget_add_events(d->print_width, GDK_BUTTON_PRESS_MASK);
+  gtk_widget_add_events(d->print_height, GDK_BUTTON_PRESS_MASK);
+  gtk_widget_add_events(d->scale, GDK_BUTTON_PRESS_MASK);
+
+  g_signal_connect(G_OBJECT(d->width), "button-press-event",
+                   G_CALLBACK(_widht_mdlclick), (gpointer)d);
+  g_signal_connect(G_OBJECT(d->height), "button-press-event",
+                   G_CALLBACK(_height_mdlclick), (gpointer)d);
+  g_signal_connect(G_OBJECT(d->print_width), "button-press-event",
+                   G_CALLBACK(_widht_mdlclick), (gpointer)d);
+  g_signal_connect(G_OBJECT(d->print_height), "button-press-event",
+                   G_CALLBACK(_height_mdlclick), (gpointer)d);
+  g_signal_connect(G_OBJECT(d->scale), "button-press-event",
+                   G_CALLBACK(_scale_mdlclick), (gpointer)d);
 
   // this takes care of keeping hidden widgets hidden
   gtk_widget_show_all(self->widget);
@@ -1875,7 +1794,6 @@ void gui_init(dt_lib_module_t *self)
   }
 
   g_free(iccfilename);
-  _update_pq_peak_visibility(d);
 
   // style
   // set it to none if the var is not set or the style doesn't exist anymore
@@ -1924,67 +1842,6 @@ void gui_cleanup(dt_lib_module_t *self)
   self->data = NULL;
 }
 
-// the params blob packs strings between its int32_t fields, so these sit at
-// any byte offset and must not be dereferenced in place
-static int32_t _read_int32(const char **buf)
-{
-  int32_t v;
-  memcpy(&v, *buf, sizeof(v));
-  *buf += sizeof(v);
-  return v;
-}
-
-// zero bytes that string semantics ignore but the byte comparison in
-// dt_lib_get_active_preset_name() does not: everything after the NUL of the
-// style string inside style[128], and the four padding bytes at the end of
-// the disk blob (between onsave_action and the trimmed vp pointer, see
-// src/imageio/storage/disk.c). get_params() never emits these, but stored
-// presets can carry them from the build or source that wrote them and then
-// never match again
-static void _scrub_padding_garbage(void *params)
-{
-  const char *scan = (const char *)params;
-  scan += 10 * sizeof(int32_t);
-  scan += strlen(scan) + 1; // scale
-  scan += strlen(scan) + 1; // metadata_export
-  scan += strlen(scan) + 1; // iccfilename
-  scan += strlen(scan) + 1; // format name
-  const char *const sname = scan;
-  scan += strlen(scan) + 1; // storage name
-  (void)_read_int32(&scan); // fversion
-  (void)_read_int32(&scan); // sversion
-  const int32_t fsize = _read_int32(&scan);
-  const int32_t ssize = _read_int32(&scan);
-  uint8_t *const fdata = (uint8_t *)scan;
-
-  const size_t style_off = offsetof(dt_imageio_module_data_t, style);
-  const size_t style_size = sizeof(((dt_imageio_module_data_t *)NULL)->style);
-  if(fsize >= (int)sizeof(dt_imageio_module_data_t))
-  {
-    const char *const style = (const char *)fdata + style_off;
-    const char *const end = memchr(style, 0, style_size);
-    const size_t len = end ? (size_t)(end - style) : style_size;
-    if(len < style_size) memset(fdata + style_off + len + 1, 0, style_size - len - 1);
-  }
-
-  // the serialized disk blob ends with the four padding bytes of the struct
-  // (filename + onsave_action + padding = params_size)
-  if(!g_strcmp0(sname, "disk")
-     && ssize >= (int)(DT_MAX_PATH_FOR_PARAMS + 2 * (int)sizeof(int)))
-    memset(fdata + fsize + ssize - 4, 0, 4);
-
-  // the filename field is a fixed-size buffer, so like style it can carry
-  // garbage after the string's NUL; zero the slack inside it
-  if(!g_strcmp0(sname, "disk") && ssize >= (int)DT_MAX_PATH_FOR_PARAMS)
-  {
-    uint8_t *const sdata = fdata + fsize;
-    const char *const end = memchr((const char *)sdata, 0, DT_MAX_PATH_FOR_PARAMS);
-    if(end)
-      memset((char *)end + 1, 0,
-             DT_MAX_PATH_FOR_PARAMS - (size_t)(end - (const char *)sdata) - 1);
-  }
-}
-
 void init_presets(dt_lib_module_t *self)
 {
   // TODO: store presets in db: dt_lib_presets_add(const char *name,
@@ -1997,42 +1854,49 @@ void init_presets(dt_lib_module_t *self)
   // params blobs of imageio libs.  - get all existing presets for
   // export from db, - extract the versions of the embedded
   // format/storage blob - check if it's up to date - if older than
-  // the module -> call its legacy_params and update the preset - keep
-  // presets of a newer module version: they stay in the db, hidden
-  // from the menu, and reappear when the user goes back to that build
+  // the module -> call its legacy_params and update the preset - drop
+  // presets that cannot be updated
 
   const int version = self->version();
 
-  // read before updating them: the loop rewrites the rows it reads
-  GList *presets = dt_presets_list_stored("export");
-  for(const GList *l = presets; l; l = g_list_next(l))
+  sqlite3_stmt *stmt;
+  DT_DEBUG_SQLITE3_PREPARE_V2(
+      dt_database_get(darktable.db),
+      "SELECT rowid, op_version, op_params, name"
+      " FROM data.presets"
+      " WHERE operation='export'", -1, &stmt, NULL);
+  while(sqlite3_step(stmt) == SQLITE_ROW)
   {
-    const dt_presets_params_t *preset = l->data;
-    const int rowid = preset->rowid;
-    const int op_version = preset->op_version;
-    const void *op_params = preset->op_params;
-    const size_t op_params_size = preset->op_params_size;
-    const char *name = preset->name;
+    const int rowid = sqlite3_column_int(stmt, 0);
+    const int op_version = sqlite3_column_int(stmt, 1);
+    const void *op_params = (void *)sqlite3_column_blob(stmt, 2);
+    const size_t op_params_size = sqlite3_column_bytes(stmt, 2);
+    const char *name = (char *)sqlite3_column_text(stmt, 3);
 
     if(op_version != version)
     {
       // shouldn't happen, we run legacy_params on the lib level
-      // before calling this. never delete: a preset saved by a newer
-      // build must survive a downgrade to master and reappear there
+      // before calling this
       dt_print(DT_DEBUG_ALWAYS,
                "[export_init_presets] found export preset '%s' with version %d,"
-               " version %d was expected. keeping preset",
+               " version %d was expected. dropping preset",
                name, op_version, version);
+      sqlite3_stmt *innerstmt;
+      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                  "DELETE FROM data.presets WHERE rowid=?1", -1,
+                                  &innerstmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(innerstmt, 1, rowid);
+      sqlite3_step(innerstmt);
+      sqlite3_finalize(innerstmt);
     }
     else
     {
       // extract the interesting parts from the blob
       const char *buf = (const char *)op_params;
 
-      // skip 10*int32_t: max_width, max_height, upscale, high_quality,
-      // export_masks, iccintent, icctype, dimensions_type, print_dpi,
-      // pq_peak_nits
-      buf += 10 * sizeof(int32_t);
+      // skip 9*int32_t: max_width, max_height, upscale, high_quality,
+      // export_masks, iccintent, icctype, dimensions_type, print_dpi
+      buf += 9 * sizeof(int32_t);
       // skip scale string
       buf += strlen(buf) + 1;
       // skip metadata presets string
@@ -2055,10 +1919,14 @@ void init_presets(dt_lib_module_t *self)
       // which is the stuff that might change
       size_t copy_over_part = (void *)buf - (void *)op_params;
 
-      const int fversion = _read_int32(&buf);
-      const int sversion = _read_int32(&buf);
-      const int fsize = _read_int32(&buf);
-      const int ssize = _read_int32(&buf);
+      const int fversion = *(const int *)buf;
+      buf += sizeof(int32_t);
+      const int sversion = *(const int *)buf;
+      buf += sizeof(int32_t);
+      const int fsize = *(const int *)buf;
+      buf += sizeof(int32_t);
+      const int ssize = *(const int *)buf;
+      buf += sizeof(int32_t);
 
       const void *fdata = buf;
       buf += fsize;
@@ -2093,8 +1961,6 @@ void init_presets(dt_lib_module_t *self)
           goto delete_preset;
         }
       }
-      // data is new_fdata when it was upgraded, else the unused copy
-      if(data != new_fdata) free(data);
 
       cversion = sversion;
       new_version = new_sversion;
@@ -2118,7 +1984,6 @@ void init_presets(dt_lib_module_t *self)
           goto delete_preset;
         }
       }
-      if(data != new_sdata) free(data);
 
       if(new_fdata || new_sdata)
       {
@@ -2153,7 +2018,17 @@ void init_presets(dt_lib_module_t *self)
                  "[export_init_presets] updating export preset '%s'"
                  " from versions %d/%d to versions %d/%d",
                  name, fversion, sversion, new_fversion, new_sversion);
-        dt_presets_set_op_params_at_rowid(rowid, new_params, new_params_size);
+        sqlite3_stmt *innerstmt;
+        DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                    "UPDATE data.presets"
+                                    " SET op_params=?1"
+                                    " WHERE rowid=?2",
+                                    -1, &innerstmt, NULL);
+        DT_DEBUG_SQLITE3_BIND_BLOB(innerstmt, 1, new_params, new_params_size,
+                                   SQLITE_TRANSIENT);
+        DT_DEBUG_SQLITE3_BIND_INT(innerstmt, 2, rowid);
+        sqlite3_step(innerstmt);
+        sqlite3_finalize(innerstmt);
 
         free(new_fdata);
         free(new_sdata);
@@ -2163,18 +2038,22 @@ void init_presets(dt_lib_module_t *self)
       continue;
 
     delete_preset:
-      // the legacy_params() call that failed left its input in data
-      if(data != new_fdata && data != new_sdata) free(data);
       free(new_fdata);
       free(new_sdata);
       dt_print(DT_DEBUG_ALWAYS,
                "[export_init_presets] export preset '%s' can't be updated"
                " from versions %d/%d to versions %d/%d. dropping preset",
                name, fversion, sversion, new_fversion, new_sversion);
-      dt_presets_delete_at_rowid(rowid);
+      sqlite3_stmt *innerstmt;
+      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                  "DELETE FROM data.presets WHERE rowid=?1", -1,
+                                  &innerstmt, NULL);
+      DT_DEBUG_SQLITE3_BIND_INT(innerstmt, 1, rowid);
+      sqlite3_step(innerstmt);
+      sqlite3_finalize(innerstmt);
     }
   }
-  g_list_free_full(presets, dt_presets_params_free);
+  sqlite3_finalize(stmt);
 }
 
 void *legacy_params(dt_lib_module_t *self,
@@ -2429,94 +2308,6 @@ void *legacy_params(dt_lib_module_t *self,
     *new_version = 8;
     return new_params;
   }
-  else if(old_version == 8)
-  {
-    // add pq_peak_nits
-
-    // format of v8:
-    //  - 9 x int32_t (max_width, max_height, upscale, high_quality,
-    //                 export_masks, iccintent, icctype, dimensions_type, print_dpi)
-    //  - old rest
-    // format of v9:
-    //  - 10 x int32_t (max_width, max_height, upscale, high_quality,
-    //                  export_masks, iccintent, icctype, dimensions_type, print_dpi,
-    //                  pq_peak_nits)
-    //  - old rest
-
-    if(old_params_size < sizeof(int32_t) * 9) return NULL;
-
-    // 0: applying the preset leaves the PQ peak as it is, as before
-    const int32_t pq_peak_nits = 0;
-
-    const size_t new_params_size = old_params_size + sizeof(int32_t);
-    void *new_params = calloc(1, new_params_size);
-
-    memcpy(new_params, old_params, sizeof(int32_t) * 9);
-    memcpy((uint8_t *)new_params + sizeof(int32_t) * 9, &pq_peak_nits, sizeof(int32_t));
-    memcpy((uint8_t *)new_params + sizeof(int32_t) * 10,
-           (uint8_t *)old_params + sizeof(int32_t) * 9,
-           old_params_size - sizeof(int32_t) * 9);
-    *new_size = new_params_size;
-    *new_version = 9;
-    return new_params;
-  }
-  else if(old_version == 9)
-  {
-    // canonicalize the scale string, so that the preset identity no longer
-    // depends on how the value was spelled ("2.0" and "2" are the same
-    // scale). this runs on the version bump, so stored presets are updated
-
-    // format of v9:
-    //  - 10 x int32_t (max_width, max_height, upscale, high_quality,
-    //                  export_masks, iccintent, icctype, dimensions_type,
-    //                  print_dpi, pq_peak_nits)
-    //  - char* (scale)
-    //  - char* (metadata_export)
-    //  - char* (iccfilename)
-    //  - char* (format name)
-    //  - char* (storage name)
-    //  - old rest
-    const char *buf = (const char *)old_params;
-    buf += 10 * sizeof(int32_t);
-    const char *const scale = buf;
-    buf += strlen(scale) + 1;
-    const char *const tail = buf;
-    const size_t tail_size = old_params_size - (tail - (const char *)old_params);
-
-    gchar *const cscale = _scale_canonical(scale);
-    const size_t new_params_size =
-      10 * sizeof(int32_t) + strlen(cscale) + 1 + tail_size;
-    void *new_params = calloc(1, new_params_size);
-
-    char *dst = (char *)new_params;
-    memcpy(dst, old_params, 10 * sizeof(int32_t));
-
-    // pq_peak_nits == 0 is the "leave the PQ peak as it is" sentinel of the
-    // versions before this one and matches no machine whose effective peak
-    // is non-zero: resolve it here so the migrated preset matches this
-    // machine's module state
-    int32_t pq = 0;
-    int32_t icctype = 0;
-    memcpy(&pq, (const char *)old_params + 9 * sizeof(int32_t), sizeof(int32_t));
-    memcpy(&icctype, (const char *)old_params + 6 * sizeof(int32_t), sizeof(int32_t));
-    if(pq == 0 && _export_may_be_pq((dt_colorspaces_color_profile_type_t)icctype))
-    {
-      pq = _pq_peak_effective();
-      memcpy((uint8_t *)new_params + 9 * sizeof(int32_t), &pq, sizeof(int32_t));
-    }
-
-    dst += 10 * sizeof(int32_t);
-    memcpy(dst, cscale, strlen(cscale) + 1);
-    dst += strlen(cscale) + 1;
-    memcpy(dst, tail, tail_size);
-
-    _scrub_padding_garbage(new_params);
-
-    g_free(cscale);
-    *new_size = new_params_size;
-    *new_version = 10;
-    return new_params;
-  }
 
   return NULL;
 }
@@ -2561,14 +2352,7 @@ void *get_params(dt_lib_module_t *self, int *size)
   const int32_t upscale = dt_conf_get_bool(CONFIG_PREFIX "upscale") ? 1 : 0;
   const int32_t dimensions_type = dt_conf_get_int(CONFIG_PREFIX "dimensions_type");
   const int32_t print_dpi = dt_conf_get_int(CONFIG_PREFIX "print_dpi");
-  // 0 when the export cannot be PQ, so that applying the preset does not
-  // change a PQ peak that is hidden and unused for its profile. otherwise
-  // the effective value, so machines that never wrote the key still match
-  // presets saved by machines that did
-  const int32_t pq_peak_nits = _export_may_be_pq(icctype) ? _pq_peak_effective() : 0;
-  gchar *raw_scale = dt_conf_get_string(CONFIG_PREFIX "resizing_factor");
-  gchar *scale = _scale_canonical(raw_scale);
-  g_free(raw_scale);
+  gchar *scale = dt_conf_get_string(CONFIG_PREFIX "resizing_factor");
   const int32_t high_quality =
     dt_conf_get_bool(CONFIG_PREFIX "high_quality_processing") ? 1 : 0;
   const int32_t export_masks = dt_conf_get_bool(CONFIG_PREFIX "export_masks") ? 1 : 0;
@@ -2601,7 +2385,7 @@ void *get_params(dt_lib_module_t *self, int *size)
           + 4 * sizeof(int32_t)
           + fsize
           + ssize
-          + 10 * sizeof(int32_t)
+          + 9 * sizeof(int32_t)
           + strlen(scale) + 1
           + strlen(iccfilename) + 1
           + strlen(metadata_export) + 1;
@@ -2627,8 +2411,6 @@ void *get_params(dt_lib_module_t *self, int *size)
   memcpy(params + pos, &dimensions_type, sizeof(int32_t));
   pos += sizeof(int32_t);
   memcpy(params + pos, &print_dpi, sizeof(int32_t));
-  pos += sizeof(int32_t);
-  memcpy(params + pos, &pq_peak_nits, sizeof(int32_t));
   pos += sizeof(int32_t);
   memcpy(params + pos, scale, strlen(scale) + 1);
   pos += strlen(scale) + 1;
@@ -2679,16 +2461,24 @@ int set_params(dt_lib_module_t *self,
 
   //??? WARNING: Any change here must be also done on get_params AND init_presets
   //             if some parameters are added before fname & sname
-  const int max_width = _read_int32(&buf);
-  const int max_height = _read_int32(&buf);
-  const int upscale = _read_int32(&buf);
-  const int high_quality = _read_int32(&buf);
-  const int export_masks = _read_int32(&buf);
-  const int iccintent = _read_int32(&buf);
-  const int icctype = _read_int32(&buf);
-  const int dimensions_type = _read_int32(&buf);
-  const int print_dpi = _read_int32(&buf);
-  const int pq_peak_nits = _read_int32(&buf);
+  const int max_width = *(const int *)buf;
+  buf += sizeof(int32_t);
+  const int max_height = *(const int *)buf;
+  buf += sizeof(int32_t);
+  const int upscale = *(const int *)buf;
+  buf += sizeof(int32_t);
+  const int high_quality = *(const int *)buf;
+  buf += sizeof(int32_t);
+  const int export_masks = *(const int *)buf;
+  buf += sizeof(int32_t);
+  const int iccintent = *(const int *)buf;
+  buf += sizeof(int32_t);
+  const int icctype = *(const int *)buf;
+  buf += sizeof(int32_t);
+  const int dimensions_type = *(const int *)buf;
+  buf += sizeof(int32_t);
+  const int print_dpi = *(const int *)buf;
+  buf += sizeof(int32_t);
   const char *scale = buf;
   buf += strlen(scale) + 1;
   const char *metadata_export = buf;
@@ -2731,11 +2521,15 @@ int set_params(dt_lib_module_t *self,
   dt_imageio_module_storage_t *smod = dt_imageio_get_storage_by_name(sname);
   if(!fmod || !smod) return 1;
 
-  const int32_t fversion = _read_int32(&buf);
-  const int32_t sversion = _read_int32(&buf);
+  const int32_t fversion = *(const int32_t *)buf;
+  buf += sizeof(int32_t);
+  const int32_t sversion = *(const int32_t *)buf;
+  buf += sizeof(int32_t);
 
-  const int fsize = _read_int32(&buf);
-  const int ssize = _read_int32(&buf);
+  const int fsize = *(const int *)buf;
+  buf += sizeof(int32_t);
+  const int ssize = *(const int *)buf;
+  buf += sizeof(int32_t);
 
   if(size
      != strlen(fname) + 1
@@ -2743,34 +2537,20 @@ int set_params(dt_lib_module_t *self,
         + 4 * sizeof(int32_t)
         + fsize
         + ssize
-        + 10 * sizeof(int32_t)
+        + 9 * sizeof(int32_t)
         + strlen(scale) + 1
         + strlen(metadata_export) + 1
         + strlen(iccfilename) + 1)
     return 1;
   if(fversion != fmod->version() || sversion != smod->version()) return 1;
 
-  // the format and storage modules read their structs in place, so hand
-  // them aligned copies rather than pointers into the blob
-  dt_imageio_module_data_t *fdata = NULL;
-  if(fsize)
-  {
-    fdata = malloc(fsize);
-    memcpy(fdata, buf, fsize);
-    if(fsize >= (int)sizeof(dt_imageio_module_data_t))
-    {
-      _update_style_label(d, fdata->style);
-      dt_bauhaus_combobox_set(d->style_mode, fdata->style_append ? 1 : 0);
-    }
-  }
+  const dt_imageio_module_data_t *fdata = (const dt_imageio_module_data_t *)buf;
+
+  _update_style_label(d, fdata->style);
+  dt_bauhaus_combobox_set(d->style_mode, fdata->style_append ? 1 : 0);
 
   buf += fsize;
-  void *sdata = NULL;
-  if(ssize)
-  {
-    sdata = malloc(ssize);
-    memcpy(sdata, buf, ssize);
-  }
+  const void *sdata = buf;
 
   // switch modules
   set_storage_by_name(d, sname);
@@ -2782,7 +2562,6 @@ int set_params(dt_lib_module_t *self,
   dt_bauhaus_combobox_set(d->high_quality, high_quality ? 1 : 0);
   dt_bauhaus_combobox_set(d->export_masks, export_masks ? 1 : 0);
   dt_bauhaus_combobox_set(d->dimensions_type, dimensions_type);
-  if(pq_peak_nits > 0) dt_bauhaus_slider_set(d->pq_peak, pq_peak_nits);
   _size_update_display(d);
 
   // propagate to modules
@@ -2791,8 +2570,6 @@ int set_params(dt_lib_module_t *self,
     res += smod->set_params(smod, sdata, ssize);
   if(fsize)
     res += fmod->set_params(fmod, fdata, fsize);
-  free(fdata);
-  free(sdata);
   return res;
 }
 

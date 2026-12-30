@@ -37,11 +37,11 @@ graduatedndp (read_only image2d_t in,
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = readpixel(in, x, y);
 
   float len = length_base + y*length_inc_y + x*length_inc_x;
   float dens = dtcl_exp2(density * clipf(0.5f + len));
-  pixel = fp32_div_4(pixel, (float4)(color + ((float4)1.0f - color) * (float4)dens));
+  pixel = pixel / (color + ((float4)1.0f - color) * (float4)dens);
   write_ipixel(out, (int2)(x, y), pixel);
 }
 
@@ -62,7 +62,7 @@ graduatedndm (read_only image2d_t in,
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = readpixel(in, x, y);
 
   float len = length_base + y*length_inc_y + x*length_inc_x;
   float dens = dtcl_exp2(-density * clipf(0.5f - len));
@@ -79,7 +79,7 @@ colorize (read_only image2d_t in, write_only image2d_t out, const int width, con
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
 
   pixel.x = pixel.x * mix + L - 50.0f * mix;
   pixel.y = a;
@@ -93,7 +93,7 @@ float
 GAUSS(float center, float wings, float x)
 {
   const float b = -1.0f + center * 2.0f;
-  const float c = (wings / 10.0f) * 0.5f;
+  const float c = (wings / 10.0f) / 2.0f;
   return exp(-(x-b)*(x-b)/(c*c));
 }
 
@@ -107,7 +107,7 @@ relight (read_only image2d_t in, write_only image2d_t out, const int width, cons
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
 
   const float lightness = pixel.x/100.0f;
   const float value = -1.0f+(lightness*2.0f);
@@ -116,7 +116,7 @@ relight (read_only image2d_t in, write_only image2d_t out, const int width, cons
   if(isnan(gauss) || isinf(gauss))
     gauss = 0.0f;
 
-  float relight = dtcl_recip(exp2(-ev * clipf(gauss)));
+  float relight = 1.0f / exp2(-ev * clipf(gauss));
 
   if(isnan(relight) || isinf(relight))
     relight = 1.0f;
@@ -146,7 +146,7 @@ channelmixer (read_only image2d_t in, write_only image2d_t out, const int width,
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
   float4 opixel = (float4)(0.0f, 0.0f, 0.0f, pixel.w);
   float gray, hmix, smix, lmix;
 
@@ -214,12 +214,12 @@ velvia (read_only image2d_t in, write_only image2d_t out, const int width, const
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
 
   // calculate vibrance, and apply boost velvia saturation at least saturated pixels
-  const float pmax = fmax3(pixel);     // max value in RGB set
-  const float pmin = fmin3(pixel);     // min value in RGB set
-  const float plum = (pmax + pmin) * 0.5f;                // pixel luminocity
+  const float pmax = fmax(pixel.x, fmax(pixel.y, pixel.z));     // max value in RGB set
+  const float pmin = fmin(pixel.x, fmin(pixel.y, pixel.z));     // min value in RGB set
+  const float plum = (pmax + pmin) / 2.0f;                // pixel luminocity
   const float psat = (plum <= 0.5f) ? (pmax-pmin)/(1e-5f + pmax+pmin) : (pmax-pmin)/(1e-5f + fmax(0.0f, 2.0f-pmax-pmin));
 
   const float pweight = clipf(((1.0f- (1.5f*psat)) + ((1.0f+(fabs(plum-0.5f)*2.0f))*(1.0f-bias))) / (1.0f+(1.0f-bias))); // The weight of pixel
@@ -245,7 +245,7 @@ colorcontrast (read_only image2d_t in, write_only image2d_t out, const int width
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
 
   pixel.xyz = (pixel * scale + offset).xyz;
   pixel.y = unbound ? pixel.y : clamp(pixel.y, -128.0f, 128.0f);
@@ -263,7 +263,7 @@ vibrance (read_only image2d_t in, write_only image2d_t out, const int width, con
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = readpixel(in, x, y);
 
   const float sw = dt_fast_hypot(pixel.y, pixel.z)/256.0f;
   const float ls = 1.0f - amount * sw * 0.25f;
@@ -304,31 +304,6 @@ tpdf(unsigned int urandom)
 }
 
 
-// random dither of the dither module, with the noise of each pixel seeded by
-// its position as in _process_random()
-__kernel void
-dither_random(read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-              const float dither)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  unsigned int tea_state[2] = { mad24(y, width, x), 0 };
-  encrypt_tea(tea_state);
-  const float dith = dither * tpdf(tea_state[0]);
-
-  // CLIP() of the CPU code, which also maps NaN to 0
-  const float4 v = readpixel(in, x, y) + dith;
-  const float4 pixel = (float4)(v.x >= 0.0f ? fmin(v.x, 1.0f) : 0.0f,
-                                v.y >= 0.0f ? fmin(v.y, 1.0f) : 0.0f,
-                                v.z >= 0.0f ? fmin(v.z, 1.0f) : 0.0f,
-                                v.w >= 0.0f ? fmin(v.w, 1.0f) : 0.0f);
-  write_imagef(out, (int2)(x, y), pixel);
-}
-
-
 __kernel void
 vignette (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
           const float2 scale, const float2 roi_center_scaled, const float2 expt,
@@ -345,7 +320,7 @@ vignette (read_only image2d_t in, write_only image2d_t out, const int width, con
 
   const float2 pv = fabs((float2)(x,y) * scale - roi_center_scaled);
 
-  const float cplen = dtcl_pow(dtcl_pow(pv.x, expt.x) + dtcl_pow(pv.y, expt.x), expt.y);
+  const float cplen = pow(pow(pv.x, expt.x) + pow(pv.y, expt.x), expt.y);
 
   float weight = 0.0f;
   float dith = 0.0f;
@@ -356,10 +331,10 @@ vignette (read_only image2d_t in, write_only image2d_t out, const int width, con
 
     dith = (weight <= 1.0f && weight >= 0.0f) ? dither * tpdf(tea_state[0]) : 0.0f;
 
-    weight = weight >= 1.0f ? 1.0f : (weight <= 0.0f ? 0.0f : 0.5f - cos(M_PI_F * weight) * 0.5f);
+    weight = weight >= 1.0f ? 1.0f : (weight <= 0.0f ? 0.0f : 0.5f - cos(M_PI_F * weight) / 2.0f);
   }
 
-  float4 pixel = readpixel(in, x, y);
+  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
 
   if(weight > 0.0f)
   {
@@ -367,14 +342,14 @@ vignette (read_only image2d_t in, write_only image2d_t out, const int width, con
 
     pixel.xyz = (brightness < 0.0f ? pixel * falloff + dith : pixel + falloff + dith).xyz;
 
-    pixel.xyz = unbound ? pixel.xyz : clip4(pixel).xyz;
+    pixel.xyz = unbound ? pixel.xyz : clamp(pixel, (float4)0.0f, (float4)1.0f).xyz;
 
-    const float mv = mean3(pixel);
+    const float mv = (pixel.x + pixel.y + pixel.z) / 3.0f;
     const float wss = weight * saturation;
 
     pixel.xyz = (pixel - (mv - pixel)* wss).xyz,
 
-    pixel.xyz = unbound ? pixel.xyz : clip4(pixel).xyz;
+    pixel.xyz = unbound ? pixel.xyz : clamp(pixel, (float4)0.0f, (float4)1.0f).xyz;
   }
 
   write_imagef (out, (int2)(x, y), pixel);
@@ -392,7 +367,7 @@ splittoning (read_only image2d_t in, write_only image2d_t out, const int width, 
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
 
   float4 hsl = RGB_2_HSL(pixel);
 
@@ -405,7 +380,7 @@ splittoning (read_only image2d_t in, write_only image2d_t out, const int width, 
 
     float4 mixrgb = HSL_2_RGB(hsl);
 
-    pixel.xyz = clip4(pixel * (1.0f - ra) + mixrgb * ra).xyz;
+    pixel.xyz = clamp(pixel * (1.0f - ra) + mixrgb * ra, (float4)0.0f, (float4)1.0f).xyz;
   }
 
   write_imagef (out, (int2)(x, y), pixel);
@@ -424,7 +399,7 @@ pixelmax_first (read_only image2d_t in, const int width, const int height, globa
 
   const int l = ylid * xlsz + xlid;
 
-  buffer[l] = (x < width && y < height) ? readsingle(in, x, y) : -INFINITY;
+  buffer[l] = (x < width && y < height) ? read_imagef(in, sampleri, (int2)(x, y)).x : -INFINITY;
 
   barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -497,11 +472,11 @@ global_tonemap_reinhard (read_only image2d_t in, write_only image2d_t out, const
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
 
   const float l = pixel.x * 0.01f;
 
-  pixel.x = 100.0f * (fp32_div(l, 1.0f + l));
+  pixel.x = 100.0f * (l/(1.0f + l));
 
   write_imagef (out, (int2)(x, y), pixel);
 }
@@ -523,10 +498,11 @@ global_tonemap_drago (read_only image2d_t in, write_only image2d_t out, const in
   const float bl = parameters.z;
   const float lwmax = parameters.w;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
 
   const float lw = pixel.x * 0.01f;
-  pixel.x = 100.0f * fp32_div(ldc * dtcl_log(fmax(eps, lw + 1.0f)), dtcl_log(fmax(eps, 2.0f + (dtcl_pow(fp32_div(lw, lwmax),bl)) * 8.0f)));
+
+  pixel.x = 100.0f * (ldc * log(fmax(eps, lw + 1.0f)) / log(fmax(eps, 2.0f + (pow(lw/lwmax,bl)) * 8.0f)));
 
   write_imagef (out, (int2)(x, y), pixel);
 }
@@ -542,10 +518,12 @@ global_tonemap_filmic (read_only image2d_t in, write_only image2d_t out, const i
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
 
-  const float m = fmax(0.0f, pixel.x * 0.01f - 0.004f);
-  pixel.x = 100.0f * fp32_div(m*(6.2f*m+0.5f), m*(6.2f*m+1.7f)+0.06f);
+  const float l = pixel.x * 0.01f;
+  const float m = fmax(0.0f, l - 0.004f);
+
+  pixel.x = 100.0f * ((m*(6.2f*m+0.5f))/(m*(6.2f*m+1.7f)+0.06f));
 
   write_imagef (out, (int2)(x, y), pixel);
 }
@@ -563,13 +541,13 @@ get_clusters(const float4 col, const int n, global float2 *mean, float *weight)
   for(int k=0; k<n; k++)
   {
     const float dist2 = (col.y-mean[k].x)*(col.y-mean[k].x) + (col.z-mean[k].y)*(col.z-mean[k].y);  // dist^2
-    weight[k] = dist2 > 1.0e-6f ? dtcl_recip(dist2) : -1.0f;                                                // direct hits marked as -1
+    weight[k] = dist2 > 1.0e-6f ? 1.0f/dist2 : -1.0f;                                                // direct hits marked as -1
     if(dist2 < mdist) mdist = dist2;
   }
   if(mdist < 1.0e-6f) for(int k=0; k<n; k++) weight[k] = weight[k] < 0.0f ? 1.0f : 0.0f;             // correction in case of direct hits
   float sum = 0.0f;
   for(int k=0; k<n; k++) sum += weight[k];
-  if(sum > 0.0f) for(int k=0; k<n; k++) weight[k] = fp32_div(weight[k], sum);
+  if(sum > 0.0f) for(int k=0; k<n; k++) weight[k] /= sum;
 }
 
 kernel void
@@ -581,9 +559,9 @@ colormapping_histogram (read_only image2d_t in, write_only image2d_t out, const 
 
   if(x >= width || y >= height) return;
 
-  const float L = Areadsingle(in, x, y);
+  const float L = read_imagef(in, sampleri, (int2)(x, y)).x;
 
-  float dL = 0.5f*((L * (1.0f - equalization) + source_ihist[target_hist[(int)clamp(fp32_div(HISTN*L, 100.0f), 0.0f, (float)HISTN-1.0f)]] * equalization) - L) + 50.0f;
+  float dL = 0.5f*((L * (1.0f - equalization) + source_ihist[target_hist[(int)clamp(HISTN*L/100.0f, 0.0f, (float)HISTN-1.0f)]] * equalization) - L) + 50.0f;
   dL = clamp(dL, 0.0f, 100.0f);
 
   write_imagef (out, (int2)(x, y), (float4)(dL, 0.0f, 0.0f, 0.0f));
@@ -598,8 +576,8 @@ colormapping_mapping (read_only image2d_t in, read_only image2d_t tmp, write_onl
 
   if(x >= width || y >= height) return;
 
-  float4 ipixel = Areadpixel(in, x, y);
-  const float dL = Areadsingle(tmp, x, y);
+  float4 ipixel = read_imagef(in, sampleri, (int2)(x, y));
+  const float dL = read_imagef(tmp, sampleri, (int2)(x, y)).x;
   float weight[MAXN];
   float4 opixel = (float4)0.0f;
 
@@ -613,8 +591,6 @@ colormapping_mapping (read_only image2d_t in, read_only image2d_t tmp, write_onl
     opixel.y += weight[c] * ((ipixel.y - target_mean[c].x)*var_ratio[c].x + source_mean[mapio[c]].x);
     opixel.z += weight[c] * ((ipixel.z - target_mean[c].y)*var_ratio[c].y + source_mean[mapio[c]].y);
   }
-  // black has no chroma, as on the CPU (colormapping.c process)
-  if(opixel.x <= 0.0f) opixel.y = opixel.z = 0.0f;
   opixel.w = ipixel.w;
 
   write_imagef (out, (int2)(x, y), opixel);
@@ -626,7 +602,7 @@ colormapping_mapping (read_only image2d_t in, read_only image2d_t tmp, write_onl
 
 /* kernel for the colorbalance module */
 kernel void
-colorbalance(read_only image2d_t in, write_only image2d_t out, const int width, const int height,
+colorbalance (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
               const float4 lift, const float4 gain, const float4 gamma_inv, const float saturation, const float contrast, const float grey)
 {
   const int x = get_global_id(0);
@@ -634,20 +610,20 @@ colorbalance(read_only image2d_t in, write_only image2d_t out, const int width, 
 
   if(x >= width || y >= height) return;
 
-  float4 Lab = Areadpixel(in, x, y);
+  float4 Lab = read_imagef(in, sampleri, (int2)(x, y));
   float4 sRGB = XYZ_to_sRGB(Lab_to_XYZ(Lab));
 
   // Lift gamma gain
-  sRGB = (sRGB <= (float4)0.0031308f) ? 12.92f * sRGB : (1.0f + 0.055f) * dtcl_pow(sRGB, (float4)0.41666666667f) - (float4)0.055f;  // 1/2.4
+  sRGB = (sRGB <= (float4)0.0031308f) ? 12.92f * sRGB : (1.0f + 0.055f) * dtcl_pow(sRGB, (float4)1.0f/2.4f) - (float4)0.055f;
   sRGB = dtcl_pow(fmax(((sRGB - (float4)1.0f) * lift + (float4)1.0f) * gain, (float4)0.0f), gamma_inv);
-  sRGB = (sRGB <= (float4)0.04045f) ? fp32_div_4(sRGB, (float4)12.92f) : dtcl_pow(fp32_div_4(sRGB + (float4)0.055f, (float4)(1.0f + 0.055f)), (float4)2.4f);
+  sRGB = (sRGB <= (float4)0.04045f) ? sRGB / 12.92f : dtcl_pow((sRGB + (float4)0.055f) / (1.0f + 0.055f), (float4)2.4f);
   Lab.xyz = XYZ_to_Lab(sRGB_to_XYZ(sRGB)).xyz;
 
   write_imagef (out, (int2)(x, y), Lab);
 }
 
 kernel void
-colorbalance_lgg(read_only image2d_t in, write_only image2d_t out, const int width, const int height,
+colorbalance_lgg (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
               const float4 lift, const float4 gain, const float4 gamma_inv, const float saturation, const float contrast, const float grey, const float saturation_out)
 {
   const int x = get_global_id(0);
@@ -655,12 +631,12 @@ colorbalance_lgg(read_only image2d_t in, write_only image2d_t out, const int wid
 
   if(x >= width || y >= height) return;
 
-  float4 Lab = Areadpixel(in, x, y);
+  float4 Lab = read_imagef(in, sampleri, (int2)(x, y));
   const float4 XYZ = Lab_to_XYZ(Lab);
   float4 RGB = XYZ_to_prophotorgb(XYZ);
 
   // saturation input
-  if(saturation != 1.0f)
+  if (saturation != 1.0f)
   {
     const float4 luma = XYZ.y;
     const float4 saturation4 = saturation;
@@ -668,7 +644,7 @@ colorbalance_lgg(read_only image2d_t in, write_only image2d_t out, const int wid
   }
 
   // Lift gamma gain
-  RGB = (RGB <= (float4)0.0f) ? (float4)0.0f : dtcl_pow(RGB, (float4)0.4545454545); // 1/2.2
+  RGB = (RGB <= (float4)0.0f) ? (float4)0.0f : dtcl_pow(RGB, (float4)1.0f/2.2f);
   RGB = ((RGB - (float4)1.0f) * lift + (float4)1.0f) * gain;
   RGB = (RGB <= (float4)0.0f) ? (float4)0.0f : dtcl_pow(RGB, gamma_inv * (float4)2.2f);
 
@@ -685,7 +661,7 @@ colorbalance_lgg(read_only image2d_t in, write_only image2d_t out, const int wid
   {
     const float4 contrast4 = contrast;
     const float4 grey4 = grey;
-    RGB = (RGB <= (float4)0.0f) ? (float4)0.0f : dtcl_pow(fp32_div_4(RGB, grey4), contrast4) * grey4;
+    RGB = (RGB <= (float4)0.0f) ? (float4)0.0f : pow(RGB / grey4, contrast4) * grey4;
   }
 
   Lab.xyz = prophotorgb_to_Lab(RGB).xyz;
@@ -694,7 +670,7 @@ colorbalance_lgg(read_only image2d_t in, write_only image2d_t out, const int wid
 }
 
 kernel void
-colorbalance_cdl(read_only image2d_t in, write_only image2d_t out, const int width, const int height,
+colorbalance_cdl (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
               const float4 lift, const float4 gain, const float4 gamma_inv, const float saturation, const float contrast, const float grey, const float saturation_out)
 {
   const int x = get_global_id(0);
@@ -702,12 +678,12 @@ colorbalance_cdl(read_only image2d_t in, write_only image2d_t out, const int wid
 
   if(x >= width || y >= height) return;
 
-  float4 Lab = Areadpixel(in, x, y);
+  float4 Lab = read_imagef(in, sampleri, (int2)(x, y));
   const float4 XYZ = Lab_to_XYZ(Lab);
   float4 RGB = XYZ_to_prophotorgb(XYZ);
 
   // saturation input
-  if(saturation != 1.0f)
+  if (saturation != 1.0f)
   {
     const float4 luma = XYZ.y;
     const float4 saturation4 = saturation;
@@ -719,7 +695,7 @@ colorbalance_cdl(read_only image2d_t in, write_only image2d_t out, const int wid
   RGB = (RGB <= (float4)0.0f) ? (float4)0.0f : dtcl_pow(RGB, gamma_inv);
 
   // saturation output
-  if(saturation_out != 1.0f)
+  if (saturation_out != 1.0f)
   {
     const float4 luma = prophotorgb_to_XYZ(RGB).y;
     const float4 saturation_out4 = saturation_out;
@@ -727,11 +703,11 @@ colorbalance_cdl(read_only image2d_t in, write_only image2d_t out, const int wid
   }
 
   // fulcrum contrast
-  if(contrast != 1.0f)
+  if (contrast != 1.0f)
   {
     const float4 contrast4 = contrast;
     const float4 grey4 = grey;
-    RGB = (RGB <= (float4)0.0f) ? (float4)0.0f : dtcl_pow(fp32_div_4(RGB, grey4), contrast4) * grey4;
+    RGB = (RGB <= (float4)0.0f) ? (float4)0.0f : dtcl_pow(RGB / grey4, contrast4) * grey4;
   }
 
   Lab.xyz = prophotorgb_to_Lab(RGB).xyz;
@@ -739,16 +715,23 @@ colorbalance_cdl(read_only image2d_t in, write_only image2d_t out, const int wid
   write_imagef (out, (int2)(x, y), Lab);
 }
 
+
+static inline float sqf(const float x)
+{
+  return x * x;
+}
+
+
 static inline float4 opacity_masks(const float x,
                                    const float shadows_weight, const float highlights_weight,
                                    const float midtones_weight, const float mask_grey_fulcrum)
 {
   float4 output;
   const float x_offset = (x - mask_grey_fulcrum);
-  const float x_offset_norm = fp32_div(x_offset, mask_grey_fulcrum);
-  const float alpha = dtcl_recip(1.f + dtcl_exp(x_offset_norm * shadows_weight));    // opacity of shadows
-  const float beta = dtcl_recip(1.f + dtcl_exp(-x_offset_norm * highlights_weight)); // opacity of highlights
-  const float gamma = dtcl_exp(-fsquare(x_offset) * midtones_weight / 4.f) * fsquare(1.f - alpha) * fsquare(1.f - beta) * 8.f; // opacity of midtones
+  const float x_offset_norm = x_offset / mask_grey_fulcrum;
+  const float alpha = 1.f / (1.f + dtcl_exp(x_offset_norm * shadows_weight));    // opacity of shadows
+  const float beta = 1.f / (1.f + dtcl_exp(-x_offset_norm * highlights_weight)); // opacity of highlights
+  const float gamma = dtcl_exp(-sqf(x_offset) * midtones_weight / 4.f) * sqf(1.f - alpha) * sqf(1.f - beta) * 8.f; // opacity of midtones
 
   output.x = alpha;
   output.y = gamma;
@@ -787,7 +770,7 @@ colorbalancergb (read_only image2d_t in, write_only image2d_t out,
   const int y = get_global_id(1);
   if(x >= width || y >= height) return;
   // we clip pipeline RGB while reading; this also ensures a proper alpha
-  float4 pix_in = fmax(0.0f, Areadpixel(in, x, y));
+  float4 pix_in = fmax(0.0f, readpixel(in, x, y));
 
   float4 XYZ_D65 = 0.f;
   float4 LMS = 0.f;
@@ -816,8 +799,8 @@ colorbalancergb (read_only image2d_t in, write_only image2d_t out,
   // The hue rotation is implemented as a matrix multiplication.
   const float cos_h = Ych.z;
   const float sin_h = Ych.w;
-  Ych.z = fma(hue_rotation_matrix[0], cos_h, hue_rotation_matrix[1] * sin_h);
-  Ych.w = fma(hue_rotation_matrix[2], cos_h, hue_rotation_matrix[3] * sin_h);
+  Ych.z = hue_rotation_matrix[0] * cos_h + hue_rotation_matrix[1] * sin_h;
+  Ych.w = hue_rotation_matrix[2] * cos_h + hue_rotation_matrix[3] * sin_h;
 
   // Linear chroma : distance to achromatic at constant luminance in scene-referred
   const float chroma_boost = chroma_global + dot(opacities, chroma);
@@ -870,15 +853,15 @@ colorbalancergb (read_only image2d_t in, write_only image2d_t out,
     float4 Jab = XYZ_to_JzAzBz(XYZ_D65);
 
     // Convert to JCh
-    float JC[2] = { Jab.x, dt_fast_hypot(Jab.y, Jab.z) };               // brightness/chroma vector
-    const float h = atan2(Jab.z, Jab.y);  // hue : (a, b) angle
+    float JC[2] = { Jab.x, hypot(Jab.y, Jab.z) };               // brightness/chroma vector
+    const float h = atan2(Jab.z, Jab.y);  // hue : (a, b) angle
 
     // Project JC onto S, the saturation eigenvector, with orthogonal vector O.
-    // Note : O should be = (C * cosf(T) - J * sinf(T)) = 0 since S is the eigenvector,
+    // Note : O should be = (C * cosf(T) - J * sinf(T)) = 0 since S is the eigenvector,
     // so we add the chroma projected along the orthogonal axis to get some control value
     const float T = atan2(JC[1], JC[0]); // angle of the eigenvector over the hue plane
-    const float sin_T = sin(T);
-    const float cos_T = cos(T);
+    const float sin_T = dtcl_sin(T);
+    const float cos_T = dtcl_cos(T);
     const float M_rot_dir[2][2] = { {  cos_T,  sin_T },
                                     { -sin_T,  cos_T } };
     const float M_rot_inv[2][2] = { {  cos_T, -sin_T },
@@ -911,8 +894,8 @@ colorbalancergb (read_only image2d_t in, write_only image2d_t out,
     // Gamut-clip in Jch at constant hue and lightness,
     // e.g. find the max chroma available at current hue that doesn't
     // yield negative L'M'S' values, which will need to be clipped during conversion
-    const float cos_H = cos(h);
-    const float sin_H = sin(h);
+    const float cos_H = dtcl_cos(h);
+    const float sin_H = dtcl_sin(h);
 
     const float d0 = 1.6295499532821566e-11f;
     const float d = -0.56f;
@@ -954,7 +937,7 @@ colorbalancergb (read_only image2d_t in, write_only image2d_t out,
     float4 JCH = xyY_to_dt_UCS_JCH(xyY, L_white);
     float4 HCB = dt_UCS_JCH_to_HCB(JCH);
 
-    const float radius = dt_fast_hypot(HCB.y, HCB.z);
+    const float radius = hypot(HCB.y, HCB.z);
     const float sin_T = (radius > 0.f) ? HCB.y / radius : 0.f;
     const float cos_T = (radius > 0.f) ? HCB.z / radius : 0.f;
     const float M_rot_inv[2][2] = { { cos_T,  sin_T }, { -sin_T, cos_T } };
@@ -967,11 +950,11 @@ colorbalancergb (read_only image2d_t in, write_only image2d_t out,
     float a = fmax(1.f + saturation_global + dot(opacities, saturation), 0.f);
     const float b = fmax(1.f + brilliance_global + dot(opacities, brilliance), 0.f);
 
-    const float max_a = fp32_div(dt_fast_hypot(P, W), P);
+    const float max_a = hypot(P, W) / P;
     a = soft_clip(a, 0.5f * max_a, max_a);
 
     const float P_prime = (a - 1.f) * P;
-    const float W_prime = sqrt_refined(fsquare(P) * (1.f - fsquare(a)) + fsquare(W)) * b;
+    const float W_prime = dtcl_sqrt(sqf(P) * (1.f - sqf(a)) + sqf(W)) * b;
 
     HCB.y = fmax(M_rot_inv[0][0] * P_prime + M_rot_inv[0][1] * W_prime, 0.f);
     HCB.z = fmax(M_rot_inv[1][0] * P_prime + M_rot_inv[1][1] * W_prime, 0.f);
@@ -980,7 +963,7 @@ colorbalancergb (read_only image2d_t in, write_only image2d_t out,
 
     // Gamut mapping
     const float max_colorfulness = lookup_gamut(gamut_lut, JCH.z); // WARNING : this is M²
-    const float max_chroma = fp32_div((15.932993652962535f * dtcl_pow(JCH.x * L_white, 0.6523997524738018f)) * dtcl_pow(max_colorfulness, 0.6007557017508491f), L_white);
+    const float max_chroma = 15.932993652962535f * dtcl_pow(JCH.x * L_white, 0.6523997524738018f) * dtcl_pow(max_colorfulness, 0.6007557017508491f) / L_white;
     const float4 JCH_gamut_boundary = { JCH.x, max_chroma, JCH.z, 0.f };
     const float4 HSB_gamut_boundary = dt_UCS_JCH_to_HSB(JCH_gamut_boundary);
 
@@ -1026,6 +1009,27 @@ colorbalancergb (read_only image2d_t in, write_only image2d_t out,
   write_imagef (out, (int2)(x, y), RGB);
 }
 
+
+/* helpers and kernel for the colorchecker module */
+float fastlog2(float x)
+{
+  union { float f; unsigned int i; } vx = { x };
+  union { unsigned int i; float f; } mx = { (vx.i & 0x007FFFFF) | 0x3f000000 };
+
+  float y = vx.i;
+
+  y *= 1.1920928955078125e-7f;
+
+  return y - 124.22551499f
+    - 1.498030302f * mx.f
+    - 1.72587999f / (0.3520887068f + mx.f);
+}
+
+float fastlog(float x)
+{
+  return 0.69314718f * fastlog2(x);
+}
+
 float thinplate(const float4 x, const float4 y)
 {
   const float r2 =
@@ -1049,7 +1053,7 @@ colorchecker (read_only image2d_t in, write_only image2d_t out, const int width,
   global float4 *coeff_Lab = params + num_patches;
   global float4 *poly_Lab = params + 2 * num_patches;
 
-  float4 ipixel = readpixel(in, x, y);
+  float4 ipixel = read_imagef(in, sampleri, (int2)(x, y));
 
   const float w = ipixel.w;
 
@@ -1077,7 +1081,7 @@ primaries(read_only image2d_t in,
   const int y = get_global_id(1);
   if(x >= width || y >= height) return;
 
-  const float4 ipixel = Areadpixel(in, x, y);
+  const float4 ipixel = read_imagef(in, sampleri, (int2)(x, y));
   float4 opixel = matrix_product_float4(ipixel, matrix);
   opixel.w = ipixel.w;
   write_imagef(out, (int2)(x, y), opixel);
