@@ -530,6 +530,13 @@ int main(int argc, char *arg[])
     input_filename = NULL;
   }
 
+#ifdef _WIN32
+  // Match the file chooser: backslashes are separators, not template escapes.
+  gchar *normalized_output = dt_util_str_replace(output_filename, "\\", "/");
+  g_free(output_filename);
+  output_filename = normalized_output;
+#endif
+
   // auto-detect XMP sidecar: darktable's import reads <input>.xmp automatically,
   // so only check for existence to decide whether to suppress the "no XMP" notice.
   if(!xmp_filename && !library && ! _inputs_have_xmp_sidecar(inputs))

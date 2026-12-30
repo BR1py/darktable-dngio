@@ -98,22 +98,38 @@
 
 static inline gboolean dt_isnan(const float val)
 {
+#ifdef __cplusplus
+  return std::isnan(val);
+#else
   return isnan(val);
+#endif
 }
 
 static inline gboolean dt_isinf(const float val)
 {
+#ifdef __cplusplus
+  return std::isinf(val);
+#else
   return isinf(val);
+#endif
 }
 
 static inline gboolean dt_isfinite(const float val)
 {
+#ifdef __cplusplus
+  return std::isfinite(val);
+#else
   return isfinite(val);
+#endif
 }
 
 static inline gboolean dt_isnormal(const float val)
 {
+#ifdef __cplusplus
+  return std::isnormal(val);
+#else
   return isnormal(val);
+#endif
 }
 
 #ifdef __GNUC__

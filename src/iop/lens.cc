@@ -19,8 +19,8 @@
 // Lensfun can return NAN on coordinate transforms, so we need to tell
 // the compiler that non-finite numbers are in use in this source file
 // even if we have globally enabled the finite-math-only optimization.
-// Otherwise, it may optimize away conditionals based on isnan() or
-// isfinite().
+// Otherwise, it may optimize away conditionals based on std::isnan() or
+// std::isfinite().
 
 #ifdef __GNUC__
 #pragma GCC optimize ("no-finite-math-only")
@@ -1114,8 +1114,8 @@ static void _process_lf(dt_iop_module_t *self,
           for(int c = 0; c < 3; c++)
           {
             if(d->do_nan_checks
-               && (!isfinite(bufptr[c * 2])
-                   || !isfinite(bufptr[c * 2 + 1])))
+               && (!std::isfinite(bufptr[c * 2])
+                   || !std::isfinite(bufptr[c * 2 + 1])))
             {
               out[c] = 0.0f;
               continue;
@@ -1135,8 +1135,8 @@ static void _process_lf(dt_iop_module_t *self,
           if(mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
           {
             if(d->do_nan_checks
-               && (!isfinite(bufptr[2])
-                   || !isfinite(bufptr[3])))
+               && (!std::isfinite(bufptr[2])
+                   || !std::isfinite(bufptr[3])))
             {
               out[3] = 0.0f;
               continue;
@@ -1225,8 +1225,8 @@ static void _process_lf(dt_iop_module_t *self,
           for(int c = 0; c < 3; c++)
           {
             if(d->do_nan_checks
-               && (!isfinite(buf2ptr[c * 2])
-                   || !isfinite(buf2ptr[c * 2 + 1])))
+               && (!std::isfinite(buf2ptr[c * 2])
+                   || !std::isfinite(buf2ptr[c * 2 + 1])))
             {
               out[c] = 0.0f;
               continue;
@@ -1245,8 +1245,8 @@ static void _process_lf(dt_iop_module_t *self,
           if(mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
           {
             if(d->do_nan_checks
-               && (!isfinite(buf2ptr[2])
-                   || !isfinite(buf2ptr[3])))
+               && (!std::isfinite(buf2ptr[2])
+                   || !std::isfinite(buf2ptr[3])))
             {
               out[3] = 0.0f;
               continue;
@@ -1676,7 +1676,7 @@ static void _distort_mask_lf(dt_iop_module_t *self,
     float *_out = out + (size_t)y * roi_out->width;
     for(int x = 0; x < roi_out->width; x++, bufptr += 6, _out++)
     {
-      if(d->do_nan_checks && (!isfinite(bufptr[2]) || !isfinite(bufptr[3])))
+      if(d->do_nan_checks && (!std::isfinite(bufptr[2]) || !std::isfinite(bufptr[3])))
       {
         *_out = 0.0f;
         continue;
@@ -1767,10 +1767,10 @@ DT_OMP_PRAGMA(barrier)
         {
           const float x = buf[6 * k + c];
           const float y = buf[6 * k + c + 1];
-          xm = isnan(x) ? xm : MIN(xm, x);
-          xM = isnan(x) ? xM : MAX(xM, x);
-          ym = isnan(y) ? ym : MIN(ym, y);
-          yM = isnan(y) ? yM : MAX(yM, y);
+          xm = std::isnan(x) ? xm : MIN(xm, x);
+          xM = std::isnan(x) ? xM : MAX(xM, x);
+          ym = std::isnan(y) ? ym : MIN(ym, y);
+          yM = std::isnan(y) ? yM : MAX(yM, y);
         }
       }
     }
@@ -1778,13 +1778,13 @@ DT_OMP_PRAGMA(barrier)
     dt_free_align(buf);
 
     // Lensfun can return NAN coords, so we need to handle them carefully.
-    if(!isfinite(xm) || !(0 <= xm && xm < orig_w))
+    if(!std::isfinite(xm) || !(0 <= xm && xm < orig_w))
       xm = 0;
-    if(!isfinite(xM) || !(1 <= xM && xM < orig_w))
+    if(!std::isfinite(xM) || !(1 <= xM && xM < orig_w))
       xM = orig_w;
-    if(!isfinite(ym) || !(0 <= ym && ym < orig_h))
+    if(!std::isfinite(ym) || !(0 <= ym && ym < orig_h))
       ym = 0;
-    if(!isfinite(yM) || !(1 <= yM && yM < orig_h))
+    if(!std::isfinite(yM) || !(1 <= yM && yM < orig_h))
       yM = orig_h;
 
     const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
@@ -2528,6 +2528,18 @@ static void _commit_params_md(dt_iop_module_t *self,
   const dt_image_t *img = &self->dev->image_storage;
 
   d->nc = 0;
+
+  if(img->exif_correction_type == CORRECTION_TYPE_DNG
+     && (pipe->image.dng_applied_opcode_lists & DT_DNG_OPCODE_LIST_3_APPLIED))
+  {
+    if(self->dev->gui_attached && g && dt_pipe_is_preview(piece->pipe))
+    {
+      dt_iop_gui_enter_critical_section(self);
+      g->corrections_done = 0;
+      dt_iop_gui_leave_critical_section(self);
+    }
+    return;
+  }
 
   if(!_have_embedded_metadata(self))
     return;

@@ -181,11 +181,28 @@ function(generate_version_gen_c)
   )
 endfunction(generate_version_gen_c)
 
-if(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
+if(EXISTS "${CMAKE_SOURCE_DIR}/DNGIO_VERSION")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/DNGIO_VERSION")
+  file(STRINGS "${CMAKE_SOURCE_DIR}/DNGIO_VERSION" PROJECT_VERSION LIMIT_COUNT 1)
+  if(NOT USE_DNGIO)
+    string(REGEX REPLACE "-dngio[-.][0-9]+$" "" PROJECT_VERSION "${PROJECT_VERSION}")
+  endif()
+  # Update the input before Ninja decides whether the version object needs rebuilding.
+  execute_process(
+    COMMAND sh "${CMAKE_SOURCE_DIR}/tools/create_version_c.sh"
+      "${DARKTABLE_BINDIR}/version_gen.c" "${PROJECT_VERSION}"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    RESULT_VARIABLE version_result
+  )
+  if(NOT version_result STREQUAL "0")
+    message(FATAL_ERROR "Could not generate the dngio version source")
+  endif()
+  generate_version_gen_c(${PROJECT_VERSION} "dngio configuration")
+elseif(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
   #project version is defined by -D on the cmake command line
   # only use that value, do not update it at make time
   generate_version_gen_c(${PROJECT_VERSION} "version override")
-else(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
+else()
   if(NOT SOURCE_PACKAGE) # i.e., a git checkout
     # this part is setting the corresponding CMake variable which gets used for example when creating a source package
     execute_process(
@@ -221,7 +238,7 @@ else(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
       )
     endif(NOT EXISTS ${CMAKE_SOURCE_DIR}/src/version_gen.c)
   endif(NOT SOURCE_PACKAGE)
-endif(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
+endif()
 
 # needed to make sure that version string is actually updated.
 add_custom_command(

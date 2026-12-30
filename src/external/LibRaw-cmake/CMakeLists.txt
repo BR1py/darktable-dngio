@@ -473,6 +473,7 @@ target_compile_definitions(raw PRIVATE LIBRAW_NOTHREADS)
 # Flag to export library symbols
 if (WIN32)
     target_compile_definitions(raw PRIVATE LIBRAW_BUILDLIB)
+    target_compile_options(raw PRIVATE "$<$<COMPILE_LANG_AND_ID:CXX,GNU>:SHELL:-include bits/c++config.h>")
 endif()
 
 # Static builds use LIBRAW_NODLL:
@@ -530,9 +531,14 @@ set(libraw_r_LIB_SRCS ${libraw_LIB_SRCS})
 add_library(raw_r STATIC ${libraw_r_LIB_SRCS})
 add_library(libraw::libraw_r ALIAS raw_r)
 
+if(COMMAND dngio_attach_libraw)
+    dngio_attach_libraw(raw_r "${LIBRAW_PATH}")
+endif()
+
 # Flag to export library symbols
 if(WIN32)
     target_compile_definitions(raw_r PRIVATE LIBRAW_BUILDLIB)
+    target_compile_options(raw_r PRIVATE "$<$<COMPILE_LANG_AND_ID:CXX,GNU>:SHELL:-include bits/c++config.h>")
 endif()
 
 # Static builds use LIBRAW_NODLL:

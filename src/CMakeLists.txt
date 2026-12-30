@@ -1145,9 +1145,18 @@ if(USE_LIBRAW AND NOT (DONT_USE_INTERNAL_LIBRAW AND libraw_FOUND))
   set(ENABLE_LCMS OFF CACHE BOOL "")
   set(ENABLE_JASPER OFF CACHE BOOL "")
 
+  if(DNG_NATIVE_SOURCE_DIR)
+    if(USE_DNGIO)
+      set(DNGIO_EXIF ON)
+    endif()
+    add_subdirectory("${DNG_NATIVE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/dng-native" EXCLUDE_FROM_ALL)
+    target_compile_definitions(lib_darktable PRIVATE HAVE_DNG_NATIVE=1)
+    target_compile_definitions(lib_darktable_imageio_rawspeed PRIVATE HAVE_DNG_NATIVE=1)
+  endif()
+
   # LibRaw sub-module
   add_subdirectory(external/LibRaw-cmake)
-  target_link_libraries(lib_darktable PRIVATE libraw::libraw)
+  target_link_libraries(lib_darktable PRIVATE libraw::libraw_r)
 endif()
 
 #

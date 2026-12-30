@@ -931,6 +931,20 @@ static void _check_linear_response_limit(Exiv2::ExifData &exifData,
       img->filename, img->linear_response_limit);
 }
 
+static void _check_baseline_exposure(const Exiv2::ExifData &exif, dt_image_t *img)
+{
+  float ev = 0.0f;
+  if(exif.findKey(Exiv2::ExifKey("Exif.Image.DNGVersion")) != exif.end())
+  {
+    for(const char *key : { "Exif.Image.BaselineExposure", "Exif.Image.BaselineExposureOffset" })
+    {
+      const auto value = exif.findKey(Exiv2::ExifKey(key));
+      if(value != exif.end() && value->count() == 1) ev += value->toFloat();
+    }
+  }
+  img->dng_baseline_exposure = std::isfinite(ev) ? CLAMPS(ev, -10.0f, 10.0f) : 0.0f;
+}
+
 static gboolean _check_dng_opcodes(Exiv2::ExifData &exifData,
                                    dt_image_t *img)
 {
@@ -1282,6 +1296,61 @@ static void _check_highlight_preservation(Exiv2::ExifData &exifData,
     }
 }
 
+static void _read_dng_xtrans_pattern(const Exiv2::ExifData &exif, dt_image_t *img)
+{
+  for(const char *group : { "Exif.SubImage1.", "Exif.Image." })
+  {
+    const std::string prefix(group);
+    const auto pattern = exif.findKey(Exiv2::ExifKey(prefix + "CFAPattern"));
+    if(pattern == exif.end() || pattern->count() != 36) continue;
+
+    const auto area = exif.findKey(Exiv2::ExifKey(prefix + "ActiveArea"));
+    const bool has_area = area != exif.end() && area->count() == 4;
+    const unsigned top = has_area ? MAX(0, area->toLong(0)) % 6 : 0;
+    const unsigned left = has_area ? MAX(0, area->toLong(1)) % 6 : 0;
+
+    // DNG's CFA origin is the active area. Darktable crops the full sensor buffer later.
+    uint8_t cfa[6][6];
+    for(unsigned y = 0; y < 6; y++)
+      for(unsigned x = 0; x < 6; x++)
+      {
+        const auto color = pattern->toLong(y * 6 + x);
+        if(color < 0 || color > 2) return;
+        cfa[(y + top) % 6][(x + left) % 6] = color;
+      }
+    memcpy(img->buf_dsc.xtrans, cfa, sizeof(cfa));
+    return;
+  }
+}
+
+gboolean dt_exif_dng_mosaic_size(const char *filename, int *width, int *height)
+{
+  try
+  {
+    std::unique_ptr<Exiv2::Image> image(Exiv2::ImageFactory::open(WIDEN(filename)));
+    if(!image) return FALSE;
+    read_metadata_threadsafe(image);
+    const auto &exif = image->exifData();
+    for(const char *group : { "Exif.SubImage1.", "Exif.Image." })
+    {
+      const std::string prefix(group);
+      const auto photo = exif.findKey(Exiv2::ExifKey(prefix + "PhotometricInterpretation"));
+      if(photo == exif.end() || photo->toLong() != 32803) continue;
+      const auto w = exif.findKey(Exiv2::ExifKey(prefix + "ImageWidth"));
+      const auto h = exif.findKey(Exiv2::ExifKey(prefix + "ImageLength"));
+      if(w == exif.end() || h == exif.end()) return FALSE;
+      *width = w->toLong();
+      *height = h->toLong();
+      return *width > 0 && *height > 0;
+    }
+  }
+  catch(const std::exception &e)
+  {
+    dt_print(DT_DEBUG_IMAGEIO, "[exif] cannot read DNG dimensions: %s", e.what());
+  }
+  return FALSE;
+}
+
 void dt_exif_img_check_additional_tags(dt_image_t *img,
                                        const char *filename)
 {
@@ -1297,6 +1366,10 @@ void dt_exif_img_check_additional_tags(dt_image_t *img,
       _check_dng_opcodes(exifData, img);
       _check_lens_correction_data(exifData, img);
       _check_linear_response_limit(exifData, img);
+      _check_baseline_exposure(exifData, img);
+      if(img->buf_dsc.filters == 9u
+         && exifData.findKey(Exiv2::ExifKey("Exif.Image.DNGVersion")) != exifData.end())
+        _read_dng_xtrans_pattern(exifData, img);
       _check_highlight_preservation(exifData, img);
     }
     return;
@@ -1619,6 +1692,7 @@ static bool _exif_decode_exif_data(dt_image_t *img, Exiv2::ExifData &exifData)
       dt_tag_attach(tagid, img->id, FALSE, FALSE);
     }
 
+    _check_baseline_exposure(exifData, img);
     if(_check_dng_opcodes(exifData, img)
        || _check_lens_correction_data(exifData, img))
     {
@@ -2633,6 +2707,53 @@ gboolean dt_exif_read(dt_image_t *img,
   }
 }
 
+static void _exif_apply_blob(Exiv2::Image *image, uint8_t *blob, uint32_t size,
+                           const int compressed)
+{
+  read_metadata_threadsafe(image);
+  Exiv2::ExifData &imgExifData = image->exifData();
+  Exiv2::ExifData blobExifData;
+  Exiv2::ExifParser::decode(blobExifData, blob, size);
+  Exiv2::ExifData::const_iterator end = blobExifData.end();
+  Exiv2::ExifData::iterator it;
+  for(Exiv2::ExifData::const_iterator i = blobExifData.begin(); i != end; ++i)
+  {
+    // add() does not override! We need to delete existing key first.
+    Exiv2::ExifKey key(i->key());
+    if((it = imgExifData.findKey(key)) != imgExifData.end()) imgExifData.erase(it);
+
+    imgExifData.add(Exiv2::ExifKey(i->key()), &i->value());
+  }
+
+  {
+    // Remove thumbnail
+    static const char *keys[] = {
+      "Exif.Thumbnail.Compression",
+      "Exif.Thumbnail.XResolution",
+      "Exif.Thumbnail.YResolution",
+      "Exif.Thumbnail.ResolutionUnit",
+      "Exif.Thumbnail.JPEGInterchangeFormat",
+      "Exif.Thumbnail.JPEGInterchangeFormatLength"
+    };
+    static const guint n_keys = G_N_ELEMENTS(keys);
+    _remove_exif_keys(imgExifData, keys, n_keys);
+  }
+
+  // Only compressed images may set PixelXDimension and PixelYDimension.
+  if(!compressed)
+  {
+    static const char *keys[] = {
+      "Exif.Photo.PixelXDimension",
+      "Exif.Photo.PixelYDimension"
+    };
+    static const guint n_keys = G_N_ELEMENTS(keys);
+    _remove_exif_keys(imgExifData, keys, n_keys);
+  }
+
+  imgExifData.sortByTag();
+  write_metadata_threadsafe(image);
+}
+
 int dt_exif_write_blob(uint8_t *blob,
                        uint32_t size,
                        const char *path,
@@ -2642,48 +2763,7 @@ int dt_exif_write_blob(uint8_t *blob,
   {
     std::unique_ptr<Exiv2::Image> image(Exiv2::ImageFactory::open(WIDEN(path)));
     assert(image.get() != 0);
-    read_metadata_threadsafe(image);
-    Exiv2::ExifData &imgExifData = image->exifData();
-    Exiv2::ExifData blobExifData;
-    Exiv2::ExifParser::decode(blobExifData, blob, size);
-    Exiv2::ExifData::const_iterator end = blobExifData.end();
-    Exiv2::ExifData::iterator it;
-    for(Exiv2::ExifData::const_iterator i = blobExifData.begin(); i != end; ++i)
-    {
-      // add() does not override! We need to delete existing key first.
-      Exiv2::ExifKey key(i->key());
-      if((it = imgExifData.findKey(key)) != imgExifData.end()) imgExifData.erase(it);
-
-      imgExifData.add(Exiv2::ExifKey(i->key()), &i->value());
-    }
-
-    {
-      // Remove thumbnail
-      static const char *keys[] = {
-        "Exif.Thumbnail.Compression",
-        "Exif.Thumbnail.XResolution",
-        "Exif.Thumbnail.YResolution",
-        "Exif.Thumbnail.ResolutionUnit",
-        "Exif.Thumbnail.JPEGInterchangeFormat",
-        "Exif.Thumbnail.JPEGInterchangeFormatLength"
-      };
-      static const guint n_keys = G_N_ELEMENTS(keys);
-      _remove_exif_keys(imgExifData, keys, n_keys);
-    }
-
-    // Only compressed images may set PixelXDimension and PixelYDimension.
-    if(!compressed)
-    {
-      static const char *keys[] = {
-        "Exif.Photo.PixelXDimension",
-        "Exif.Photo.PixelYDimension"
-      };
-      static const guint n_keys = G_N_ELEMENTS(keys);
-      _remove_exif_keys(imgExifData, keys, n_keys);
-    }
-
-    imgExifData.sortByTag();
-    write_metadata_threadsafe(image);
+    _exif_apply_blob(image.get(), blob, size, compressed);
   }
   catch(const Exiv2::AnyError &e)
   {
@@ -2694,6 +2774,23 @@ int dt_exif_write_blob(uint8_t *blob,
     return 0;
   }
   return 1;
+}
+
+GBytes *dt_exif_write_blob_to_memory(const void *data, const size_t length,
+                                    uint8_t *blob, const uint32_t size)
+{
+  try
+  {
+    auto image = Exiv2::ImageFactory::open((const Exiv2::byte *)data, length);
+    if(!image.get()) return nullptr;
+    _exif_apply_blob(image.get(), blob, size, 0);
+    return g_bytes_new(image->io().mmap(), image->io().size());
+  }
+  catch(const Exiv2::AnyError &e)
+  {
+    dt_print(DT_DEBUG_IMAGEIO, "[exiv2 dt_exif_write_blob_to_memory] %s", e.what());
+    return nullptr;
+  }
 }
 
 static void _remove_exif_geotag(Exiv2::ExifData &exifData)
@@ -4704,7 +4801,10 @@ gboolean dt_exif_xmp_read(dt_image_t *img,
 // add history metadata to XmpData
 static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
                                 const dt_imgid_t imgid,
-                                int history_end)
+                                int history_end,
+                                const gboolean reset_geometry = FALSE,
+                                const dt_image_t *normalized_raw = nullptr,
+                                const int *raw_padding = nullptr)
 {
   sqlite3_stmt *stmt;
 
@@ -4730,6 +4830,9 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
   while(sqlite3_step(stmt) == SQLITE_ROW)
   {
+    // Masks use coordinates in the original raw image. A physically cropped
+    // DNG gets a new coordinate system, so export an empty mask history.
+    if(reset_geometry) continue;
     const int32_t mask_num = sqlite3_column_int(stmt, 8);
     const int32_t mask_id = sqlite3_column_int(stmt, 1);
     const int32_t mask_type = sqlite3_column_int(stmt, 2);
@@ -4777,6 +4880,10 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
 
   // History stack:
   num = 1;
+  int reset_history_end = 0;
+  GHashTable *reset_operations = reset_geometry
+    ? g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL)
+    : NULL;
 
   // Create an array:
   Exiv2::XmpTextValue tv("");
@@ -4810,38 +4917,122 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
 
     if(!operation) continue; // no op is fatal.
 
-    char *params = dt_exif_xmp_encode((const unsigned char *)params_blob, params_len, NULL);
+    // A physically cropped DNG has a new coordinate system. Keep one base
+    // history entry for every affected operation, but serialize it disabled
+    // and with an empty parameter blob. The history loader interprets an
+    // empty blob as the module's defaults.  Omitting the entry altogether is
+    // not sufficient: unused modules retain iop_order == INT_MAX and are then
+    // hidden even from the "all modules" group.
+    const dt_iop_module_so_t *module_so = reset_geometry
+                                         ? dt_iop_get_module_so(operation)
+                                         : NULL;
+    const gboolean rawprepare = !strcmp(operation, "rawprepare");
+    const gboolean adapt_raw = rawprepare && (reset_geometry || normalized_raw || raw_padding);
+    const gboolean reset_module = reset_geometry && !rawprepare
+      && ((module_so && (module_so->operation_tags() & IOP_TAG_DISTORT))
+          || !strcmp(operation, "spots") || !strcmp(operation, "retouch")
+          || !strcmp(operation, "rasterfile"));
+    if(reset_module)
+    {
+      if(g_hash_table_contains(reset_operations, operation)) continue;
+      g_hash_table_add(reset_operations, g_strdup(operation));
+    }
+
+    std::vector<unsigned char> adapted;
+    int serialized_version = modversion;
+    if(adapt_raw)
+    {
+      if(reset_geometry) g_hash_table_add(reset_operations, g_strdup(operation));
+      if(params_len > 0)
+      {
+        const dt_iop_module_so_t *raw_so = dt_iop_get_module_so("rawprepare");
+        if(!raw_so)
+          throw Exiv2::Error(Exiv2::ErrorCode::kerErrorMessage,
+                             "raw black/white module unavailable for DNG");
+        if(modversion == raw_so->version())
+          adapted.assign((const unsigned char *)params_blob,
+                         (const unsigned char *)params_blob + params_len);
+        else
+        {
+          void *converted = nullptr;
+          int32_t converted_size = 0;
+          // Rawprepare v1 predates the flat-field member; its converter needs no module instance.
+          if(modversion != 1 || params_len != (int)raw_so->get_f("flat_field")->header.offset
+             || raw_so->legacy_params(nullptr, params_blob, modversion, &converted,
+                                       &converted_size, &serialized_version))
+            throw Exiv2::Error(Exiv2::ErrorCode::kerErrorMessage,
+                               "cannot adapt legacy raw black/white settings for DNG");
+          adapted.assign((unsigned char *)converted, (unsigned char *)converted + converted_size);
+          free(converted);
+        }
+        if(serialized_version != raw_so->version()
+           || adapted.size() != raw_so->get_introspection()->field->header.size)
+          throw Exiv2::Error(Exiv2::ErrorCode::kerErrorMessage, "invalid raw black/white settings for DNG");
+        if(reset_geometry)
+        {
+          for(const char *field : {"left", "top", "right", "bottom", "flat_field"})
+            memset(raw_so->get_p(adapted.data(), field), 0, raw_so->get_f(field)->header.size);
+        }
+        if(raw_padding)
+        {
+          *(int *)raw_so->get_p(adapted.data(), "right") += raw_padding[0];
+          *(int *)raw_so->get_p(adapted.data(), "bottom") += raw_padding[1];
+        }
+        if(normalized_raw)
+        {
+          auto *black = (uint16_t *)raw_so->get_p(adapted.data(), "raw_black_level_separate");
+          auto *white = (uint16_t *)raw_so->get_p(adapted.data(), "raw_white_point");
+          double mean_black = 0.0;
+          for(int c = 0; c < 4; c++) mean_black += normalized_raw->raw_black_level_separate[c] / 4.0;
+          auto map_level = [&](const double value, const double base) -> uint16_t
+          {
+            const double range = normalized_raw->raw_white_point - base;
+            const double mapped = range > 0 ? 65535.0 * (value - base) / range : NAN;
+            if(!std::isfinite(mapped) || mapped < -0.5 || mapped > 65535.5)
+              throw Exiv2::Error(Exiv2::ErrorCode::kerErrorMessage,
+                                 "raw black/white adjustments exceed the normalized DNG range");
+            return (uint16_t)CLAMP(std::round(mapped), 0.0, 65535.0);
+          };
+          *white = map_level(*white, mean_black);
+          for(int c = 0; c < 4; c++)
+            black[c] = map_level(black[c], normalized_raw->raw_black_level_separate[c]);
+        }
+      }
+    }
+    char *params = reset_module
+      ? strdup("")
+      : dt_exif_xmp_encode(adapted.empty() ? (const unsigned char *)params_blob : adapted.data(),
+                           adapted.empty() ? params_len : (int)adapted.size(), NULL);
 
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:num", num);
-    xmpData[key] = hist_num;
+    xmpData[key] = reset_geometry ? num - 1 : hist_num;
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:operation", num);
     xmpData[key] = operation;
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:enabled", num);
-    xmpData[key] = enabled;
+    xmpData[key] = adapt_raw ? 1 : reset_module ? 0 : enabled;
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:modversion", num);
-    xmpData[key] = modversion;
+    xmpData[key] = serialized_version;
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:params", num);
     xmpData[key] = params;
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:multi_name", num);
-    xmpData[key] = multi_name ? multi_name : "";
+    xmpData[key] = reset_module ? "" : (multi_name ? multi_name : "");
     snprintf(key, sizeof(key),
              "Xmp.darktable.history[%d]/darktable:multi_name_hand_edited", num);
-    xmpData[key] = multi_name_hand_edited;
+    xmpData[key] = reset_module ? 0 : multi_name_hand_edited;
     snprintf(key, sizeof(key), "Xmp.darktable.history[%d]/darktable:multi_priority", num);
-    xmpData[key] = multi_priority;
+    xmpData[key] = reset_module ? 0 : multi_priority;
 
-    if(blendop_blob)
+    if(blendop_blob && !reset_geometry)
     {
-      // This shouldn't fail in general, but reading is robust enough to allow it,
-      // and flipping images from LT will result in this being left out.
-      char *blendop_params =
-        dt_exif_xmp_encode((const unsigned char *)blendop_blob, blendop_params_len, NULL);
+      // Cropped geometry uses the default blend parameters so mask references are dropped.
+      char *blendop_params = dt_exif_xmp_encode((const unsigned char *)blendop_blob,
+                                                blendop_params_len, NULL);
       snprintf(key, sizeof(key),
                "Xmp.darktable.history[%d]/darktable:blendop_version", num);
       xmpData[key] = blendop_version;
@@ -4853,12 +5044,64 @@ static void _set_xmp_dt_history(Exiv2::XmpData &xmpData,
 
     free(params);
 
+    if(history_end == -1 || hist_num < history_end) reset_history_end++;
     num++;
   }
 
+  // A module that has never appeared in this image's history is absent from
+  // the loop above. Add every user-visible geometric base module explicitly;
+  // otherwise its module instance can keep iop_order == INT_MAX and darktable
+  // hides it even from the "all modules" group. Empty params deliberately ask
+  // the importer to use the defaults appropriate for the newly cropped DNG.
+  if(reset_geometry)
+  {
+    for(const GList *iter = darktable.iop; iter; iter = g_list_next(iter))
+    {
+      const dt_iop_module_so_t *module_so = (const dt_iop_module_so_t *)iter->data;
+      if(!module_so
+         || !(module_so->operation_tags() & IOP_TAG_DISTORT)
+         || dt_iop_so_is_hidden(module_so)
+         || (module_so->flags() & IOP_FLAGS_DEPRECATED)
+         || g_hash_table_contains(reset_operations, module_so->op))
+        continue;
+
+      snprintf(key, sizeof(key),
+               "Xmp.darktable.history[%d]/darktable:num", num);
+      xmpData[key] = num - 1;
+      snprintf(key, sizeof(key),
+               "Xmp.darktable.history[%d]/darktable:operation", num);
+      xmpData[key] = module_so->op;
+      snprintf(key, sizeof(key),
+               "Xmp.darktable.history[%d]/darktable:enabled", num);
+      xmpData[key] = !strcmp(module_so->op, "rawprepare") ? 1 : 0;
+      snprintf(key, sizeof(key),
+               "Xmp.darktable.history[%d]/darktable:modversion", num);
+      xmpData[key] = module_so->version();
+      snprintf(key, sizeof(key),
+               "Xmp.darktable.history[%d]/darktable:params", num);
+      xmpData[key] = "";
+      snprintf(key, sizeof(key),
+               "Xmp.darktable.history[%d]/darktable:multi_name", num);
+      xmpData[key] = "";
+      snprintf(key, sizeof(key),
+               "Xmp.darktable.history[%d]/darktable:multi_name_hand_edited", num);
+      xmpData[key] = 0;
+      snprintf(key, sizeof(key),
+               "Xmp.darktable.history[%d]/darktable:multi_priority", num);
+      xmpData[key] = 0;
+
+      g_hash_table_add(reset_operations, g_strdup(module_so->op));
+      reset_history_end++;
+      num++;
+    }
+  }
+
   sqlite3_finalize(stmt);
+  if(reset_operations) g_hash_table_destroy(reset_operations);
   if(history_end == -1)
     history_end = num - 1;
+  else if(reset_geometry)
+    history_end = reset_history_end;
   else
     history_end = MIN(history_end, num - 1); // safeguard for some old buggy libraries
 
@@ -5127,7 +5370,10 @@ static void _set_xmp_dt_metadata(Exiv2::XmpData &xmpData,
 // stuff goes wrong.
 static void _exif_xmp_read_data(Exiv2::XmpData &xmpData,
                                 const dt_imgid_t imgid,
-                                const char *info)
+                                const char *info,
+                                const gboolean reset_geometry = FALSE,
+                                const dt_image_t *normalized_raw = nullptr,
+                                const int *raw_padding = nullptr)
 {
   const double start = dt_get_debug_wtime();
   const int xmp_version = DT_XMP_EXIF_VERSION;
@@ -5230,7 +5476,7 @@ static void _exif_xmp_read_data(Exiv2::XmpData &xmpData,
     xmpData["Xmp.darktable.auto_presets_applied"] = 1;
   else
     xmpData["Xmp.darktable.auto_presets_applied"] = 0;
-  _set_xmp_dt_history(xmpData, imgid, history_end);
+  _set_xmp_dt_history(xmpData, imgid, history_end, reset_geometry, normalized_raw, raw_padding);
 
   // We need to read the iop-order list
   xmpData["Xmp.darktable.iop_order_version"] = iop_order_version;
@@ -5240,32 +5486,36 @@ static void _exif_xmp_read_data(Exiv2::XmpData &xmpData,
   sqlite3_finalize(stmt);
   g_free(iop_order_list);
 
-  // Store history hash
-  dt_history_hash_values_t hash;
-  dt_history_hash_read(imgid, &hash);
-
-  if(hash.basic)
+  // Adapted sensor levels or crop change the serialized history. Leave hashes out so the
+  // importer derives fresh values from that adapted history.
+  if(!reset_geometry && !normalized_raw)
   {
-    char* value = dt_exif_xmp_encode(hash.basic, hash.basic_len, NULL);
-    xmpData["Xmp.darktable.history_basic_hash"] = value;
-    free(value);
-  }
+    dt_history_hash_values_t hash;
+    dt_history_hash_read(imgid, &hash);
 
-  if(hash.auto_apply)
-  {
-    char* value = dt_exif_xmp_encode(hash.auto_apply, hash.auto_apply_len, NULL);
-    xmpData["Xmp.darktable.history_auto_hash"] = value;
-    free(value);
-  }
+    if(hash.basic)
+    {
+      char* value = dt_exif_xmp_encode(hash.basic, hash.basic_len, NULL);
+      xmpData["Xmp.darktable.history_basic_hash"] = value;
+      free(value);
+    }
 
-  if(hash.current)
-  {
-    char* value = dt_exif_xmp_encode(hash.current, hash.current_len, NULL);
-    xmpData["Xmp.darktable.history_current_hash"] = value;
-    free(value);
-  }
+    if(hash.auto_apply)
+    {
+      char* value = dt_exif_xmp_encode(hash.auto_apply, hash.auto_apply_len, NULL);
+      xmpData["Xmp.darktable.history_auto_hash"] = value;
+      free(value);
+    }
 
-  dt_history_hash_free(&hash);
+    if(hash.current)
+    {
+      char* value = dt_exif_xmp_encode(hash.current, hash.current_len, NULL);
+      xmpData["Xmp.darktable.history_current_hash"] = value;
+      free(value);
+    }
+
+    dt_history_hash_free(&hash);
+  }
 
   const double end = dt_get_debug_wtime();
   dt_print(DT_DEBUG_DEV,
@@ -5393,7 +5643,7 @@ static void _exif_xmp_read_data_export(Exiv2::XmpData &xmpData,
       xmpData["Xmp.darktable.auto_presets_applied"] = 1;
     else
       xmpData["Xmp.darktable.auto_presets_applied"] = 0;
-    _set_xmp_dt_history(xmpData, imgid, history_end);
+    _set_xmp_dt_history(xmpData, imgid, history_end, FALSE);
 
     // We need to read the iop-order list
     xmpData["Xmp.darktable.iop_order_version"] = iop_order_version;
@@ -6059,9 +6309,12 @@ gboolean dt_exif_xmp_attach_export(const dt_imgid_t imgid,
 }
 
 // Write XMP sidecar file: returns TRUE in case of errors.
-gboolean dt_exif_xmp_write(const dt_imgid_t imgid,
-                           const char *filename,
-                           const gboolean force_write)
+static gboolean _exif_xmp_write(const dt_imgid_t imgid,
+                                const char *filename,
+                                const gboolean force_write,
+                                const gboolean reset_geometry,
+                                const dt_image_t *normalized_raw = nullptr,
+                                const int *raw_padding = nullptr)
 {
   // Refuse to write sidecar for non-existent image:
   char imgfname[PATH_MAX] = { 0 };
@@ -6112,7 +6365,7 @@ gboolean dt_exif_xmp_write(const dt_imgid_t imgid,
     }
 
     // Initialize xmp data:
-    _exif_xmp_read_data(xmpData, imgid, "dt_exif_xmp_write");
+    _exif_xmp_read_data(xmpData, imgid, "dt_exif_xmp_write", reset_geometry, normalized_raw, raw_padding);
 
     // Serialize the xmp data and output the xmp packet.
     if(Exiv2::XmpParser::encode(xmpPacket, xmpData,
@@ -6170,6 +6423,20 @@ gboolean dt_exif_xmp_write(const dt_imgid_t imgid,
     dt_control_log(_("cannot write XMP file '%s': '%s'"), filename, e.what());
     return TRUE;
   }
+}
+
+gboolean dt_exif_xmp_write(const dt_imgid_t imgid,
+                           const char *filename,
+                           const gboolean force_write)
+{
+  return _exif_xmp_write(imgid, filename, force_write, FALSE);
+}
+
+gboolean dt_exif_xmp_write_dng(const dt_imgid_t imgid, const char *filename,
+                               const gboolean reset_geometry, const dt_image_t *normalized_raw,
+                               const int *raw_padding)
+{
+  return _exif_xmp_write(imgid, filename, TRUE, reset_geometry, normalized_raw, raw_padding);
 }
 
 dt_colorspaces_color_profile_type_t dt_exif_get_color_space(const uint8_t *data,

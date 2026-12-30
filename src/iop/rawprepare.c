@@ -623,9 +623,11 @@ static gboolean _image_set_rawcrops(dt_iop_module_t *self,
 
 // check if image contains GainMaps of the exact type that we can apply here
 // we may reject some GainMaps that are valid according to Adobe DNG spec but we do not support
-static gboolean _check_gain_maps(dt_iop_module_t *self, dt_dng_gain_map_t **gainmaps_out)
+static gboolean _check_gain_maps(const dt_image_t *image, dt_dng_gain_map_t **gainmaps_out)
 {
-  const dt_image_t *const image = &(self->dev->image_storage);
+  if(image->dng_applied_opcode_lists & DT_DNG_OPCODE_LIST_2_APPLIED)
+    return FALSE;
+
   dt_dng_gain_map_t *gainmaps[4] = {0};
 
   if(g_list_length(image->dng_gain_maps) != 4)
@@ -724,7 +726,7 @@ void commit_params(dt_iop_module_t *self,
   d->rawprepare.raw_white_point = p->raw_white_point;
 
   if(p->flat_field == FLAT_FIELD_EMBEDDED)
-    d->apply_gainmaps = _check_gain_maps(self, d->gainmaps);
+    d->apply_gainmaps = _check_gain_maps(&piece->pipe->image, d->gainmaps);
   else
     d->apply_gainmaps = FALSE;
 
@@ -756,7 +758,7 @@ void reload_defaults(dt_iop_module_t *self)
   const dt_image_t *const image = &(self->dev->image_storage);
 
   // if there are embedded GainMaps, they should be applied by default to avoid uneven color cast
-  const gboolean has_gainmaps = _check_gain_maps(self, NULL);
+  const gboolean has_gainmaps = _check_gain_maps(&self->dev->image_storage, NULL);
 
   *d = (dt_iop_rawprepare_params_t){.left = image->crop_x,
                                     .top = image->crop_y,
@@ -837,7 +839,7 @@ void gui_update(dt_iop_module_t *self)
 
   gtk_widget_set_visible(g->black_level_separate[3], !(is_monochrome || is_sraw));
 
-  gtk_widget_set_visible(g->flat_field, _check_gain_maps(self, NULL));
+  gtk_widget_set_visible(g->flat_field, _check_gain_maps(&self->dev->image_storage, NULL));
   dt_bauhaus_combobox_set(g->flat_field, p->flat_field);
 }
 

@@ -99,7 +99,8 @@ static void xtrans_markesteijn_interpolate(float *out,
 
   // extra passes propagates out errors at edges, hence need more padding
   const int pad_tile = (passes == 1) ? 12 : 17;
-  DT_OMP_FOR()
+  // The team must fit the scratch buffers allocated by dt_alloc_perthread().
+  DT_OMP_FOR(num_threads(dt_get_num_threads()))
   // step through TSxTS cells of image, each tile overlapping the
   // prior as interpolation needs a substantial border
   for(int top = -pad_tile; top < height - pad_tile; top += TS - (pad_tile*2))
@@ -1129,7 +1130,8 @@ static void xtrans_fdc_interpolate(float *out,
     hybrid_fdc[1] = 1.0f;
   }
 
-  DT_OMP_FOR()
+  // The team must fit the scratch buffers allocated by dt_alloc_perthread().
+  DT_OMP_FOR(num_threads(dt_get_num_threads()))
   // step through TSxTS cells of image, each tile overlapping the
   // prior as interpolation needs a substantial border
   for(int top = -pad_tile; top < height - pad_tile; top += TS - (pad_tile * 2))

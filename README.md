@@ -9,6 +9,85 @@ darktable is **not** a free Adobe® Lightroom® replacement.
 
 [https://www.darktable.org/](https://www.darktable.org/ "darktable homepage")
 
+## DNGIO
+
+This fork adds DNG import and export features to darktable 5.6.2. The current
+development version is `5.6.2-dngio.7`. This build uses libdngio 1.1.1.
+BR1py developed the DNGIO extension in collaboration with AI coding assistants.
+
+For export settings, sidecar behavior, and batch conversion examples, see the
+[DNGIO feature guide for 5.6.2-dngio.7](doc/dngio/features.md).
+Download published builds from [darktable-dngio releases](https://github.com/BR1py/darktable-dngio/releases).
+
+### DNG patent notice
+
+> This product includes DNG technology under license by Adobe.
+
+See [Adobe's DNG Specification patent license](https://helpx.adobe.com/camera-raw/desktop/dng-and-file-formats/digital-negative.html#dng-specification-patent-license).
+
+### Import DNG files
+
+Use the usual darktable import workflow. Builds configured with
+`-DDNG_NATIVE_SOURCE_DIR=/path/to/libdngio` can decode supported files through
+LibRaw and libdngio on the CPU.
+
+- JPEG XL mosaics include lossless Bayer and X-Trans as well as tiled and
+  single-strip lossy Bayer.
+- LinearRaw includes integer JPEG XL and legacy lossy JPEG. Apple ProRAW
+  support includes JPEG XL, lossless JPEG, and uncompressed 16-bit files
+  within the native decoder's supported corrections.
+
+libdngio applies supported Stage 1 and Stage 2 opcodes during import. It
+also applies Stage 3 corrections to LinearRaw. For supported mosaics that
+require the Stage 3 pipeline, including Stage 3 GainMaps, libdngio demosaics
+and applies the corrections during import. These files enter the pixelpipe
+as linear camera RGB.
+
+### Export DNG files
+
+Select **DNG** in the export panel to convert a supported 16-bit Bayer or
+X-Trans raw file or to transcode an existing DNG. The target version controls
+which compression modes are available.
+
+| Compression | DNG 1.1 | DNG 1.4 | DNG 1.7.1 |
+| --- | --- | --- | --- |
+| Uncompressed | Yes | Yes | Yes |
+| Lossless | Lossless JPEG | Lossless JPEG | Lossless JPEG XL |
+| Lossy mosaic | — | — | Tiled JPEG XL, plus single-strip JPEG XL for Bayer |
+| Lossy linear raw | — | JPEG | JPEG XL |
+
+Lossy mosaic export requires Bayer input. LinearRaw input can be written
+uncompressed, lossless, or as lossy LinearRaw. Use **clone XMP sidecar** to carry darkroom
+edits alongside the exported file, or choose a rendered format such as TIFF
+to export the edited appearance. You can also embed a JPEG preview, export
+the raw area covered by the current crop, and add the output to the catalog
+after a successful **file on disk** export.
+
+With an installed DNGIO build, the `.dng` extension selects the exporter
+from the command line.
+
+```bash
+darktable-cli input.ARW output.dng
+```
+
+### Build and test DNGIO
+
+On Linux, fetch the [submodules](#get-submodules), install the
+[build dependencies](#dependencies), and run `tools/build-dngio.sh`.
+Place a checkout of [libdngio 1.1.1](https://github.com/BR1py/libdngio/releases/tag/v1.1.1)
+next to darktable. The script applies its LibRaw patch and configures
+`USE_DNGIO=ON`. Set the environment variable `DNG_NATIVE_SOURCE_DIR` if
+the checkout is elsewhere. Install libjxl and libjxl_threads 0.11 or later,
+libjpeg, and Exiv2 0.28 or later for source metadata transfer.
+
+To configure manually, apply `patches/libraw.patch` from libdngio to the
+bundled LibRaw and pass `-DUSE_DNGIO=ON`.
+Use `-DDNG_NATIVE_SOURCE_DIR=/path/to/libdngio` if needed.
+
+The integration tests require cmocka, Python 3 with Pillow, and ExifTool.
+Pass `-DDNGIO_FIXTURE_DIR=/path/to/fixtures` to include the camera RAW and
+DNG round-trip tests.
+
 ## Table of Contents
 
 1. [Documentation](#documentation)

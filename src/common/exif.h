@@ -25,7 +25,7 @@
 /** wrapper around exiv2, C++ */
 G_BEGIN_DECLS
 
-typedef enum dt_dng_illuminant_t // from adobes dng_sdk
+typedef enum dt_dng_illuminant_t
 {
 	DT_LS_Unknown              =  0,
 	DT_LS_Daylight             =  1,
@@ -48,7 +48,7 @@ typedef enum dt_dng_illuminant_t // from adobes dng_sdk
 	DT_LS_D75                  = 22,
 	DT_LS_D50                  = 23,
 	DT_LS_ISOStudioTungsten    = 24,
-	DT_LS_Other                = 25 // in SDK this is 255, in dt this is the last defined
+	DT_LS_Other                = 25 // EXIF uses 255 for Other
 } dt_dng_illuminant_t;
 
 // stores hard-coded crop factors for models for which we can't calculate the correct value
@@ -94,6 +94,8 @@ void dt_exif_img_check_additional_tags(dt_image_t *img, const char *filename);
 
 /** write blob to file exif. merges with existing exif information.*/
 int dt_exif_write_blob(uint8_t *blob, uint32_t size, const char *path, const int compressed);
+GBytes *dt_exif_write_blob_to_memory(const void *data, size_t length,
+                                    uint8_t *blob, uint32_t size);
 
 /** write xmp sidecar file. */
 /** if force_write is FALSE, the current contents of the sidecar file are compared against what
@@ -101,6 +103,12 @@ int dt_exif_write_blob(uint8_t *blob, uint32_t size, const char *path, const int
     timestamp for the case where multiple computers share a drive and the crawler is used to
     find new edits. */
 gboolean dt_exif_xmp_write(const dt_imgid_t imgid, const char *filename, const gboolean force_write);
+
+/** Clone DNG history, adapting sensor levels and resetting masks and geometry for a physical crop. */
+gboolean dt_exif_xmp_write_dng(dt_imgid_t imgid, const char *filename,
+                               gboolean reset_geometry, const dt_image_t *normalized_raw,
+                               const int *raw_padding);
+gboolean dt_exif_dng_mosaic_size(const char *filename, int *width, int *height);
 
 /** write xmp packet inside an image. */
 gboolean dt_exif_xmp_attach_export(const dt_imgid_t imgid, const char *filename, void *metadata,

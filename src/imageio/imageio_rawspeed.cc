@@ -24,6 +24,10 @@
 #include "io/FileIOException.h"
 #include "metadata/CameraMetadataException.h"
 #include "parsers/RawParserException.h"
+#ifdef HAVE_DNG_NATIVE
+#include "tiff/TiffEntry.h"
+#include "tiff/TiffIFD.h"
+#endif
 #include "parsers/FiffParserException.h"
 
 #define TYPE_FLOAT32 RawImageType::F32
@@ -194,6 +198,56 @@ dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img,
     std::unique_ptr<RawDecoder> d = t.getDecoder(meta);
 
     if(!d.get()) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+
+#ifdef HAVE_DNG_NATIVE
+    // RawSpeed can otherwise take a different IFD or accept ProRAW without
+    // applying its required linear processing.
+    const TiffIFD *root = d->getRootIFD();
+    if(root && root->hasEntryRecursive(TiffTag::DNGVERSION))
+      for(const TiffIFD *ifd : root->getIFDsWithTag(TiffTag::PHOTOMETRICINTERPRETATION))
+      {
+        if(ifd->hasEntry(TiffTag::NEWSUBFILETYPE)
+           && (ifd->getEntry(TiffTag::NEWSUBFILETYPE)->getU32() & 5u))
+          continue;
+
+        const unsigned photometric = ifd->getEntry(TiffTag::PHOTOMETRICINTERPRETATION)->getU32();
+        const unsigned compression = ifd->hasEntry(TiffTag::COMPRESSION)
+          ? ifd->getEntry(TiffTag::COMPRESSION)->getU32() : 0;
+        const gboolean linear = photometric == 34892;
+        // Route integer DNGs that need opcode processing beyond RawSpeed's mosaic support.
+        if(photometric == 32803 && (compression == 1 || compression == 7)
+           && ifd->hasEntry(TiffTag::BITSPERSAMPLE)
+           && ifd->getEntry(TiffTag::BITSPERSAMPLE)->getU32() == 16)
+        {
+          if(ifd->hasEntry(TiffTag::OPCODELIST1)) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+          // The bundled RawSpeed enum uses 51010 for OpcodeList3.
+          constexpr auto opcode_list3 = static_cast<TiffTag>(51022);
+          if(ifd->hasEntry(opcode_list3))
+          {
+            const auto *list = ifd->getEntry(opcode_list3);
+            // Rectilinear warp and radial vignette already have pixelpipe support.
+            if(list->count >= 8)
+            {
+              const auto word = [&](const unsigned i) {
+                return uint32_t(list->getByte(i)) << 24 | uint32_t(list->getByte(i + 1)) << 16
+                  | uint32_t(list->getByte(i + 2)) << 8 | list->getByte(i + 3);
+              };
+              const auto count = word(0), opcode = word(4);
+              if(count > 1 || (count == 1 && opcode != 1 && opcode != 3))
+                return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+            }
+          }
+        }
+        const gboolean proraw = linear && !g_ascii_strcasecmp(img->exif_maker, "Apple")
+          && ifd->hasEntry(TiffTag::SAMPLESPERPIXEL)
+          && ifd->getEntry(TiffTag::SAMPLESPERPIXEL)->getU32() == 3;
+        // The DNG 1.4 lossy linear encoder can require per-channel MapPolynomial.
+        if((compression == 52546 && (photometric == 32803 || linear))
+           || (linear && compression == 34892)
+           || proraw)
+          return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+      }
+#endif
 
     d->failOnUnknown = true;
     d->checkSupport(meta);
